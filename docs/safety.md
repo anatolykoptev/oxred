@@ -43,6 +43,11 @@ Separate from the macOS sandbox profile, oxred enforces:
   oxred reads; no report file sits where test code can rewrite it. A stream
   with more than one document, or from a runner killed by a signal, is an
   error, not a verdict.
+- **The coverage run is a test run.** Its commands go through the same
+  sandboxed exec path as every test command (process group, private env,
+  timeout), write their profiles and reports only under the run directory,
+  and the tree is verified clean after them: a test that wrote into the clone
+  during a coverage run is an ERROR.
 - **Processes.** Commands run niced, in their own process group: SIGTERM to the
   group on timeout, SIGKILL 30 s later, leftovers killed after a normal exit.
 - **One run at a time per user**: a lock file under the user cache directory,

@@ -48,13 +48,14 @@ type junitDoc struct {
 
 var paramSuffix = regexp.MustCompile(`\[.*\]$`)
 
-func (pytestAdapter) run(ctx context.Context, rc *runCtx, units []string, only []string) (runResult, error) {
-	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
-	var ids []string
-	present := map[string]bool{}
+// pytestIDs builds the pytest test ids for units and only: "file::name" per
+// key when only != nil, the file itself otherwise. present names the units
+// that exist in the tree. Both the run and the coverage run build their ids
+// here, so a coverage run addresses exactly what the run addressed.
+func pytestIDs(rc *runCtx, units, only []string) (ids []string, present map[string]bool) {
+	present = map[string]bool{}
 	for _, u := range units {
 		if _, err := os.Stat(filepath.Join(rc.wt, u)); err != nil {
-			res.UnitErr[u] = "test file absent in this variant"
 			continue
 		}
 		present[u] = true
@@ -69,6 +70,17 @@ func (pytestAdapter) run(ctx context.Context, rc *runCtx, units []string, only [
 	} else {
 		for u := range present {
 			ids = append(ids, u)
+		}
+	}
+	return ids, present
+}
+
+func (pytestAdapter) run(ctx context.Context, rc *runCtx, units []string, only []string) (runResult, error) {
+	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
+	ids, present := pytestIDs(rc, units, only)
+	for _, u := range units {
+		if !present[u] {
+			res.UnitErr[u] = "test file absent in this variant"
 		}
 	}
 	if len(ids) == 0 {
@@ -134,4 +146,56 @@ func (pytestAdapter) run(ctx context.Context, rc *runCtx, units []string, only [
 
 func rank(o outcome) int {
 	return map[outcome]int{oSkip: 1, oPass: 2, oError: 3, oFail: 4}[o]
+}
+
+// pytestCovInstalled: pytest_cov imports with the chosen interpreter.
+func pytestCovInstalled(ctx context.Context, rc *runCtx) (bool, error) {
+	pr, err := rc.exec(ctx, rc.out, rc.python(), "-I", "-c", "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('pytest_cov') else 1)")
+	if err != nil {
+		return false, err
+	}
+	return pr.Exit == 0, nil
+}
+
+// cover runs the target test ids with pytest-cov at head, --cov=. from the
+// clone root. oxred writes the rcfile into rc.out (readable, not writable
+// from the sandbox; head's own coverage config cannot steer the run), so the
+// data file and the JSON report land under rc.iso.tmp.
+func (pytestAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, _ []string) (coverResult, error) {
+	ok, err := pytestCovInstalled(ctx, rc)
+	if err != nil {
+		return coverResult{}, err
+	}
+	if !ok {
+		return coverResult{Reason: "pytest-cov is not installed"}, nil
+	}
+	ids, _ := pytestIDs(rc, units, only)
+	if len(ids) == 0 {
+		return coverResult{Reason: "no test id of the targets is present in the tree"}, nil
+	}
+	cfg := filepath.Join(rc.out, "oxred.coveragerc")
+	rcfile := "[run]\ndata_file = " + filepath.Join(rc.iso.tmp, "oxred.coverage") + "\nbranch = False\n"
+	if err := os.WriteFile(cfg, []byte(rcfile), 0o644); err != nil {
+		return coverResult{}, err
+	}
+	jsonPath := filepath.Join(rc.iso.tmp, "oxred-cov.json")
+	args := []string{"-m", "pytest", "-p", "no:cacheprovider", "-q", "--cov=.", "--cov-config=" + cfg, "--cov-report=json:" + jsonPath}
+	args = append(args, ids...)
+	cmd := rc.python() + " " + strings.Join(args, " ")
+	pr, err := rc.exec(ctx, rc.wt, rc.python(), args...)
+	if err != nil {
+		return coverResult{Cmd: cmd}, err
+	}
+	if pr.Exit != 0 {
+		return coverResult{Reason: "pytest: " + tail(string(pr.Stdout)+string(pr.Stderr), 10), Cmd: cmd}, nil
+	}
+	data, rerr := os.ReadFile(jsonPath)
+	if rerr != nil {
+		return coverResult{Reason: "no coverage JSON report", Cmd: cmd}, nil
+	}
+	lines, perr := parseCoveragePyJSON(data, rc.wt)
+	if perr != nil {
+		return coverResult{Reason: perr.Error(), Cmd: cmd}, nil
+	}
+	return coverResult{Lines: lines, Cmd: cmd}, nil
 }

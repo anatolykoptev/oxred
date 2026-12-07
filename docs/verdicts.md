@@ -92,6 +92,16 @@ runner never ran it: a build tag, a runner config that excludes it),
     "killed_by": ["pkg::TestX"],
     "survived": ["pkg::TestY"]
   }],
+  "coverage": {
+    "supported": true,
+    "covered": 2,
+    "total": 5,
+    "reason": "pytest: pytest-cov is not installed"
+  },
+  "uncovered": [{
+    "file": "pkg/m.go",
+    "lines": [7, 8, 10]
+  }],
   "findings": [{
     "detector": "weakened_assert",
     "file": "...",
@@ -123,6 +133,6 @@ runner never ran it: a build tag, a runner config that excludes it),
 }
 ```
 
-Optional fields are omitted when empty. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
+Optional fields are omitted when empty. `coverage` and `uncovered` are omitted when no coverage step ran; `--no-coverage` runs nothing and reports `coverage.supported: false` with the reason instead. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
 
 For a Go build failure, `msg` starts with `build failed:` and carries the first 20 lines of compiler output, including failures in dependency packages. Paths inside the run directory are relative to it. The human report prints the same error detail under the affected test.

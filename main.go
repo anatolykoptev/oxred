@@ -67,6 +67,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	failOn := fs.String("fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
 	fs.StringVar(&o.jsonOut, "json", "", "write the JSON summary to this file instead of stdout")
 	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base PASS_TO_PASS run: turns off the REGRESSION and unidentified-test gates (the report explains which gates are off)")
+	fs.BoolVar(&o.noCoverage, "no-coverage", false, "skip the coverage run of the changed lines")
 	fs.Var(&lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")
 	fs.BoolVar(&o.noSandbox, "no-sandbox", false, "run test code without sandbox-exec (macOS); the JSON records sandbox: off")
 	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
@@ -259,6 +260,17 @@ func writeHuman(out io.Writer, r *report) {
 	}
 	for _, t := range r.Tried {
 		fmt.Fprintf(w, "  tried %s: %s\n", t.Variant, t.Result)
+	}
+	if r.Coverage != nil {
+		if r.Coverage.Supported {
+			fmt.Fprintf(w, "  coverage: %d of %d changed production lines run by the diff-derived tests\n", r.Coverage.Covered, r.Coverage.Total)
+		}
+		if r.Coverage.Reason != "" {
+			fmt.Fprintf(w, "  coverage: not measured: %s\n", r.Coverage.Reason)
+		}
+		for _, u := range r.Uncovered {
+			fmt.Fprintf(w, "  uncovered %s: lines %s\n", u.File, lineRanges(u.Lines))
+		}
 	}
 	if r.Holdout != nil {
 		fmt.Fprintf(w, "  holdout: %s (%d tests)\n", r.Holdout.Status, len(r.Holdout.Tests))

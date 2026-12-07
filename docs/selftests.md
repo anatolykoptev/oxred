@@ -13,3 +13,5 @@ scrubbing, private HOME, timeout and process-group kill, `--link` copies, symlin
 paths, planted git config in the clone, a forged runner report, the read-only
 Go build cache, sandbox denial of writes, reads under the caller's home, the network,
 host loopback listeners and the Keychain, and a linked worktree as `--repo`.
+
+The diff-coverage step has Go fixtures: a partly covered change (review-only `uncovered_change` findings, the verdict unchanged), an all-covered change, and `--no-coverage`; the Vitest and pytest coverage paths are covered by their parser tests only.

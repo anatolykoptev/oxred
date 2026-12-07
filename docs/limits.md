@@ -61,3 +61,13 @@
   non-assert line of such a test is not seen.
 - An incomplete declaration-level revert (one file could not be reverted)
   sends passing tests on to the mutants instead of `NOT_RED`.
+- The coverage step shows execution, not that anything is asserted: a test
+  that calls a changed line without checking its result still counts as
+  covered.
+- The Go coverage profile is a plain file in the run directory that test code
+  could rewrite (the pytest and Vitest reports of this step are plain files
+  too), which is why the result is review-only.
+- TypeScript and Python count only the first line of a multi-line statement:
+  a changed continuation line of one statement falls outside the measurement.
+- The Vitest and pytest coverage paths have no end-to-end fixture yet: their
+  run paths are covered by the parser tests only.

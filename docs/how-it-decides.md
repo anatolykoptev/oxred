@@ -83,6 +83,14 @@ git in the clone (see [Safety and isolation](safety.md)).
    off the test's path). Passing every stub of the change's own new functions
    is `NOT_RED`.
 
+## Coverage of the change
+
+After the ladder, oxred reruns the diff-derived tests that passed at head, once more at head with coverage on, and maps the coverage data onto the added or modified lines of the changed production files (`--no-coverage` skips the step). The result is review-only: it never changes the verdict or the exit code, and one `uncovered_change` finding per contiguous range of uncovered lines fires only through an explicit `--fail-on uncovered_change`.
+
+Per language, and only when the tool is installed: Go runs `go test -covermode=set -coverpkg=<the import paths of the packages of the changed production files> -coverprofile=<a file in the run dir>`; Vitest runs with the v8 provider (`@vitest/coverage-v8` must be in the linked `node_modules`; `--coverage.include` names every changed TS/JS production file, because Vitest 4/5 report only loaded files without it); pytest runs with `--cov=.` (pytest-cov must import with the chosen interpreter). A language whose coverage tool is missing is "not measured": the JSON `coverage.reason` says so and the run never fails because of it.
+
+Line rules: a Go profile block `file:SL.SC,EL.EC` covers lines SL..EL, except that an end column of 1 means the block ends at the start of line EL, so the last covered line is EL-1; a line is executable when some block covers it and covered only when every block covering it ran (two blocks on one line, one never run, means the line is uncovered). Istanbul (Vitest) counts a statement on its first line only and a line is covered when every statement starting on it ran. coverage.py (pytest) reports executed and missing lines directly. A changed line that the coverage data does not list counts nowhere, and the reason names the file as "not in the coverage data".
+
 ## API-shape failures in dynamic languages
 
 In TypeScript and Python a missing symbol is a runtime error, not a compile error.

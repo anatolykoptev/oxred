@@ -71,6 +71,11 @@ type adapter interface {
 	parse(ctx context.Context, rc *runCtx, path string, src []byte) (parsed, error)
 	// run runs whole units, or only the named tests (keys) when only != nil.
 	run(ctx context.Context, rc *runCtx, units []string, only []string) (runResult, error)
+	// cover runs the named tests (keys) at head with coverage on and maps
+	// the report onto repo-relative paths. prod are the changed production
+	// files of this language. A non-empty Reason with nil Lines is "not
+	// measured, and why", never a failed run.
+	cover(ctx context.Context, rc *runCtx, units, only, prod []string) (coverResult, error)
 	// scope lists every test file in a unit at head (Go: all _test.go of the package).
 	scope(ctx context.Context, rc *runCtx, unit string) []string
 }

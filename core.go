@@ -24,6 +24,7 @@ type options struct {
 	maxMutants                int
 	jsonOut                   string
 	noP2P, keep, noSandbox    bool
+	noCoverage                bool
 	loopbackPorts             []int
 	failOn                    map[string]bool
 }
@@ -121,37 +122,55 @@ type mutantReport struct {
 	Survived []string `json:"survived,omitempty"`
 }
 
+// coverageReport is the review-only coverage step: Supported when at least
+// one adapter was measured, Covered of Total changed production lines the
+// diff-derived tests execute, Reason naming what was not measured.
+type coverageReport struct {
+	Supported bool   `json:"supported"`
+	Covered   int    `json:"covered"`
+	Total     int    `json:"total"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+// uncoveredFile is one file with its uncovered changed lines, ascending.
+type uncoveredFile struct {
+	File  string `json:"file"`
+	Lines []int  `json:"lines"`
+}
+
 type report struct {
-	Tool        string         `json:"tool"`
-	Repo        string         `json:"repo"`
-	BaseRef     string         `json:"base_ref"`
-	Head        string         `json:"head"`
-	MergeBase   string         `json:"merge_base"`
-	Verdict     string         `json:"verdict"`
-	ExitCode    int            `json:"exit_code"`
-	Reason      string         `json:"reason,omitempty"`
-	Adapters    []string       `json:"adapters"`
-	ProdFiles   []string       `json:"prod_files"`
-	TestFiles   []string       `json:"test_files"`
-	KeptFiles   []string       `json:"kept_files_not_reverted"`
-	NarrowedBy  []string       `json:"prod_narrowed_by,omitempty"`
-	Tests       []*testReport  `json:"tests"`
-	NotGuarding []string       `json:"not_guarding"`
-	Deleted     []string       `json:"deleted_tests,omitempty"`
-	Moved       []string       `json:"moved_tests,omitempty"`
-	Tried       []tried        `json:"tried"`
-	Mutants     []mutantReport `json:"mutants,omitempty"`
-	Findings    []finding      `json:"findings"`
-	Holdout     *holdoutReport `json:"holdout,omitempty"`
-	Exempt      []string       `json:"exempt,omitempty"`
-	Commands    []string       `json:"commands"`
-	Runs        []runSummary   `json:"runs"`
-	DurationS   float64        `json:"duration_s"`
-	Error       string         `json:"error,omitempty"`
-	Sandbox     string         `json:"sandbox"`
-	Gates       string         `json:"gates"` // "on", or "off: ..." under --no-p2p
-	Setup       []string       `json:"setup,omitempty"`
-	RunDir      string         `json:"run_dir,omitempty"`
+	Tool        string          `json:"tool"`
+	Repo        string          `json:"repo"`
+	BaseRef     string          `json:"base_ref"`
+	Head        string          `json:"head"`
+	MergeBase   string          `json:"merge_base"`
+	Verdict     string          `json:"verdict"`
+	ExitCode    int             `json:"exit_code"`
+	Reason      string          `json:"reason,omitempty"`
+	Adapters    []string        `json:"adapters"`
+	ProdFiles   []string        `json:"prod_files"`
+	TestFiles   []string        `json:"test_files"`
+	KeptFiles   []string        `json:"kept_files_not_reverted"`
+	NarrowedBy  []string        `json:"prod_narrowed_by,omitempty"`
+	Tests       []*testReport   `json:"tests"`
+	NotGuarding []string        `json:"not_guarding"`
+	Deleted     []string        `json:"deleted_tests,omitempty"`
+	Moved       []string        `json:"moved_tests,omitempty"`
+	Tried       []tried         `json:"tried"`
+	Mutants     []mutantReport  `json:"mutants,omitempty"`
+	Coverage    *coverageReport `json:"coverage,omitempty"`
+	Uncovered   []uncoveredFile `json:"uncovered,omitempty"`
+	Findings    []finding       `json:"findings"`
+	Holdout     *holdoutReport  `json:"holdout,omitempty"`
+	Exempt      []string        `json:"exempt,omitempty"`
+	Commands    []string        `json:"commands"`
+	Runs        []runSummary    `json:"runs"`
+	DurationS   float64         `json:"duration_s"`
+	Error       string          `json:"error,omitempty"`
+	Sandbox     string          `json:"sandbox"`
+	Gates       string          `json:"gates"` // "on", or "off: ..." under --no-p2p
+	Setup       []string        `json:"setup,omitempty"`
+	RunDir      string          `json:"run_dir,omitempty"`
 }
 
 type runSummary struct {
@@ -345,6 +364,11 @@ func run(ctx context.Context, o *options) (*report, error) {
 		return r.finish("NO_TESTS", "the changed test files add or change no test function"), nil
 	}
 	if err := r.execute(ctx, t); err != nil {
+		return rep, err
+	}
+	// findings must exist before overall(): a --fail-on uncovered_change gates
+	// the verdict like every other detector
+	if err := r.coverage(ctx, t); err != nil {
 		return rep, err
 	}
 	return r.finish(r.overall()), nil
