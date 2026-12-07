@@ -249,7 +249,7 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 			continue
 		}
 		if e.ImportPath != "" && (e.Action == "build-output" || e.Action == "build-fail") {
-			add(build, strings.SplitN(e.ImportPath, " ", 2)[0], e.Output)
+			add(build, e.ImportPath, e.Output)
 			continue
 		}
 		u := unitOf(e.Package)
@@ -276,8 +276,7 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 			pkgDone[u] = true
 			if e.Action == "fail" && e.FailedBuild != "" {
 				msg := "build failed"
-				failed := strings.SplitN(e.FailedBuild, " ", 2)[0]
-				if b := build[failed]; b != nil && b.Len() > 0 {
+				if b := build[e.FailedBuild]; b != nil && b.Len() > 0 {
 					msg += ":\n" + firstLines(relRunPaths(b.String(), runDir), 20)
 				}
 				res.UnitErr[u] = msg

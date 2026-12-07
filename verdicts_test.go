@@ -500,6 +500,24 @@ func TestNoP2PGatesOff(t *testing.T) {
 	}
 }
 
+func TestParseGoEventsBuildVariantsSeparate(t *testing.T) {
+	pr := procResult{Stdout: []byte(`{"ImportPath":"fx/dep","Action":"build-output","Output":"prod error\n"}
+{"ImportPath":"fx/dep","Action":"build-fail"}
+{"ImportPath":"fx/dep [fx/dep.test]","Action":"build-output","Output":"test error\n"}
+{"ImportPath":"fx/dep [fx/dep.test]","Action":"build-fail"}
+{"Action":"fail","Package":"fx","FailedBuild":"fx/dep"}
+`)}
+	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
+	parseGoEvents(pr, map[string]string{"fx": "."}, &res, "")
+	msg := res.UnitErr["."]
+	if !strings.Contains(msg, "prod error") {
+		t.Errorf("plain build error missing: %q", msg)
+	}
+	if strings.Contains(msg, "test error") {
+		t.Errorf("test-only build error mixed into the plain build: %q", msg)
+	}
+}
+
 func TestBuildDetailFirstLinesAndRunPaths(t *testing.T) {
 	run := filepath.Join(string(os.PathSeparator), "tmp", "oxred-run-fixture")
 	var b strings.Builder
@@ -533,6 +551,27 @@ func TestWriteHumanShowsHeadErrorDetail(t *testing.T) {
 	out := buf.String()
 	if !strings.Contains(out, "\n    # fx/dep\n") || !strings.Contains(out, "\n    dep/dep.go:3:27: undefined: missingValue\n") {
 		t.Errorf("text report hides the compiler output: %s", out)
+	}
+}
+
+func TestWriteHumanEscapesTerminalControl(t *testing.T) {
+	var buf bytes.Buffer
+	writeHuman(&buf, &report{
+		Verdict: "HEAD_FAILS",
+		Tests: []*testReport{{
+			ID:      "pkg::TestValue",
+			Kind:    "new",
+			Verdict: vHeadFails,
+			Reason:  "build/collection/setup error at head",
+			Head:    []tres{{O: oError, Msg: "build failed:\n\x1b[2K\x1b[1G# fx/dep\r\n\x1b]8;;https://evil.invalid\adep/dep.go:1:1: bad\x1b]8;;\a"}},
+		}},
+	})
+	out := buf.String()
+	if strings.ContainsAny(out, "\x1b\r\a") {
+		t.Errorf("text report carries terminal control characters: %q", out)
+	}
+	if !strings.Contains(out, "# fx/dep") || !strings.Contains(out, "dep/dep.go:1:1: bad") {
+		t.Errorf("text report lost the compiler text: %q", out)
 	}
 }
 

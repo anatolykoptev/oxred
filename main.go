@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 type multi []string
@@ -192,7 +193,21 @@ func lockHost(stderr io.Writer) (func(), error) {
 	}
 }
 
-func writeHuman(w io.Writer, r *report) {
+func terminalSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func writeHuman(out io.Writer, r *report) {
+	var buf strings.Builder
+	w := &buf
 	short := func(s string) string {
 		if len(s) > 12 {
 			return s[:12]
@@ -258,4 +273,5 @@ func writeHuman(w io.Writer, r *report) {
 		}
 		fmt.Fprintf(w, "  finding %s %s: %s\n", f.Detector, loc, f.Text)
 	}
+	_, _ = io.WriteString(out, terminalSafe(buf.String()))
 }
