@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.2](https://github.com/anatolykoptev/oxred/compare/v0.1.1...v0.1.2) (2026-12-07)
+
+
+### Fixed
+
+* **pytest:** use the repo's .venv and report a missing import as INCONCLUSIVE ([#8](https://github.com/anatolykoptev/oxred/issues/8)) ([#12](https://github.com/anatolykoptev/oxred/issues/12)) ([82e5120](https://github.com/anatolykoptev/oxred/commit/82e5120297cff30f18749852a5c557324f155dd5))
+
 ## [0.1.1](https://github.com/anatolykoptev/oxred/compare/v0.1.0...v0.1.1) (2026-12-07)
 
 
