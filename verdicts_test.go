@@ -106,6 +106,45 @@ func TestVitestNewSymbol(t *testing.T) {
 	})
 }
 
+// A pytest run that dies at head on a missing import (a conftest it cannot
+// import) is an environment failure, never HEAD_FAILS: INCONCLUSIVE, with a
+// reason naming the interpreter and the module only. Mutation: map the import
+// error back to HEAD_FAILS and this fails by assertion.
+func TestPytestMissingImportInconclusive(t *testing.T) {
+	stub := filepath.Join(t.TempDir(), "fakepython")
+	const marker = "MK-7c4f19-marker"
+	script := "#!/bin/sh\n" +
+		"echo '" + marker + "'\n" +
+		"echo \"ImportError while loading conftest 'conftest.py'.\" >&2\n" +
+		"echo \"ModuleNotFoundError: No module named 'psycopg'\" >&2\n" +
+		"exit 4\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n"},
+		map[string]string{
+			"lib.py":            "def f(x):\n    return abs(x)\n",
+			"tests/test_lib.py": "from lib import f\n\ndef test_abs():\n    assert f(-2) == 2\n",
+		})
+	r := f.run("--python", stub)
+	expect(t, r, "INCONCLUSIVE", map[string]string{"test_abs": vInconclusive})
+	if r.ExitCode != 19 {
+		t.Errorf("exit %d, want 19", r.ExitCode)
+	}
+	if len(r.Tests) != 1 {
+		t.Fatalf("want one test report, got %d", len(r.Tests))
+	}
+	reason := r.Tests[0].Reason
+	for _, want := range []string{"psycopg", stub} {
+		if !strings.Contains(reason, want) {
+			t.Errorf("reason %q does not name %q", reason, want)
+		}
+	}
+	if strings.Contains(reason, marker) {
+		t.Errorf("reason %q quotes the runner output (planted marker)", reason)
+	}
+}
+
 // ---- B2: regression and --fail-on ----------------------------------------------
 
 func TestFailOn(t *testing.T) {

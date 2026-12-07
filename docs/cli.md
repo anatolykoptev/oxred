@@ -20,7 +20,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--link NAME[=SRC]` | copy `SRC` (default `REPO/NAME`) into the throwaway clone: `node_modules`, `.venv`. An APFS clone or reflink where the filesystem has one, so it is cheap; test code cannot write into the source. A copied virtualenv has its editable-install paths repointed at the clone |
 | `--holdout DIR` | held-out test files laid out like the repository (`DIR/tests/test_x.py`); copied in at head only; all must pass both head runs |
 | `--exempt ID` | exempt a diff-derived test from the RED requirement (repeatable; echoed in the JSON). An exempt test still must pass at head |
-| `--python PATH` | interpreter for pytest (default `.venv/bin/python` inside the clone, else `python3`) |
+| `--python PATH` | interpreter for pytest (default: `.venv/bin/python` inside the clone, else the repository's own `.venv/bin/python`, else `python3`) |
 | `--js-root DIR` | repository-relative directory where Vitest runs (default `.`) |
 | `--vitest-arg ARG` | extra argument for `vitest run` (repeatable) |
 | `--go-tags TAGS` | build tags for `go test` |
