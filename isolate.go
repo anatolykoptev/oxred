@@ -254,7 +254,7 @@ func newIsolation(ctx context.Context, rc *runCtx, run string, noSandbox bool) (
 // /usr/bin/clang is an xcrun shim: inside the sandbox it can neither read
 // nor write xcrun's lookup cache or clang's module cache in the per-user
 // /var/folders dir, so every cgo compile re-resolved the SDK and rebuilt the
-// system modules (vaelor ./internal/embeddings: 47 s per build, 4.7 s with
+// system modules (in a cgo-heavy Go repo: 47 s per build, 4.7 s with
 // these set). Values the caller set are kept; the module cache goes to the
 // run dir either way.
 func cToolchainEnv(ctx context.Context, cache string) []string {

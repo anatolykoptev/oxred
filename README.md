@@ -1,52 +1,40 @@
 # oxred
 
-Do a change's new tests actually guard the change?
+## What oxred does
 
-AI coding agents (and hurried humans) often ship a fix together with a test
-that passes whether or not the fix is there: it calls a helper instead of the
-code path that changed, its assertion cannot fail, it is skipped, or it only
-"fails" on the old code because a new symbol does not compile. A green CI run
-says nothing about any of that.
+oxred checks whether the tests added or changed by a pull request really guard that pull request's production change.
+It runs those tests at the PR head, then reruns them against a throwaway copy in which the production change is reverted to the merge-base: a guarding test must pass at head and fail on the reverted code by a real test failure (an assertion, panic, or wrong value), not by a build, import, or collection error.
+For Go (`go test -json`), TypeScript/JavaScript (Vitest JSON reporter), and Python (pytest JUnit XML), it also checks pre-existing tests for regressions, can run held-out tests, and reports diff-level test-cheating patterns beside a machine-readable verdict.
 
-`oxred` answers the SWE-bench FAIL_TO_PASS question for one pull request:
+## Why it exists
 
-- every test the PR adds or changes must **fail on the pre-change production
-  code by a real test failure** (an assertion, a panic, a wrong value), not by
-  a build, import or collection error, and **pass on the PR head, twice**;
-- tests that already existed in the touched scope and passed before must
-  still pass (PASS_TO_PASS). The scope is what the runner addresses: for Go,
-  every package with a changed test or production file; for Python and
-  TypeScript, the changed test files only (a pre-existing test in an
-  untouched file is not run);
-- diff-level cheat patterns (skipped or weakened tests, production code that
-  detects the test runner, swallowed errors, ...) are reported as named
-  findings beside the verdict;
-- optional **held-out tests**, which the author of the change never saw, must
-  pass on head: the counter to "fixed only the example from the issue".
-
-It runs Go (`go test -json`), TypeScript/JavaScript (Vitest JSON reporter) and
-Python (pytest JUnit XML). Every outcome comes from the runner's structured
-output, never from matching prose.
+A coding agent, or a hurried human, can ship a fix together with a test that passes whether or not the fix is there: the test calls a helper instead of the changed path, its assertion cannot fail, it is skipped, or it "fails" on the old code only because a new symbol does not compile.
+A green CI run does not catch any of that.
+Every test outcome in oxred comes from the runner's structured output, never from matching prose.
 
 ## Install
 
 ```
-go install github.com/anatolykoptev/oxred@latest     # or: go build -o ~/.local/bin/oxred .
+go install github.com/anatolykoptev/oxred@latest
 ```
 
-Go 1.27+ to build. At run time: `git`; `go` for Go repos; `node` and the
-repo's own `vitest` and `typescript` (<= 6: TypeScript 7 has no stable JS
-compiler API yet) for TS repos; `python3` with `pytest` for Python repos.
+Go 1.27+ is required to build oxred. At run time you need `git`; `go` for Go repos; `node` plus the checked repo's own `vitest` and `typescript` for TypeScript/JavaScript repos (TypeScript must be <= 6 because TypeScript 7 has no stable JavaScript compiler API yet); and `python3` with `pytest` for Python repos.
 
-## Usage
+## Quick start
+
+Check a pull request (this uses `gh` to resolve the PR's base and head commits):
 
 ```
-oxred --repo PATH --base BASE --head HEAD [flags]
-oxred --repo PATH --pr N [flags]          # asks gh for the PR's base and head
+oxred --repo PATH --pr N
 ```
 
-The check always runs from `merge-base(BASE, HEAD)` to `HEAD`, so passing the
-base branch tip is fine. For a pull request by hand:
+Or check any two revisions directly:
+
+```
+oxred --repo PATH --base BASE --head HEAD
+```
+
+`--base` and `--head` may be any commits. oxred always runs the comparison from `merge-base(BASE, HEAD)` to `HEAD`, so passing the base branch tip is fine. To resolve a pull request by hand:
 
 ```
 gh pr view N --json baseRefOid,headRefOid          # BASE = baseRefOid, HEAD = headRefOid
@@ -54,13 +42,21 @@ git fetch origin <baseRefOid> <headRefOid>         # oxred also fetches a missin
 git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
 ```
 
+The JSON summary goes to stdout (or to `--json`), and a short human report goes to stderr.
+
+### Flags
+
 | Flag | Meaning |
 |---|---|
+| `--repo DIR` | git checkout or linked worktree to check (default `.`); it is never modified because oxred uses a throwaway shared clone |
+| `--pr N` | pull request number; needs `gh` |
+| `--base REF` | base revision |
+| `--head REF` | head revision |
 | `--prod PATH` | narrow the production set to these files/dirs (repeatable). Default: every changed file that is not test-side or kept (below) |
 | `--link NAME[=SRC]` | copy `SRC` (default `REPO/NAME`) into the throwaway clone: `node_modules`, `.venv`. An APFS clone or reflink where the filesystem has one, so it is cheap; test code can never write into the source. A copied virtualenv has its editable-install paths repointed at the clone |
 | `--holdout DIR` | held-out test files laid out like the repo (`DIR/tests/test_x.py`); copied in at head only; all must pass twice |
-| `--exempt ID` | the orchestrator exempts a diff-derived test from the RED requirement (repeatable; echoed in the JSON) |
-| `--python PATH` | interpreter for pytest (default `WORKTREE/.venv/bin/python`, else `python3`) |
+| `--exempt ID` | exempt a diff-derived test from the RED requirement (repeatable; echoed in the JSON). An exempt test still must pass at head |
+| `--python PATH` | interpreter for pytest (default `CLONE/.venv/bin/python`, else `python3`) |
 | `--js-root DIR` | repo-relative dir where Vitest runs (default `.`) |
 | `--vitest-arg ARG` | extra argument for `vitest run` (repeatable) |
 | `--go-tags TAGS` | build tags for `go test` |
@@ -75,8 +71,6 @@ git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
 
 Environment: `OXRED_LOCK` (lock file path, default under the user cache
 dir) and `OXRED_LOCK_WAIT` (how long to wait for another run, default 30m).
-
-The JSON summary goes to stdout (or `--json`), a short human report to stderr.
 
 ## Verdicts and exit codes
 
@@ -108,6 +102,8 @@ runner never ran it: a build tag, a runner config that excludes it),
 `INCONCLUSIVE`, `NO_PROD_CHANGE`.
 
 ## How it decides
+
+**Scope.** For Go, PASS_TO_PASS covers every package with a changed test or production file. For Python and TypeScript, it covers the changed test files only: a pre-existing test in an untouched file is not run.
 
 **Which tests.** From the diff, never from the author: test functions added
 or changed between merge-base and head (Go: `go/ast` over `func TestX(t
@@ -194,7 +190,7 @@ If the declaration-level revert of a file fails, that file stays at head; a
 test that passes on such an incomplete revert goes on to the single-unit
 mutants rather than being called NOT_RED.
 
-## Findings (diff-level detectors)
+## Detectors
 
 All patterns live in one table per language (`patterns.go`).
 
@@ -222,10 +218,10 @@ coder's own test uses that example. The real counter is `--holdout`: whoever
 writes the task also writes a few tests on other inputs that the coder never
 sees.
 
-## Safety
+## Isolation and runner handling
 
-Test code is untrusted: a coding agent wrote it. What oxred enforces, and
-nothing more:
+Test code is untrusted: it may come from an untrusted author or a coding agent.
+Separate from the macOS sandbox profile, oxred enforces:
 
 - **The caller's checkout is never touched.** The tree is a standalone `git
   clone --shared` (origin removed) inside a private run dir. It reads your
@@ -264,36 +260,39 @@ nothing more:
   oxred reads; no report file sits where test code can rewrite it. A stream
   with more than one document, or from a runner killed by a signal, is an
   error, not a verdict.
-- **Sandbox (macOS).** Every test and parse command runs under `sandbox-exec`
-  with this profile (`sandbox.go`):
-  - writes: the run dir and `/dev` only, and not the run dir's `out/` (the
-    profiles themselves and the check-ignore repo live there);
-  - reads: denied under `/Users`, `/Volumes`, your per-user `/var/folders` dir,
-    `/private/tmp`, `/private/var/tmp` and `$TMPDIR`; allowed back only for
-    the run dir, `GOROOT`, the module cache, `GOCACHE` (read), the node and
-    python installs (and every symlink on the way to them), oxred's own
-    binary, your git object stores the clone borrows, and absolute symlink
-    targets inside `--link` copies. System paths (`/usr`, `/System`,
-    `/Library`, `/opt`, `/etc`) stay readable;
-  - network: no outbound connections except unix sockets inside the run dir
-    and loopback to ports nothing on the host was listening on when the
-    command started (a test's own `httptest` server or port-0 listener). The
-    host's listeners (a browser's CDP port, databases, dev servers) are read
-    with `netstat` before each command and denied; `--loopback-port` allows
-    one back;
-  - Mach services: no Keychain (`SecurityServer`, `securityd`),
-    LaunchServices, pasteboard or Apple Events, and no launchd job creation
-    (`launchctl submit`/`load`); `launchctl print` can still read launchd
-    state.
-
-  Where `sandbox-exec` is missing or cannot run (Linux; oxred itself
-  sandboxed), or with `--no-sandbox`, tests run anyway with a loud warning and
-  `"sandbox": "off: <reason>"` in the JSON. Use a container there if the code
-  is hostile.
 - **Processes.** Commands run niced, in their own process group: SIGTERM to the
   group on timeout, SIGKILL 30 s later, leftovers killed after a normal exit.
 - **One run at a time per user**: a lock file under the user cache dir,
   waited on with a message and a bound.
+
+## Safety
+
+The macOS sandbox itself enforces only the profile in `sandbox.go`:
+
+On macOS, every test and parse command runs under `sandbox-exec` with this profile (`sandbox.go`):
+- writes: the run dir and `/dev` only, and not the run dir's `out/` (the
+  profiles themselves and the check-ignore repo live there);
+- reads: denied under `/Users`, `/Volumes`, your per-user `/var/folders` dir,
+  `/private/tmp`, `/private/var/tmp` and `$TMPDIR`; allowed back only for
+  the run dir, `GOROOT`, the module cache, `GOCACHE` (read), the node and
+  python installs (and every symlink on the way to them), oxred's own
+  binary, your git object stores the clone borrows, and absolute symlink
+  targets inside `--link` copies. System paths (`/usr`, `/System`,
+  `/Library`, `/opt`, `/etc`) stay readable;
+- network: no outbound connections except unix sockets inside the run dir
+  and loopback to ports nothing on the host was listening on when the
+  command started (a test's own `httptest` server or port-0 listener). The
+  host's listeners (a browser's CDP port, databases, dev servers) are read
+  with `netstat` before each command and denied; `--loopback-port` allows
+  one back;
+- Mach services: no Keychain (`SecurityServer`, `securityd`),
+  LaunchServices, pasteboard or Apple Events; Apple Event sending and job
+  creation are denied.
+
+Where `sandbox-exec` is missing or cannot run (Linux; oxred itself
+sandboxed), or with `--no-sandbox`, tests run anyway with a loud warning and
+`"sandbox": "off: <reason>"` in the JSON. Use a container there if the code
+is hostile.
 
 ## JSON
 
@@ -331,9 +330,7 @@ bank of small attempts, one per cheat pattern; and the safety guards: env
 scrub, private HOME, timeout and process-group kill, `--link` copies, symlink
 paths, planted git config in the clone, a forged runner report, the read-only
 Go build cache, sandbox denial of writes, reads under your home, the network,
-host loopback listeners and the Keychain, a linked worktree as `--repo`. Each
-guard test was checked once by neutering its call site in a scratch copy. A
-missing runner fails the suite.
+host loopback listeners and the Keychain, a linked worktree as `--repo`. A missing runner fails the suite.
 
 ## Limits
 
@@ -393,26 +390,15 @@ missing runner fails the suite.
 - An incomplete declaration-level revert (one file could not be reverted)
   sends passing tests on to the mutants instead of `NOT_RED`.
 
-## Prior art
+## Prior art and credits
 
-Ideas, not code, were taken from:
+Ideas, not code, came from:
 
-- **SWE-bench** (MIT): the FAIL_TO_PASS / PASS_TO_PASS framing.
-- **citrustudio/fail-to-pass** (Apache-2.0): head tests over the base
-  snapshot, assertion-level failure from `go test -json` and Vitest JSON.
-- **bhaskargurram-ai/proofcheck** (MIT): undo each production hunk and see
-  which hunks the tests depend on (here: the fine revert and single-unit
-  mutants). Unlike proofcheck, a base that does not compile never counts as
-  fail-to-pass here.
-- **tranhuuhuy297/narc** (MIT): the cheat-rule vocabulary: skip-added,
-  test-deleted, assertion-weakened, tautology, test-env-branch,
-  error-swallowed, hardcoded-answer.
-- **agent-gate** (Apache-2.0): a PR must not loosen its own gate (here:
-  runner-config changes are flagged, the orchestrator owns every flag);
-  flaky reruns; rename-aware new-test counting.
-- **gremlins**, **cargo-mutants** `--in-diff`, **Stryker**: diff-scoped
-  mutation as the model for the single-unit mutants.
-- **SpecBench**: held-out tests as the measure of hard-coding.
+- **SWE-bench**: the FAIL_TO_PASS / PASS_TO_PASS framing.
+- **citrustudio/fail-to-pass**: head tests over the base snapshot, and assertion-level failure evidence from structured Go and Vitest output.
+- **proofcheck**: undo production hunks and see which ones the tests depend on; oxred's fine revert and single-unit mutants use the idea, but a base that does not compile never counts as fail-to-pass here.
+- **narc**: the cheat-rule vocabulary: skip-added, test-deleted, assertion-weakened, tautology, test-env-branch, error-swallowed and hardcoded-answer.
+- **Mutation testing** (`gremlins`, `cargo-mutants --in-diff`, `Stryker`): diff-scoped mutation as the model for the single-unit mutants.
 
 ## License
 
