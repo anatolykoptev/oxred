@@ -12,8 +12,20 @@
   trace here: that is a transcript check.
 - Vitest targets are matched by full test name; tests named by a computed
   expression or `it.each` templates are matched only if the names line up.
-- No diff-scoped mutation testing (gremlins, Stryker): the fine revert and
-  single-unit mutants stand in for the gate's narrower question.
+- The line mutant pass is Go only and carries only four of the reference
+  tool's operator families (comparison, condition-negation,
+  return-replacement, statement-deletion; ported from go-mutants, see
+  [prior art](prior-art.md) and [NOTICE](../NOTICE)). Left out on purpose: the
+  reference's arithmetic, boolean-connective, boolean-literal, bitwise,
+  branch-replacement, neutral-value, error-swallowing and labeled-branch
+  families; everything that needs `go/types` (named and generic result types,
+  error-typed results, type-based gates, panic introduction and termination
+  proofs); and the reference's suppression comments. The fine revert and the
+  single-unit mutants still stand in for the gate's narrower question.
+- A surviving line mutant is not proof of a weak test: an equivalent mutant
+  (a boundary the change never reaches, a rewrite the runner cannot observe)
+  survives by construction, and a mutant that does not build is counted as
+  `not_built`, never as a kill.
 - Go is addressed per top-level test function (`-run ^(TestA|TestB)$`): a
   changed subtest makes its whole parent test the target. pytest parameters
   and Go subtests fold onto their declaration.
@@ -79,3 +91,6 @@
   time budget makes coverage unavailable rather than partial.
 - TypeScript and Python count only the first line of a multi-line statement:
   a changed continuation line of one statement falls outside the measurement.
+- A line mutant that makes a loop never end is killed by Go's own `-timeout`,
+  not by an assertion: the run is a kill, but the evidence says only "this
+  change made the test hang".

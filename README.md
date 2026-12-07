@@ -4,7 +4,7 @@
 
 oxred checks whether the tests added or changed by a pull request really guard that pull request's production change.
 It runs those tests at the PR head, then reruns them against a throwaway copy in which the production change is reverted to the merge-base: a guarding test must pass at head and fail on the reverted code by a real test failure (an assertion, panic, or wrong value), not by a build, import, or collection error.
-For Go (`go test -json`), TypeScript/JavaScript (Vitest JSON reporter), and Python (pytest JUnit XML), it also checks pre-existing tests for regressions, can run held-out tests, and reports diff-level test-cheating patterns and the changed production lines no test executes beside a machine-readable verdict.
+For Go (`go test -json`), TypeScript/JavaScript (Vitest JSON reporter), and Python (pytest JUnit XML), it also checks pre-existing tests for regressions, can run held-out tests, and reports diff-level test-cheating patterns, the changed production lines no test executes and the changed lines no test notices beside a machine-readable verdict.
 
 ## Why it exists
 
