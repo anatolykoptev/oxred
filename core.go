@@ -206,7 +206,7 @@ func resolveRefs(ctx context.Context, o *options) (base, head string, err error)
 		cmd.Env = cleanEnv()
 		b, e := cmd.Output()
 		if e != nil {
-			return "", "", fmt.Errorf("gh pr view %d: %v", o.pr, e)
+			return "", "", fmt.Errorf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e)
 		}
 		var v struct{ BaseRefOid, HeadRefOid string }
 		if e := json.Unmarshal(b, &v); e != nil {
@@ -222,7 +222,7 @@ func ensureCommit(ctx context.Context, repo, ref string) (string, error) {
 		return sha, nil
 	}
 	if _, err := gitCmd(ctx, repo, "fetch", "--quiet", "origin", ref); err != nil {
-		return "", fmt.Errorf("commit %s not in %s and fetch failed: %v", ref, repo, err)
+		return "", fmt.Errorf("commit %s not in %s and fetching it from origin failed: %v (pass a commit the remote can serve)", ref, repo, err)
 	}
 	return gitOut(ctx, repo, "rev-parse", "--verify", ref+"^{commit}")
 }
@@ -306,7 +306,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 			src = filepath.Join(o.repo, name)
 		}
 		if !fileExists(src) {
-			return rep, fmt.Errorf("--link %s: source %s does not exist", name, src)
+			return rep, fmt.Errorf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src)
 		}
 		if err := t.link(ctx, name, src); err != nil {
 			return rep, err
@@ -384,7 +384,7 @@ func (r *runner) classifyFiles() error {
 	}
 	for _, n := range narrow {
 		if !used[n] {
-			return usageError{fmt.Sprintf("--prod %s matches no changed production file", n)}
+			return usageError{fmt.Sprintf("--prod %s matches no changed production file; use a path exactly as it appears in the diff, or omit --prod", n)}
 		}
 	}
 	r.rep.NarrowedBy = narrow
@@ -424,7 +424,7 @@ func (r *runner) loadHoldout() error {
 		return err
 	}
 	if len(r.holdout) == 0 {
-		return usageError{"--holdout " + dir + " holds no files"}
+		return usageError{"--holdout " + dir + " holds no files; point it at a directory laid out like the repository"}
 	}
 	for p := range r.holdout {
 		if a := adapterByName(testAdapterFor(p)); a != nil {

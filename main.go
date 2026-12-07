@@ -55,18 +55,18 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.head, "head", "", "head revision")
 	fs.Var(&prod, "prod", "narrow the production set to this path or dir (repeatable; default: every changed non-test file)")
 	fs.Var(&links, "link", "NAME[=SRC]: copy SRC (default REPO/NAME) into the clone, e.g. node_modules or .venv (repeatable; APFS clone/reflink when possible)")
-	fs.StringVar(&o.holdout, "holdout", "", "dir of held-out test files (repo-relative layout) copied in at head only; they must pass")
+	fs.StringVar(&o.holdout, "holdout", "", "dir of held-out test files (repo-relative layout) copied in at head only; they must pass both head runs")
 	fs.Var(&exempt, "exempt", "test id or name the orchestrator exempts from the RED requirement (repeatable, echoed in the JSON)")
 	fs.Var(&vargs, "vitest-arg", "extra argument for vitest run (repeatable)")
-	fs.StringVar(&o.python, "python", "", "python interpreter for pytest (default: CLONE/.venv/bin/python, else python3)")
+	fs.StringVar(&o.python, "python", "", "python interpreter for pytest (default: .venv/bin/python inside the clone, else python3)")
 	fs.StringVar(&o.goTags, "go-tags", "", "build tags for go test")
 	fs.StringVar(&o.jsRoot, "js-root", ".", "repo-relative dir where vitest runs (holds node_modules)")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "timeout per test command (TERM to the process group, KILL 30s later)")
 	fs.IntVar(&o.maxMutants, "max-mutants", 16, "cap on single-unit reverts in the last fallback")
 	failOn := fs.String("fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
 	fs.StringVar(&o.jsonOut, "json", "", "write the JSON summary to this file instead of stdout")
-	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base run: turns off the REGRESSION and unidentified-test gates (the report says gates: off)")
-	fs.Var(&lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default only the ephemeral range minus ports the host listens on)")
+	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base PASS_TO_PASS run: turns off the REGRESSION and unidentified-test gates (the report explains which gates are off)")
+	fs.Var(&lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")
 	fs.BoolVar(&o.noSandbox, "no-sandbox", false, "run test code without sandbox-exec (macOS); the JSON records sandbox: off")
 	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
 	if err := fs.Parse(args); err != nil {
@@ -80,7 +80,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		for _, p := range strings.Split(v, ",") {
 			n, err := strconv.Atoi(strings.TrimSpace(p))
 			if err != nil || n < 1 || n > 65535 {
-				fmt.Fprintf(stderr, "oxred: --loopback-port %q: want a port number\n", p)
+				fmt.Fprintf(stderr, "oxred: --loopback-port %q: use a port number from 1 to 65535\n", p)
 				return exitCodes["USAGE"]
 			}
 			o.loopbackPorts = append(o.loopbackPorts, n)
@@ -182,7 +182,7 @@ func lockHost(stderr io.Writer) (func(), error) {
 		}
 		if time.Now().After(deadline) {
 			f.Close()
-			return nil, fmt.Errorf("another oxred run holds %s; gave up after %s (OXRED_LOCK_WAIT)", p, lockWait())
+			return nil, fmt.Errorf("another oxred run holds %s; gave up after %s: wait for it to finish or raise OXRED_LOCK_WAIT", p, lockWait())
 		}
 		if !said {
 			fmt.Fprintf(stderr, "oxred: waiting for another run (lock %s, up to %s)\n", p, lockWait())
