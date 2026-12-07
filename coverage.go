@@ -13,13 +13,75 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 )
+
+// maxReportBytes caps the coverage reports oxred reads back: a forged
+// report can be arbitrarily large and its bytes would land in the parsers
+// (and, worst case, the process), so the read stops at the cap.
+const maxReportBytes = 64 << 20
+
+// readReportFile reads a coverage report the coverage tool wrote under the
+// run directory's root (rc.iso.tmp) back for oxred, outside the sandbox.
+// Test code that outlives its runner (an atexit hook, a late signal
+// handler) can replace the report path, so the read:
+//
+//   - resolves the path's parent directory and refuses anything that does
+//     not land inside root (a symlinked parent points the read elsewhere);
+//   - opens with O_NOFOLLOW and O_NONBLOCK (a symlink or FIFO at the path
+//     fails the open instead of redirecting the read or blocking it);
+//   - stats the open file descriptor and refuses anything that is not a
+//     regular file (FIFO, device, symlink target on a platform without
+//     O_NOFOLLOW);
+//   - reads at most maxReportBytes+1 bytes and refuses a larger report.
+//
+// The error text never contains the report's content, nor the run
+// directory's path (the reason goes into the public report): it names the
+// report by its base name and the refusal. A read failure is a coverage
+// Reason, never an error that fails the run.
+func readReportFile(path, root string) ([]byte, error) {
+	name := filepath.Base(path)
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("%s: run directory unreadable", name)
+	}
+	realDir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	if err != nil {
+		return nil, fmt.Errorf("%s: report directory unreadable", name)
+	}
+	if rel, err := filepath.Rel(realRoot, realDir); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil, fmt.Errorf("%s: report directory is outside the run directory", name)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, fmt.Errorf("%s: cannot open coverage report", name)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("%s: cannot stat coverage report", name)
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s: coverage report is not a regular file", name)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxReportBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s: cannot read coverage report", name)
+	}
+	if len(data) > maxReportBytes {
+		return nil, fmt.Errorf("%s: coverage report too large (cap %d MiB)", name, maxReportBytes>>20)
+	}
+	return data, nil
+}
 
 // coverResult is one adapter's coverage measurement: repo-relative file ->
 // executable line -> executed by the run. A non-empty Reason with nil Lines
@@ -49,19 +111,21 @@ func (r *runner) headPassing() []*target {
 }
 
 // changedLines are the added or modified lines of path at head: for every
-// -U0 hunk, each h.New[i] is the new-side line h.NewStart+i.
-func (r *runner) changedLines(ctx context.Context, path string) map[int]bool {
+// -U0 hunk, each h.New[i] is the new-side line h.NewStart+i. A diff
+// failure is returned: the caller records it as a coverage Reason instead
+// of silently counting the file as having no changed lines.
+func (r *runner) changedLines(ctx context.Context, path string) (map[int]bool, error) {
 	out := map[int]bool{}
 	hs, err := diffHunks(ctx, r.rc.repo, r.rc.mb, r.rc.head, path)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	for _, h := range hs {
 		for i := range h.New {
 			out[h.NewStart+i] = true
 		}
 	}
-	return out
+	return out, nil
 }
 
 // coverage measures the changed production lines of r.prod (status A or M,
@@ -159,7 +223,12 @@ func (r *runner) coverage(ctx context.Context, t *tree) error {
 	changed := map[string]map[int]bool{}
 	for _, lfs := range files {
 		for _, p := range lfs {
-			changed[p] = r.changedLines(ctx, p)
+			lines, err := r.changedLines(ctx, p)
+			if err != nil {
+				reasons = append(reasons, "diff failed for "+p)
+				continue
+			}
+			changed[p] = lines
 		}
 	}
 	covered, total, unc := changedLineCoverage(changed, cov)
@@ -301,29 +370,29 @@ func parseGoCover(data []byte) (map[string]map[int]bool, error) {
 		}
 		i := strings.LastIndex(ln, ":")
 		if i <= 0 {
-			return nil, fmt.Errorf("coverage profile: %q", ln)
+			return nil, profileLineErr(ln)
 		}
 		f := strings.Fields(ln[i+1:])
 		if len(f) < 3 {
-			return nil, fmt.Errorf("coverage profile: %q", ln)
+			return nil, profileLineErr(ln)
 		}
 		pos := strings.SplitN(f[0], ",", 2)
 		if len(pos) != 2 {
-			return nil, fmt.Errorf("coverage profile: %q", ln)
+			return nil, profileLineErr(ln)
 		}
 		n, err := strconv.Atoi(f[2])
 		if err != nil {
-			return nil, fmt.Errorf("coverage profile: %q", ln)
+			return nil, profileLineErr(ln)
 		}
 		parsePos := func(s string) (int, int, error) {
 			lc := strings.SplitN(s, ".", 2)
 			if len(lc) != 2 {
-				return 0, 0, fmt.Errorf("coverage profile: %q", ln)
+				return 0, 0, profileLineErr(ln)
 			}
 			l, err1 := strconv.Atoi(lc[0])
 			c, err2 := strconv.Atoi(lc[1])
 			if err1 != nil || err2 != nil {
-				return 0, 0, fmt.Errorf("coverage profile: %q", ln)
+				return 0, 0, profileLineErr(ln)
 			}
 			return l, c, nil
 		}
@@ -336,6 +405,9 @@ func parseGoCover(data []byte) (map[string]map[int]bool, error) {
 			return nil, err
 		}
 		blocks = append(blocks, block{file: ln[:i], sl: sl, el: el, ec: ec, count: n})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, errors.New("coverage profile: a line exceeds the 16 MiB scan bound")
 	}
 	exec := map[string]map[int]bool{}
 	cov := map[string]map[int]bool{}
@@ -367,6 +439,32 @@ func parseGoCover(data []byte) (map[string]map[int]bool, error) {
 	return out, nil
 }
 
+// profileLineErr renders an offending coverage profile line for an error:
+// the line is untrusted and the error text becomes a Reason in the public
+// report, so at most the first 40 bytes of it are quoted, and a line whose
+// quoted form would still grow past the bound (%q multiplies control bytes)
+// is reported by its length only.
+func profileLineErr(ln string) error {
+	n := len(ln)
+	if n > 40 {
+		ln = ln[:40]
+	}
+	if q := strconv.Quote(ln); len(q) <= 60 {
+		return fmt.Errorf("coverage profile: %s", q)
+	}
+	return fmt.Errorf("coverage profile: malformed line of %d bytes", n)
+}
+
+// decodeErr renders a JSON decode failure of an untrusted coverage report
+// for the public report: the report's content never appears in the error,
+// a syntax error keeps only its offset.
+func decodeErr(prefix string, err error) error {
+	if syn, ok := errors.AsType[*json.SyntaxError](err); ok {
+		return fmt.Errorf("%s: malformed JSON at offset %d", prefix, syn.Offset)
+	}
+	return fmt.Errorf("%s: malformed report", prefix)
+}
+
 // parseIstanbulCover reads an istanbul coverage JSON (what Vitest writes as
 // coverage-final.json) keyed by absolute file path. Executable lines are the
 // start lines of statements; a line is covered only when every statement
@@ -382,7 +480,7 @@ func parseIstanbulCover(data []byte, wt string) (map[string]map[int]bool, error)
 		S map[string]int `json:"s"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("istanbul coverage: %w", err)
+		return nil, decodeErr("istanbul coverage", err)
 	}
 	out := map[string]map[int]bool{}
 	for p, f := range doc {
@@ -414,7 +512,7 @@ func parseCoveragePyJSON(data []byte, wt string) (map[string]map[int]bool, error
 		} `json:"files"`
 	}
 	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("coverage.py JSON: %w", err)
+		return nil, decodeErr("coverage.py JSON", err)
 	}
 	out := map[string]map[int]bool{}
 	for p, f := range doc.Files {

@@ -74,9 +74,9 @@ func (v vitestAdapter) cover(ctx context.Context, rc *runCtx, units, _ []string,
 	if pr.Exit != 0 {
 		return coverResult{Reason: "vitest: " + tail(string(pr.Stdout)+string(pr.Stderr), 10), Cmd: cmd}, nil
 	}
-	data, rerr := os.ReadFile(filepath.Join(dir, "coverage-final.json"))
+	data, rerr := readReportFile(filepath.Join(dir, "coverage-final.json"), rc.iso.tmp)
 	if rerr != nil {
-		return coverResult{Reason: "no coverage-final.json in the reports directory", Cmd: cmd}, nil
+		return coverResult{Reason: rerr.Error(), Cmd: cmd}, nil
 	}
 	lines, perr := parseIstanbulCover(data, rc.wt)
 	if perr != nil {

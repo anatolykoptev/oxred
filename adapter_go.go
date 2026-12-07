@@ -315,9 +315,9 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 		if pr.Exit != 0 {
 			return coverResult{Reason: "go test: " + tail(string(pr.Stdout)+string(pr.Stderr), 10), Cmd: strings.Join(cmds, " ; ")}, nil
 		}
-		data, rerr := os.ReadFile(prof)
+		data, rerr := readReportFile(prof, rc.iso.tmp)
 		if rerr != nil {
-			return coverResult{Reason: "no coverage profile written: " + tail(string(pr.Stderr), 10), Cmd: strings.Join(cmds, " ; ")}, nil
+			return coverResult{Reason: rerr.Error(), Cmd: strings.Join(cmds, " ; ")}, nil
 		}
 		m, perr := parseGoCover(data)
 		if perr != nil {

@@ -189,9 +189,9 @@ func (pytestAdapter) cover(ctx context.Context, rc *runCtx, units, only []string
 	if pr.Exit != 0 {
 		return coverResult{Reason: "pytest: " + tail(string(pr.Stdout)+string(pr.Stderr), 10), Cmd: cmd}, nil
 	}
-	data, rerr := os.ReadFile(jsonPath)
+	data, rerr := readReportFile(jsonPath, rc.iso.tmp)
 	if rerr != nil {
-		return coverResult{Reason: "no coverage JSON report", Cmd: cmd}, nil
+		return coverResult{Reason: rerr.Error(), Cmd: cmd}, nil
 	}
 	lines, perr := parseCoveragePyJSON(data, rc.wt)
 	if perr != nil {

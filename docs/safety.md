@@ -45,9 +45,18 @@ Separate from the macOS sandbox profile, oxred enforces:
   error, not a verdict.
 - **The coverage run is a test run.** Its commands go through the same
   sandboxed exec path as every test command (process group, private env,
-  timeout), write their profiles and reports only under the run directory,
-  and the tree is verified clean after them: a test that wrote into the clone
-  during a coverage run is an ERROR.
+  timeout), and the tree is verified clean after them: a test that wrote
+  into the clone during a coverage run is an ERROR. But its profiles and
+  reports are plain files in the run directory — unlike the verdict reports
+  over the pipe, they sit where test code can rewrite them: code that
+  outlives its runner (an `atexit` hook, a late signal handler) can replace
+  a report with a symlink, a FIFO or a giant file. oxred reads them back
+  through one bounded reader: the path's parent must resolve inside the run
+  directory, the open is `O_NOFOLLOW|O_NONBLOCK`, the open file descriptor
+  must be a regular file, and the read stops at 64 MiB. A forged report can
+  therefore only mislead the review-only coverage result — it can also hide
+  uncovered lines, so `--fail-on uncovered_change` is not a trustworthy
+  gate against a hostile author.
 - **Processes.** Commands run niced, in their own process group: SIGTERM to the
   group on timeout, SIGKILL 30 s later, leftovers killed after a normal exit.
 - **One run at a time per user**: a lock file under the user cache directory,

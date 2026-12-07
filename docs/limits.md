@@ -64,9 +64,11 @@
 - The coverage step shows execution, not that anything is asserted: a test
   that calls a changed line without checking its result still counts as
   covered.
-- The Go coverage profile is a plain file in the run directory that test code
-  could rewrite (the pytest and Vitest reports of this step are plain files
-  too), which is why the result is review-only.
+- The coverage reports are plain files in the run directory that test code
+  can rewrite (safety.md, "The coverage run is a test run"): oxred reads
+  them only through its bounded regular-file reader, so a forged report
+  misleads the review-only result — `--fail-on uncovered_change` is not a
+  trustworthy gate against a hostile author.
 - TypeScript and Python count only the first line of a multi-line statement:
   a changed continuation line of one statement falls outside the measurement.
 - The Vitest and pytest coverage paths have no end-to-end fixture yet: their
