@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -496,6 +497,42 @@ func TestNoP2PGatesOff(t *testing.T) {
 	writeHuman(&buf, &report{Verdict: "RED", Gates: noP2PGates})
 	if !strings.Contains(buf.String(), "gates off") {
 		t.Errorf("text report hides the gates: %s", buf.String())
+	}
+}
+
+func TestBuildDetailFirstLinesAndRunPaths(t *testing.T) {
+	run := filepath.Join(string(os.PathSeparator), "tmp", "oxred-run-fixture")
+	var b strings.Builder
+	for i := 0; i < 25; i++ {
+		fmt.Fprintf(&b, "%s/wt/dep/dep.go:%d:1: error\n", run, i)
+	}
+	got := firstLines(relRunPaths(b.String(), run), 20)
+	if strings.Contains(got, run) {
+		t.Errorf("run dir left in compiler detail: %s", got)
+	}
+	if !strings.Contains(got, "wt/dep/dep.go:0:1: error") || !strings.Contains(got, "wt/dep/dep.go:19:1: error") {
+		t.Errorf("first compiler lines missing: %s", got)
+	}
+	if strings.Contains(got, "dep.go:20:1") {
+		t.Errorf("compiler detail runs past 20 lines: %s", got)
+	}
+}
+
+func TestWriteHumanShowsHeadErrorDetail(t *testing.T) {
+	var buf bytes.Buffer
+	writeHuman(&buf, &report{
+		Verdict: "HEAD_FAILS",
+		Tests: []*testReport{{
+			ID:      "pkg::TestValue",
+			Kind:    "new",
+			Verdict: vHeadFails,
+			Reason:  "build/collection/setup error at head",
+			Head:    []tres{{O: oError, Msg: "build failed:\n# fx/dep\ndep/dep.go:3:27: undefined: missingValue"}},
+		}},
+	})
+	out := buf.String()
+	if !strings.Contains(out, "\n    # fx/dep\n") || !strings.Contains(out, "\n    dep/dep.go:3:27: undefined: missingValue\n") {
+		t.Errorf("text report hides the compiler output: %s", out)
 	}
 }
 
