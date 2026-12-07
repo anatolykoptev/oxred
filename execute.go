@@ -550,7 +550,22 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 					Text: "test name is a template the runner expands (it.each, test.each, %-format)", Note: "oxred cannot address it by name"})
 			}
 		case a.O == oError || b.O == oError:
-			tg.tr.Verdict, tg.tr.Reason = vHeadFails, "build/collection/setup error at head"
+			// A pytest run that dies on a missing import before any test
+			// runs (collection, conftest) is an environment failure, never
+			// HEAD_FAILS. Mutation: map it back to HEAD_FAILS and
+			// TestPytestMissingImportInconclusive fails by assertion.
+			mod := ""
+			if tg.ad.name() == "pytest" {
+				mod = missingPyModule(a.Msg)
+				if mod == "" {
+					mod = missingPyModule(b.Msg)
+				}
+			}
+			if mod != "" {
+				tg.tr.Verdict, tg.tr.Reason = vInconclusive, pytestImportReason(mod, r.rc.python())
+			} else {
+				tg.tr.Verdict, tg.tr.Reason = vHeadFails, "build/collection/setup error at head"
+			}
 		case a.O == oPass && b.O == oPass:
 			ok = append(ok, tg)
 		case a.O == oFail && b.O == oFail:

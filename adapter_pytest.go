@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -48,6 +49,27 @@ type junitDoc struct {
 }
 
 var paramSuffix = regexp.MustCompile(`\[.*\]$`)
+
+// pytestImportMiss: the module a pytest error names as missing when
+// collection or a conftest fails on an import. The capture is the strict
+// identifier regex, so the reason built from it quotes the module and the
+// interpreter only, never other output.
+var pytestImportMiss = regexp.MustCompile(`(?:ModuleNotFoundError|ImportError)[^\n]*?No module named ['"]([A-Za-z_][A-Za-z0-9_.]*)['"]`)
+
+// missingPyModule returns the module msg says is missing, or "".
+func missingPyModule(msg string) string {
+	if m := pytestImportMiss.FindStringSubmatch(msg); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// pytestImportReason is the fixed reason for a head failure where pytest
+// cannot import the environment: it names the interpreter used and the
+// missing module, and nothing else from the runner output.
+func pytestImportReason(mod, interpreter string) string {
+	return fmt.Sprintf("pytest at head fails on a missing import: module %q is not importable with interpreter %s (an environment failure, not a test failure)", mod, interpreter)
+}
 
 // pytestIDs builds the pytest test ids for units and only: "file::name" per
 // key when only != nil, the file itself otherwise. present names the units

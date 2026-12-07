@@ -59,7 +59,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.holdout, "holdout", "", "dir of held-out test files (repo-relative layout) copied in at head only; they must pass both head runs")
 	fs.Var(&exempt, "exempt", "test id or name the orchestrator exempts from the RED requirement (repeatable, echoed in the JSON)")
 	fs.Var(&vargs, "vitest-arg", "extra argument for vitest run (repeatable)")
-	fs.StringVar(&o.python, "python", "", "python interpreter for pytest (default: .venv/bin/python inside the clone, else python3)")
+	fs.StringVar(&o.python, "python", "", "python interpreter for pytest (default: .venv/bin/python inside the clone, else the repository's .venv/bin/python, else python3)")
 	fs.StringVar(&o.goTags, "go-tags", "", "build tags for go test")
 	fs.StringVar(&o.jsRoot, "js-root", ".", "repo-relative dir where vitest runs (holds node_modules)")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "timeout per test command (TERM to the process group, KILL 30s later)")
