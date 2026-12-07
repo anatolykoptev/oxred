@@ -34,7 +34,20 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      # While the repository is private the composite action resolves its own
+      # detected visibility first and cannot run the public history scan. Run
+      # the same pinned tool directly in that transition state; once public,
+      # use the tagged composite action exactly as its README prescribes.
+      - name: standards before publication
+        if: github.event.repository.private
+        env:
+          GOWORK: off
+        run: go run github.com/anatolykoptev/repo-standards/cmd/repo-standards@v0.5.1 check --visibility public --history .
       - uses: anatolykoptev/repo-standards@v0.5.1
+        if: github.event.repository.private == false
         with:
           visibility: public
           history: 'true'
