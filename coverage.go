@@ -7,6 +7,12 @@ package main
 // never changes the verdict or the exit code; one uncovered_change finding
 // per contiguous range of uncovered lines, gated only by an explicit
 // --fail-on uncovered_change.
+//
+// Reports are written by the code under test, so their content is hostile
+// input. The parsers below are intersection filters: the diff already told
+// oxred which lines matter, and a report entry is only tested for exact
+// membership in that trusted set. Report content is never turned into a
+// filesystem path, a line-range expansion, or a report-sized collection.
 
 import (
 	"bufio"
@@ -17,18 +23,54 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // maxReportBytes caps the coverage reports oxred reads back: a forged
 // report can be arbitrarily large and its bytes would land in the parsers
 // (and, worst case, the process), so the read stops at the cap.
 const maxReportBytes = 64 << 20
+
+// coverageReportBudget is the one wall-clock budget for reading and parsing
+// one report. Tests shrink it; production keeps it generous enough for a
+// capped report on a loaded machine.
+var coverageReportBudget = 30 * time.Second
+
+var (
+	errCoverageBudget  = errors.New("coverage report exceeded the time budget")
+	errMalformedReport = errors.New("coverage report malformed")
+	errIstanbulCap     = errors.New("coverage report statement table exceeds the changed-line bound")
+)
+
+// reportFile is the part of *os.File readReportFile needs. The interface is
+// also the test seam: a test can slow reads down without changing the open,
+// stat or containment checks.
+type reportFile interface {
+	io.ReadCloser
+	Stat() (os.FileInfo, error)
+	Name() string
+}
+
+// reportFileSystem is the single filesystem seam of the coverage reader.
+// Nothing elsewhere in report parsing resolves, opens or stats a path.
+type reportFileSystem struct {
+	evalSymlinks func(string) (string, error)
+	openFile     func(string, int, os.FileMode) (reportFile, error)
+	stat         func(reportFile) (os.FileInfo, error)
+}
+
+var reportFilesystem = reportFileSystem{
+	evalSymlinks: filepath.EvalSymlinks,
+	openFile: func(p string, flag int, perm os.FileMode) (reportFile, error) {
+		return os.OpenFile(p, flag, perm)
+	},
+	stat: func(f reportFile) (os.FileInfo, error) { return f.Stat() },
+}
 
 // readReportFile reads a coverage report the coverage tool wrote under the
 // run directory's root (rc.iso.tmp) back for oxred, outside the sandbox.
@@ -42,52 +84,84 @@ const maxReportBytes = 64 << 20
 //   - stats the open file descriptor and refuses anything that is not a
 //     regular file (FIFO, device, symlink target on a platform without
 //     O_NOFOLLOW);
-//   - reads at most maxReportBytes+1 bytes and refuses a larger report.
+//   - reads at most maxReportBytes bytes and refuses a larger report.
 //
-// The error text never contains the report's content, nor the run
-// directory's path (the reason goes into the public report): it names the
-// report by its base name and the refusal. A read failure is a coverage
-// Reason, never an error that fails the run.
-func readReportFile(path, root string) ([]byte, error) {
-	name := filepath.Base(path)
-	realRoot, err := filepath.EvalSymlinks(root)
+// Every refusal is fixed text: neither report content nor a report-derived
+// path can reach a coverage Reason.
+func readReportFile(ctx context.Context, path, root string) ([]byte, error) {
+	realRoot, err := reportFilesystem.evalSymlinks(root)
 	if err != nil {
-		return nil, fmt.Errorf("%s: run directory unreadable", name)
+		return nil, errors.New("coverage report run directory unreadable")
 	}
-	realDir, err := filepath.EvalSymlinks(filepath.Dir(path))
+	realDir, err := reportFilesystem.evalSymlinks(filepath.Dir(path))
 	if err != nil {
-		return nil, fmt.Errorf("%s: report directory unreadable", name)
+		return nil, errors.New("coverage report directory unreadable")
 	}
 	if rel, err := filepath.Rel(realRoot, realDir); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return nil, fmt.Errorf("%s: report directory is outside the run directory", name)
+		return nil, errors.New("coverage report directory is outside the run directory")
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	f, err := reportFilesystem.openFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, fmt.Errorf("%s: cannot open coverage report", name)
+		return nil, errors.New("cannot open coverage report")
 	}
 	defer f.Close()
-	st, err := f.Stat()
+	st, err := reportFilesystem.stat(f)
 	if err != nil {
-		return nil, fmt.Errorf("%s: cannot stat coverage report", name)
+		return nil, errors.New("cannot stat coverage report")
 	}
 	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s: coverage report is not a regular file", name)
+		return nil, errors.New("coverage report is not a regular file")
 	}
-	data, err := io.ReadAll(io.LimitReader(f, maxReportBytes+1))
+	var out []byte
+	buf := make([]byte, 32<<10)
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		n, rerr := f.Read(buf)
+		if n > 0 {
+			if len(out)+n > maxReportBytes {
+				return nil, fmt.Errorf("coverage report too large (cap %d MiB)", maxReportBytes>>20)
+			}
+			out = append(out, buf[:n]...)
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return out, nil
+			}
+			return nil, errors.New("cannot read coverage report")
+		}
+	}
+}
+
+// readAndParseReport wraps read plus parse of one report in the single
+// wall-clock budget. Parent cancellation is returned as the parent's error;
+// expiry of only the report budget becomes errCoverageBudget.
+func readAndParseReport(ctx context.Context, path, root string, parse func(context.Context, []byte) (map[string]map[int]bool, error)) (map[string]map[int]bool, error) {
+	reportCtx, cancel := context.WithTimeout(ctx, coverageReportBudget)
+	defer cancel()
+	data, err := readReportFile(reportCtx, path, root)
+	var out map[string]map[int]bool
+	if err == nil {
+		out, err = parse(reportCtx, data)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("%s: cannot read coverage report", name)
+		if reportCtx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, errCoverageBudget
+		}
+		return nil, err
 	}
-	if len(data) > maxReportBytes {
-		return nil, fmt.Errorf("%s: coverage report too large (cap %d MiB)", name, maxReportBytes>>20)
-	}
-	return data, nil
+	return out, nil
 }
 
 // coverResult is one adapter's coverage measurement: repo-relative file ->
-// executable line -> executed by the run. A non-empty Reason with nil Lines
-// means "not measured, and why" (a missing coverage tool is a reason, never
-// a failed run). Cmd is the command that produced the data, recorded by the
-// runner like every other command (see runResult.Cmd).
+// executable changed line -> executed by the run. A non-empty Reason with
+// nil Lines means "not measured, and why" (a missing coverage tool is a
+// reason, never a failed run). Cmd is the command that produced the data,
+// recorded by the runner like every other command (see runResult.Cmd).
 type coverResult struct {
 	Lines  map[string]map[int]bool
 	Reason string
@@ -110,21 +184,27 @@ func (r *runner) headPassing() []*target {
 	return out
 }
 
-// changedLines are the added or modified lines of path at head: for every
-// -U0 hunk, each h.New[i] is the new-side line h.NewStart+i. A diff
-// failure is returned: the caller records it as a coverage Reason instead
-// of silently counting the file as having no changed lines.
-func (r *runner) changedLines(ctx context.Context, path string) (map[int]bool, error) {
-	out := map[int]bool{}
+// changedLines are the sorted, deduplicated added or modified lines of path
+// at head: for every -U0 hunk, each h.New[i] is the new-side line
+// h.NewStart+i. A diff failure is returned: the caller records it as a
+// fixed coverage Reason instead of silently counting the file as having no
+// changed lines.
+func (r *runner) changedLines(ctx context.Context, path string) ([]int, error) {
+	seen := map[int]bool{}
 	hs, err := diffHunks(ctx, r.rc.repo, r.rc.mb, r.rc.head, path)
 	if err != nil {
 		return nil, err
 	}
 	for _, h := range hs {
 		for i := range h.New {
-			out[h.NewStart+i] = true
+			seen[h.NewStart+i] = true
 		}
 	}
+	out := make([]int, 0, len(seen))
+	for l := range seen {
+		out = append(out, l)
+	}
+	sort.Ints(out)
 	return out, nil
 }
 
@@ -157,50 +237,90 @@ func (r *runner) coverage(ctx context.Context, t *tree) error {
 		r.rep.Coverage = &coverageReport{Reason: "the diff changes no code production file"}
 		return nil
 	}
-	cov := map[string]map[int]bool{}
+
+	// The trusted half of the intersection is computed before any report is
+	// read: repo-relative path -> sorted changed new-side lines. A file whose
+	// diff cannot be read has no trusted set, so it is not measured at all;
+	// only the count reaches the public Reason.
+	changed := map[string][]int{}
 	var reasons []string
+	diffFailures, interrupted := 0, false
+diffLoop:
+	for _, lfs := range files {
+		for _, p := range lfs {
+			lines, err := r.changedLines(ctx, p)
+			if err != nil {
+				if ctx.Err() != nil {
+					reasons = append(reasons, "interrupted")
+					interrupted = true
+					break diffLoop
+				}
+				diffFailures++
+				continue
+			}
+			if len(lines) > 0 {
+				changed[p] = lines
+			}
+		}
+	}
+	if diffFailures > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d changed files have no readable diff", diffFailures))
+	}
+
+	cov := map[string]map[int]bool{}
 	measured := map[string]bool{} // adapter name -> measured
-	interrupted, ran := false, false
-	for _, a := range allAdapters {
-		lf := files[coverLang[a.name()]]
-		if len(lf) == 0 {
-			continue
-		}
-		var us, ks []string
-		for _, tg := range passing {
-			if tg.ad.name() == a.name() {
-				us = append(us, tg.unit)
-				ks = append(ks, tg.key)
+	ran := false
+	if !interrupted {
+		for _, a := range allAdapters {
+			lf := files[coverLang[a.name()]]
+			if len(lf) == 0 {
+				continue
 			}
-		}
-		if len(us) == 0 {
-			reasons = append(reasons, a.name()+": no diff-derived test passed at head")
-			continue
-		}
-		res, err := a.cover(ctx, r.rc, uniq(us), uniq(ks), lf)
-		if res.Cmd != "" {
-			ran = true
-			r.cmd("[coverage] " + res.Cmd)
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				reasons = append(reasons, "interrupted")
-				interrupted = true
-				break
+			prod := map[string][]int{}
+			for _, p := range lf {
+				if lines, ok := changed[p]; ok {
+					prod[p] = lines
+				}
 			}
-			return err
-		}
-		if res.Lines == nil {
-			reasons = append(reasons, a.name()+": "+res.Reason)
-			continue
-		}
-		measured[a.name()] = true
-		for f, lines := range res.Lines {
-			if cov[f] == nil {
-				cov[f] = map[int]bool{}
+			if len(prod) == 0 {
+				continue
 			}
-			for l, hit := range lines {
-				cov[f][l] = cov[f][l] || hit
+			var us, ks []string
+			for _, tg := range passing {
+				if tg.ad.name() == a.name() {
+					us = append(us, tg.unit)
+					ks = append(ks, tg.key)
+				}
+			}
+			if len(us) == 0 {
+				reasons = append(reasons, a.name()+": no diff-derived test passed at head")
+				continue
+			}
+			res, err := a.cover(ctx, r.rc, uniq(us), uniq(ks), prod)
+			if res.Cmd != "" {
+				ran = true
+				r.cmd("[coverage] " + res.Cmd)
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					reasons = append(reasons, "interrupted")
+					interrupted = true
+					break
+				}
+				return err
+			}
+			if res.Lines == nil {
+				reasons = append(reasons, a.name()+": "+res.Reason)
+				continue
+			}
+			measured[a.name()] = true
+			for f, lines := range res.Lines {
+				if cov[f] == nil {
+					cov[f] = map[int]bool{}
+				}
+				for l, hit := range lines {
+					cov[f][l] = cov[f][l] || hit
+				}
 			}
 		}
 	}
@@ -210,26 +330,23 @@ func (r *runner) coverage(ctx context.Context, t *tree) error {
 			return err
 		}
 	}
+	missing := 0
 	for _, a := range allAdapters {
 		if !measured[a.name()] {
 			continue
 		}
-		for _, p := range files[coverLang[a.name()]] {
+		lang := coverLang[a.name()]
+		for p := range changed {
+			if codeLang(p) != lang {
+				continue
+			}
 			if _, ok := cov[p]; !ok {
-				reasons = append(reasons, p+": not in the coverage data")
+				missing++
 			}
 		}
 	}
-	changed := map[string]map[int]bool{}
-	for _, lfs := range files {
-		for _, p := range lfs {
-			lines, err := r.changedLines(ctx, p)
-			if err != nil {
-				reasons = append(reasons, "diff failed for "+p)
-				continue
-			}
-			changed[p] = lines
-		}
+	if missing > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d changed files not in the coverage data", missing))
 	}
 	covered, total, unc := changedLineCoverage(changed, cov)
 	var un []uncoveredFile
@@ -263,11 +380,11 @@ func sortedFiles(m map[string][]int) []string {
 // Total counts the changed lines executable in cov (a changed line with no
 // coverage entry counts nowhere), Covered those executed, uncovered the rest
 // (lines ascending per file).
-func changedLineCoverage(changed, cov map[string]map[int]bool) (int, int, map[string][]int) {
+func changedLineCoverage(changed map[string][]int, cov map[string]map[int]bool) (int, int, map[string][]int) {
 	covered, total := 0, 0
 	unc := map[string][]int{}
 	for f, lines := range changed {
-		for l := range lines {
+		for _, l := range lines {
 			exec, ok := cov[f][l]
 			if !ok {
 				continue
@@ -317,82 +434,113 @@ func lineGroups(ls []int) [][]int {
 	return out
 }
 
-// treeRel maps an absolute report path to a clone-relative one, retrying
-// through the symlink-resolved worktree root (a runner may report the
-// realpath of a symlinked tmp dir), as vitestAdapter.run does. A path that
-// is already relative is taken as clone-relative.
-func treeRel(wt, p string) (string, bool) {
-	rel := func(base string) (string, bool) {
-		r, err := filepath.Rel(base, p)
-		if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
-			return "", false
-		}
-		return filepath.ToSlash(r), true
-	}
-	if !filepath.IsAbs(p) {
-		c := filepath.Clean(p)
-		if c == ".." || strings.HasPrefix(c, "../") {
-			return "", false
-		}
-		return filepath.ToSlash(c), true
-	}
-	if r, ok := rel(wt); ok {
-		return r, true
-	}
-	if r2, err := filepath.EvalSymlinks(wt); err == nil {
-		if r, ok := rel(r2); ok {
-			return r, true
-		}
-	}
-	return "", false
+// coverFilter is the immutable trusted half of one report parse. keys are
+// exact report keys built from trusted data only; lines are the sorted
+// changed lines of the repo-relative file the key denotes.
+type coverFilter struct {
+	keys  map[string]string
+	lines map[string][]int
 }
 
-// parseGoCover reads a go test coverage profile. A block
-// "file:SL.SC,EL.EC N COUNT" covers lines SL..EL, except that an end column
-// of 1 means the block ends at the start of line EL, so the last covered
-// line is EL-1. A line is executable when some block covers it, and covered
-// only when every block covering it has COUNT > 0 (two blocks on one line,
-// one never run, means the line is uncovered). Keys are the profile's file
-// names (Go import paths); the caller maps them onto the repository.
-func parseGoCover(data []byte) (map[string]map[int]bool, error) {
-	type block struct {
-		file       string
-		sl, el, ec int
-		count      int
+func (f coverFilter) lookup(key string) (rel string, lines []int, ok bool) {
+	rel, ok = f.keys[key]
+	if !ok {
+		return "", nil, false
 	}
-	var blocks []block
+	return rel, f.lines[rel], true
+}
+
+// realWT is the symlink-resolved clone root computed once by the runner.
+// Unit-test run contexts that do not set it use wt itself.
+func (rc *runCtx) realWT() string {
+	if rc.wtReal != "" {
+		return rc.wtReal
+	}
+	return rc.wt
+}
+
+// cloneCoverKeys is the fixed set of exact keys coverage.py and istanbul
+// use for one trusted repo-relative file: relative, absolute under the
+// clone, and absolute under the resolved clone root. No report string is
+// involved in building them.
+func cloneCoverKeys(rc *runCtx, repoRel string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		if !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	add(filepath.ToSlash(repoRel))
+	for _, root := range []string{rc.wt, rc.realWT()} {
+		add(filepath.Join(root, repoRel))
+	}
+	return out
+}
+
+func pathFilter(keys []string, repoRel string, into map[string]string) {
+	for _, k := range keys {
+		into[k] = repoRel
+	}
+}
+
+const maxProfileLineBytes = 4096 + 64
+
+// parseGoCover reads a go test coverage profile as an intersection filter.
+// A block "file:SL.SC,EL.EC N COUNT" never expands: only changed lines in
+// [SL,last] are visited by binary search. An end column of 1 means the
+// block ends at the start of line EL, so the last covered line is EL-1. A
+// line is executable when some block covers it, and covered only when every
+// block covering it has COUNT > 0.
+func parseGoCover(ctx context.Context, data []byte, filter coverFilter) (map[string]map[int]bool, error) {
 	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	sc.Buffer(make([]byte, 0, 1024), maxProfileLineBytes)
+	out := map[string]map[int]bool{}
+	iterations := 0
 	for sc.Scan() {
+		iterations++
+		if iterations%2048 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		ln := strings.TrimSpace(sc.Text())
 		if ln == "" || strings.HasPrefix(ln, "mode:") {
 			continue
 		}
 		i := strings.LastIndex(ln, ":")
 		if i <= 0 {
-			return nil, profileLineErr(ln)
+			return nil, errMalformedReport
+		}
+		rel, lines, ok := filter.lookup(ln[:i])
+		if !ok {
+			continue
+		}
+		if out[rel] == nil {
+			out[rel] = map[int]bool{}
 		}
 		f := strings.Fields(ln[i+1:])
-		if len(f) < 3 {
-			return nil, profileLineErr(ln)
+		if len(f) != 3 {
+			return nil, errMalformedReport
 		}
 		pos := strings.SplitN(f[0], ",", 2)
 		if len(pos) != 2 {
-			return nil, profileLineErr(ln)
+			return nil, errMalformedReport
 		}
-		n, err := strconv.Atoi(f[2])
+		count, err := strconv.Atoi(f[2])
 		if err != nil {
-			return nil, profileLineErr(ln)
+			return nil, errMalformedReport
 		}
 		parsePos := func(s string) (int, int, error) {
 			lc := strings.SplitN(s, ".", 2)
 			if len(lc) != 2 {
-				return 0, 0, profileLineErr(ln)
+				return 0, 0, errMalformedReport
 			}
 			l, err1 := strconv.Atoi(lc[0])
 			c, err2 := strconv.Atoi(lc[1])
 			if err1 != nil || err2 != nil {
-				return 0, 0, profileLineErr(ln)
+				return 0, 0, errMalformedReport
 			}
 			return l, c, nil
 		}
@@ -404,146 +552,548 @@ func parseGoCover(data []byte) (map[string]map[int]bool, error) {
 		if err != nil {
 			return nil, err
 		}
-		blocks = append(blocks, block{file: ln[:i], sl: sl, el: el, ec: ec, count: n})
-	}
-	if err := sc.Err(); err != nil {
-		return nil, errors.New("coverage profile: a line exceeds the 16 MiB scan bound")
-	}
-	exec := map[string]map[int]bool{}
-	cov := map[string]map[int]bool{}
-	for _, b := range blocks {
-		last := b.el
-		if b.ec == 1 {
+		if sl < 1 || el < 1 || el < sl {
+			return nil, errMalformedReport
+		}
+		last := el
+		if ec == 1 {
 			last-- // the block ends at the start of line EL: line EL-1 is the last
 		}
-		for l := b.sl; l <= last; l++ {
-			if exec[b.file] == nil {
-				exec[b.file] = map[int]bool{}
-			}
-			if cov[b.file] == nil {
-				cov[b.file] = map[int]bool{}
-			}
-			exec[b.file][l] = true
-			c := b.count > 0
-			prev, seen := cov[b.file][l]
-			cov[b.file][l] = (!seen || prev) && c
+		if last < sl {
+			continue
+		}
+		lo := sort.SearchInts(lines, sl)
+		hi := sort.Search(len(lines), func(i int) bool { return lines[i] > last })
+		for _, l := range lines[lo:hi] {
+			c := count > 0
+			prev, seen := out[rel][l]
+			out[rel][l] = (!seen || prev) && c
 		}
 	}
+	if err := sc.Err(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, errMalformedReport
+	}
+	return out, nil
+}
+
+// jsonWalker is a token stream with context checks. Tokens are inspected
+// and discarded; object and array contents are never decoded into Go
+// collections.
+type jsonWalker struct {
+	dec *json.Decoder
+	ctx context.Context
+	ops int
+}
+
+func newJSONWalker(ctx context.Context, data []byte) *jsonWalker {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return &jsonWalker{dec: dec, ctx: ctx}
+}
+
+func (w *jsonWalker) token() (json.Token, error) {
+	w.ops++
+	if w.ops%2048 == 0 {
+		if err := w.ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	tok, err := w.dec.Token()
+	if err != nil {
+		// A syntax error can quote input bytes. Report parsing exposes only
+		// the fixed malformed-report reason.
+		return nil, errMalformedReport
+	}
+	return tok, nil
+}
+
+func (w *jsonWalker) more() bool { return w.dec.More() }
+
+func jsonExpectOpen(w *jsonWalker, want json.Delim) error {
+	tok, err := w.token()
+	if err != nil {
+		return err
+	}
+	if tok != want {
+		return errMalformedReport
+	}
+	return nil
+}
+
+func jsonExpectClose(w *jsonWalker, want json.Delim) error {
+	tok, err := w.token()
+	if err != nil {
+		return err
+	}
+	if tok != want {
+		return errMalformedReport
+	}
+	return nil
+}
+
+func jsonKey(w *jsonWalker) (string, error) {
+	tok, err := w.token()
+	if err != nil {
+		return "", err
+	}
+	s, ok := tok.(string)
+	if !ok {
+		return "", errMalformedReport
+	}
+	return s, nil
+}
+
+// skipJSONValue consumes one JSON value without storing any part of it. The
+// loop is iterative, so nested unknown data cannot grow the call stack.
+func skipJSONValue(w *jsonWalker) error {
+	tok, err := w.token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil // a primitive is already consumed
+	}
+	if d != '{' && d != '[' {
+		return errMalformedReport
+	}
+	depth := 1
+	for depth > 0 {
+		if w.more() {
+			tok, err := w.token()
+			if err != nil {
+				return err
+			}
+			if d, ok := tok.(json.Delim); ok {
+				if d != '{' && d != '[' {
+					return errMalformedReport
+				}
+				depth++
+			}
+			continue
+		}
+		tok, err := w.token()
+		if err != nil {
+			return err
+		}
+		d, ok := tok.(json.Delim)
+		if !ok || (d != '}' && d != ']') {
+			return errMalformedReport
+		}
+		depth--
+	}
+	return nil
+}
+
+func jsonDocumentEnd(w *jsonWalker) error {
+	if _, err := w.dec.Token(); err != io.EOF {
+		return errMalformedReport
+	}
+	return nil
+}
+
+func jsonInt(w *jsonWalker) (int, error) {
+	tok, err := w.token()
+	if err != nil {
+		return 0, err
+	}
+	n, ok := tok.(json.Number)
+	if !ok {
+		return 0, errMalformedReport
+	}
+	i64, err := n.Int64()
+	if err != nil {
+		return 0, errMalformedReport
+	}
+	i := int(i64)
+	if int64(i) != i64 {
+		return 0, errMalformedReport
+	}
+	return i, nil
+}
+
+func changedLine(lines []int, n int) bool {
+	i := sort.SearchInts(lines, n)
+	return i < len(lines) && lines[i] == n
+}
+
+const (
+	lineExecutable = 1
+	lineCovered    = 2
+)
+
+// parseCoveragePyJSON reads a coverage.py JSON report as a token stream.
+// Executable lines are the union of executed_lines and missing_lines;
+// covered lines are the executed ones. Per-line state is two bits and only
+// ever exists for changed lines, so list order in the object cannot make a
+// missing entry erase an executed one.
+func parseCoveragePyJSON(ctx context.Context, data []byte, filter coverFilter) (map[string]map[int]bool, error) {
+	w := newJSONWalker(ctx, data)
+	seen := map[string]bool{}
+	states := map[string]map[int]int{}
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return nil, err
+	}
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return nil, err
+		}
+		if key != "files" {
+			if err := skipJSONValue(w); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if err := parseCoveragePyFiles(w, filter, seen, states); err != nil {
+			return nil, err
+		}
+	}
+	if err := jsonExpectClose(w, '}'); err != nil {
+		return nil, err
+	}
+	if err := jsonDocumentEnd(w); err != nil {
+		return nil, err
+	}
 	out := map[string]map[int]bool{}
-	for f, lines := range exec {
-		out[f] = map[int]bool{}
-		for l := range lines {
-			out[f][l] = cov[f][l]
+	for rel := range seen {
+		out[rel] = map[int]bool{}
+	}
+	for rel, lines := range states {
+		for l, st := range lines {
+			out[rel][l] = st&lineCovered != 0
 		}
 	}
 	return out, nil
 }
 
-// profileLineErr renders an offending coverage profile line for an error:
-// the line is untrusted and the error text becomes a Reason in the public
-// report, so at most the first 40 bytes of it are quoted, and a line whose
-// quoted form would still grow past the bound (%q multiplies control bytes)
-// is reported by its length only.
-func profileLineErr(ln string) error {
-	n := len(ln)
-	if n > 40 {
-		ln = ln[:40]
+func parseCoveragePyFiles(w *jsonWalker, filter coverFilter, seen map[string]bool, states map[string]map[int]int) error {
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return err
 	}
-	if q := strconv.Quote(ln); len(q) <= 60 {
-		return fmt.Errorf("coverage profile: %s", q)
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return err
+		}
+		rel, lines, ok := filter.lookup(key)
+		if !ok {
+			if err := skipJSONValue(w); err != nil {
+				return err
+			}
+			continue
+		}
+		seen[rel] = true
+		if states[rel] == nil {
+			states[rel] = map[int]int{}
+		}
+		if err := parseCoveragePyFile(w, lines, states[rel]); err != nil {
+			return err
+		}
 	}
-	return fmt.Errorf("coverage profile: malformed line of %d bytes", n)
+	return jsonExpectClose(w, '}')
 }
 
-// decodeErr renders a JSON decode failure of an untrusted coverage report
-// for the public report: the report's content never appears in the error,
-// a syntax error keeps only its offset.
-func decodeErr(prefix string, err error) error {
-	if syn, ok := errors.AsType[*json.SyntaxError](err); ok {
-		return fmt.Errorf("%s: malformed JSON at offset %d", prefix, syn.Offset)
+func parseCoveragePyFile(w *jsonWalker, changed []int, state map[int]int) error {
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return err
 	}
-	return fmt.Errorf("%s: malformed report", prefix)
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return err
+		}
+		var bits int
+		switch key {
+		case "executed_lines":
+			bits = lineExecutable | lineCovered
+		case "missing_lines":
+			bits = lineExecutable
+		default:
+			if err := skipJSONValue(w); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := parseCoveragePyLineArray(w, changed, state, bits); err != nil {
+			return err
+		}
+	}
+	return jsonExpectClose(w, '}')
 }
 
-// parseIstanbulCover reads an istanbul coverage JSON (what Vitest writes as
-// coverage-final.json) keyed by absolute file path. Executable lines are the
-// start lines of statements; a line is covered only when every statement
-// starting on it has a hit count > 0 (a multi-line statement counts only on
-// its first line).
-func parseIstanbulCover(data []byte, wt string) (map[string]map[int]bool, error) {
-	var doc map[string]struct {
-		StatementMap map[string]struct {
-			Start struct {
-				Line int `json:"line"`
-			} `json:"start"`
-		} `json:"statementMap"`
-		S map[string]int `json:"s"`
+func parseCoveragePyLineArray(w *jsonWalker, changed []int, state map[int]int, bits int) error {
+	if err := jsonExpectOpen(w, '['); err != nil {
+		return err
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, decodeErr("istanbul coverage", err)
+	for w.more() {
+		n, err := jsonInt(w)
+		if err != nil {
+			return err
+		}
+		if changedLine(changed, n) {
+			state[n] |= bits
+		}
+	}
+	return jsonExpectClose(w, ']')
+}
+
+type istanbulStmt struct {
+	line  int
+	count int64
+}
+
+// istanbulRetainedCap bounds the statement ids retained for one file. Real
+// istanbul output can put several statements on one source line; the small
+// multiple covers that without letting a forged statementMap grow memory
+// past a function of the diff.
+func istanbulRetainedCap(changedLines int) int { return 4*changedLines + 16 }
+
+// Statement ids are small decimal strings in real istanbul output. Longer
+// ids are refused before one can become retained memory.
+const maxIstanbulStatementIDBytes = 64
+
+// parseIstanbulCover reads istanbul JSON in two passes over the in-memory
+// bytes: first statementMap (retaining only statements whose start line is
+// a changed line), then s (their counts). Two passes make the order of the
+// sibling objects irrelevant; neither pass materialises the report.
+func parseIstanbulCover(ctx context.Context, data []byte, filter coverFilter) (map[string]map[int]bool, error) {
+	statements, err := parseIstanbulStatements(ctx, data, filter)
+	if err != nil {
+		return nil, err
+	}
+	if err := parseIstanbulCounts(ctx, data, filter, statements); err != nil {
+		return nil, err
 	}
 	out := map[string]map[int]bool{}
-	for p, f := range doc {
-		rel, ok := treeRel(wt, p)
+	for rel, stmts := range statements {
+		out[rel] = map[int]bool{}
+		for _, st := range stmts {
+			c := st.count > 0
+			prev, seen := out[rel][st.line]
+			out[rel][st.line] = (!seen || prev) && c
+		}
+	}
+	return out, nil
+}
+
+func parseIstanbulStatements(ctx context.Context, data []byte, filter coverFilter) (map[string]map[string]istanbulStmt, error) {
+	w := newJSONWalker(ctx, data)
+	out := map[string]map[string]istanbulStmt{}
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return nil, err
+	}
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return nil, err
+		}
+		rel, lines, ok := filter.lookup(key)
 		if !ok {
+			if err := skipJSONValue(w); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if out[rel] == nil {
-			out[rel] = map[int]bool{}
+			out[rel] = map[string]istanbulStmt{}
 		}
-		for id, st := range f.StatementMap {
-			line := st.Start.Line
-			c := f.S[id] > 0
-			prev, seen := out[rel][line]
-			out[rel][line] = (!seen || prev) && c
+		if err := parseIstanbulFileStatements(w, lines, out[rel]); err != nil {
+			return nil, err
 		}
+	}
+	if err := jsonExpectClose(w, '}'); err != nil {
+		return nil, err
+	}
+	if err := jsonDocumentEnd(w); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
 
-// parseCoveragePyJSON reads a coverage.py JSON report (pytest-cov
-// --cov-report=json). Executable lines are the union of executed_lines and
-// missing_lines; covered lines are the executed ones.
-func parseCoveragePyJSON(data []byte, wt string) (map[string]map[int]bool, error) {
-	var doc struct {
-		Files map[string]struct {
-			ExecutedLines []int `json:"executed_lines"`
-			MissingLines  []int `json:"missing_lines"`
-		} `json:"files"`
+func parseIstanbulFileStatements(w *jsonWalker, changed []int, out map[string]istanbulStmt) error {
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return err
 	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, decodeErr("coverage.py JSON", err)
-	}
-	out := map[string]map[int]bool{}
-	for p, f := range doc.Files {
-		rel, ok := treeRel(wt, p)
-		if !ok {
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return err
+		}
+		if key != "statementMap" {
+			if err := skipJSONValue(w); err != nil {
+				return err
+			}
 			continue
 		}
-		if out[rel] == nil {
-			out[rel] = map[int]bool{}
+		if err := jsonExpectOpen(w, '{'); err != nil {
+			return err
 		}
-		for _, l := range f.MissingLines {
-			out[rel][l] = false
+		for w.more() {
+			id, err := jsonKey(w)
+			if err != nil {
+				return err
+			}
+			line, err := parseIstanbulStatement(w)
+			if err != nil {
+				return err
+			}
+			if !changedLine(changed, line) {
+				continue
+			}
+			if len(id) > maxIstanbulStatementIDBytes {
+				return errMalformedReport
+			}
+			if _, exists := out[id]; !exists && len(out) >= istanbulRetainedCap(len(changed)) {
+				return errIstanbulCap
+			}
+			out[id] = istanbulStmt{line: line}
 		}
-		for _, l := range f.ExecutedLines {
-			out[rel][l] = true
+		if err := jsonExpectClose(w, '}'); err != nil {
+			return err
 		}
 	}
-	return out, nil
+	return jsonExpectClose(w, '}')
 }
 
-// mapProfileFile maps a coverage profile file name (a Go import path) onto a
-// repo-relative path through the import-path -> repo-dir table.
-func mapProfileFile(f string, ipToRel map[string]string) (string, bool) {
-	bestIP, bestRel := "", ""
-	for ip, rel := range ipToRel {
-		if (f == ip || strings.HasPrefix(f, ip+"/")) && len(ip) >= len(bestIP) {
-			bestIP, bestRel = ip, rel
+func parseIstanbulStatement(w *jsonWalker) (int, error) {
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return 0, err
+	}
+	line := -1
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return 0, err
+		}
+		if key != "start" {
+			if err := skipJSONValue(w); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		n, err := parseIstanbulLocation(w)
+		if err != nil {
+			return 0, err
+		}
+		line = n
+	}
+	if err := jsonExpectClose(w, '}'); err != nil {
+		return 0, err
+	}
+	if line < 1 {
+		return 0, errMalformedReport
+	}
+	return line, nil
+}
+
+func parseIstanbulLocation(w *jsonWalker) (int, error) {
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return 0, err
+	}
+	line := -1
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return 0, err
+		}
+		if key != "line" {
+			if err := skipJSONValue(w); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		n, err := jsonInt(w)
+		if err != nil {
+			return 0, err
+		}
+		line = n
+	}
+	if err := jsonExpectClose(w, '}'); err != nil {
+		return 0, err
+	}
+	if line < 1 {
+		return 0, errMalformedReport
+	}
+	return line, nil
+}
+
+func parseIstanbulCounts(ctx context.Context, data []byte, filter coverFilter, statements map[string]map[string]istanbulStmt) error {
+	w := newJSONWalker(ctx, data)
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return err
+	}
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return err
+		}
+		rel, _, ok := filter.lookup(key)
+		if !ok {
+			if err := skipJSONValue(w); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := parseIstanbulFileCounts(w, statements[rel]); err != nil {
+			return err
 		}
 	}
-	if bestIP == "" {
-		return "", false
+	if err := jsonExpectClose(w, '}'); err != nil {
+		return err
 	}
-	return path.Join(bestRel, strings.TrimPrefix(strings.TrimPrefix(f, bestIP), "/")), true
+	return jsonDocumentEnd(w)
+}
+
+func parseIstanbulFileCounts(w *jsonWalker, statements map[string]istanbulStmt) error {
+	if err := jsonExpectOpen(w, '{'); err != nil {
+		return err
+	}
+	for w.more() {
+		key, err := jsonKey(w)
+		if err != nil {
+			return err
+		}
+		if key != "s" {
+			if err := skipJSONValue(w); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := jsonExpectOpen(w, '{'); err != nil {
+			return err
+		}
+		for w.more() {
+			id, err := jsonKey(w)
+			if err != nil {
+				return err
+			}
+			n, err := jsonInt(w)
+			if err != nil {
+				return err
+			}
+			if st, ok := statements[id]; ok {
+				st.count = int64(n)
+				statements[id] = st
+			}
+		}
+		if err := jsonExpectClose(w, '}'); err != nil {
+			return err
+		}
+	}
+	return jsonExpectClose(w, '}')
+}
+
+func mergeCoverLines(dst, src map[string]map[int]bool) {
+	for rel, lines := range src {
+		if dst[rel] == nil {
+			dst[rel] = map[int]bool{}
+		}
+		for l, hit := range lines {
+			dst[rel][l] = dst[rel][l] || hit
+		}
+	}
 }

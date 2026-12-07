@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -160,8 +161,10 @@ func pytestCovInstalled(ctx context.Context, rc *runCtx) (bool, error) {
 // cover runs the target test ids with pytest-cov at head, --cov=. from the
 // clone root. oxred writes the rcfile into rc.out (readable, not writable
 // from the sandbox; head's own coverage config cannot steer the run), so the
-// data file and the JSON report land under rc.iso.tmp.
-func (pytestAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, _ []string) (coverResult, error) {
+// data file and the JSON report land under rc.iso.tmp. relative_files makes
+// the pinned pytest-cov write clone-relative keys; the parser still accepts
+// only the fixed trusted key set (relative and the two absolute forms).
+func (pytestAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, prod map[string][]int) (coverResult, error) {
 	ok, err := pytestCovInstalled(ctx, rc)
 	if err != nil {
 		return coverResult{}, err
@@ -174,7 +177,7 @@ func (pytestAdapter) cover(ctx context.Context, rc *runCtx, units, only []string
 		return coverResult{Reason: "no test id of the targets is present in the tree"}, nil
 	}
 	cfg := filepath.Join(rc.out, "oxred.coveragerc")
-	rcfile := "[run]\ndata_file = " + filepath.Join(rc.iso.tmp, "oxred.coverage") + "\nbranch = False\n"
+	rcfile := "[run]\ndata_file = " + filepath.Join(rc.iso.tmp, "oxred.coverage") + "\nbranch = False\nrelative_files = True\n"
 	if err := os.WriteFile(cfg, []byte(rcfile), 0o644); err != nil {
 		return coverResult{}, err
 	}
@@ -187,14 +190,20 @@ func (pytestAdapter) cover(ctx context.Context, rc *runCtx, units, only []string
 		return coverResult{Cmd: cmd}, err
 	}
 	if pr.Exit != 0 {
-		return coverResult{Reason: "pytest: " + tail(string(pr.Stdout)+string(pr.Stderr), 10), Cmd: cmd}, nil
+		return coverResult{Reason: "pytest failed under coverage (exit " + strconv.Itoa(pr.Exit) + ")", Cmd: cmd}, nil
 	}
-	data, rerr := readReportFile(jsonPath, rc.iso.tmp)
-	if rerr != nil {
-		return coverResult{Reason: rerr.Error(), Cmd: cmd}, nil
+	expected := map[string]string{}
+	for p := range prod {
+		pathFilter(cloneCoverKeys(rc, p), p, expected)
 	}
-	lines, perr := parseCoveragePyJSON(data, rc.wt)
+	filter := coverFilter{keys: expected, lines: prod}
+	lines, perr := readAndParseReport(ctx, jsonPath, rc.iso.tmp, func(pctx context.Context, data []byte) (map[string]map[int]bool, error) {
+		return parseCoveragePyJSON(pctx, data, filter)
+	})
 	if perr != nil {
+		if ctx.Err() != nil {
+			return coverResult{Cmd: cmd}, ctx.Err()
+		}
 		return coverResult{Reason: perr.Error(), Cmd: cmd}, nil
 	}
 	return coverResult{Lines: lines, Cmd: cmd}, nil

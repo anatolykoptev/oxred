@@ -32,6 +32,7 @@ type options struct {
 type runCtx struct {
 	opt            *options
 	repo, wt, out  string
+	wtReal         string
 	head, base, mb string
 	bl             *blobs
 	iso            *isolation
@@ -319,6 +320,10 @@ func run(ctx context.Context, o *options) (*report, error) {
 		return rep, err
 	}
 	r.rc.wt = t.dir
+	r.rc.wtReal = t.dir
+	if real, err := filepath.EvalSymlinks(t.dir); err == nil {
+		r.rc.wtReal = real
+	}
 	for _, l := range o.links {
 		name, src, _ := strings.Cut(l, "=")
 		if src == "" {

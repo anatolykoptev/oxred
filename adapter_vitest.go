@@ -36,14 +36,16 @@ func vitestCoverageAvailable(rc *runCtx) bool {
 // cover runs the target test files with the v8 coverage provider at head.
 // --coverage.include names every changed TS/JS production file (relative to
 // the js root): Vitest 4/5 report only loaded files without it. The report
-// is a plain file under rc.iso.tmp, read back as istanbul JSON.
-func (v vitestAdapter) cover(ctx context.Context, rc *runCtx, units, _ []string, prod []string) (coverResult, error) {
+// is a plain file under rc.iso.tmp, read back as istanbul JSON. Its keys are
+// matched only against the fixed trusted set (clone-relative and the two
+// absolute forms).
+func (v vitestAdapter) cover(ctx context.Context, rc *runCtx, units, _ []string, prod map[string][]int) (coverResult, error) {
 	if !vitestCoverageAvailable(rc) {
 		return coverResult{Reason: "@vitest/coverage-v8 is not installed"}, nil
 	}
 	entry := filepath.Join(rc.jsRoot(), "node_modules", "vitest", "vitest.mjs")
 	if _, err := os.Stat(entry); err != nil {
-		return coverResult{Reason: "vitest not found at " + entry + ": pass --link node_modules[=SRC]"}, nil
+		return coverResult{Reason: "vitest coverage runner is not installed; pass --link node_modules[=SRC]"}, nil
 	}
 	var files []string
 	for _, u := range units {
@@ -59,7 +61,7 @@ func (v vitestAdapter) cover(ctx context.Context, rc *runCtx, units, _ []string,
 	dir := filepath.Join(rc.iso.tmp, "vitest-cov")
 	args := []string{entry, "run", "--coverage.enabled", "--coverage.provider=v8", "--coverage.reporter=json",
 		"--coverage.reportsDirectory=" + dir}
-	for _, p := range prod {
+	for _, p := range sortedFiles(prod) {
 		rel, _ := filepath.Rel(rc.jsRoot(), filepath.Join(rc.wt, p))
 		args = append(args, "--coverage.include="+filepath.ToSlash(rel))
 	}
@@ -72,14 +74,20 @@ func (v vitestAdapter) cover(ctx context.Context, rc *runCtx, units, _ []string,
 		return coverResult{Cmd: cmd}, err
 	}
 	if pr.Exit != 0 {
-		return coverResult{Reason: "vitest: " + tail(string(pr.Stdout)+string(pr.Stderr), 10), Cmd: cmd}, nil
+		return coverResult{Reason: fmt.Sprintf("vitest failed under coverage (exit %d)", pr.Exit), Cmd: cmd}, nil
 	}
-	data, rerr := readReportFile(filepath.Join(dir, "coverage-final.json"), rc.iso.tmp)
-	if rerr != nil {
-		return coverResult{Reason: rerr.Error(), Cmd: cmd}, nil
+	expected := map[string]string{}
+	for p := range prod {
+		pathFilter(cloneCoverKeys(rc, p), p, expected)
 	}
-	lines, perr := parseIstanbulCover(data, rc.wt)
+	filter := coverFilter{keys: expected, lines: prod}
+	lines, perr := readAndParseReport(ctx, filepath.Join(dir, "coverage-final.json"), rc.iso.tmp, func(pctx context.Context, data []byte) (map[string]map[int]bool, error) {
+		return parseIstanbulCover(pctx, data, filter)
+	})
 	if perr != nil {
+		if ctx.Err() != nil {
+			return coverResult{Cmd: cmd}, ctx.Err()
+		}
 		return coverResult{Reason: perr.Error(), Cmd: cmd}, nil
 	}
 	return coverResult{Lines: lines, Cmd: cmd}, nil

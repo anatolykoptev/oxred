@@ -3,9 +3,9 @@
 package main
 
 // Coverage of the change: the profile parsers and the changed-line
-// arithmetic (pure), and the end-to-end Go fixtures. The Vitest and pytest
-// run paths have no fixture runner here; their parsers are covered by the
-// pure tests above the e2e ones.
+// arithmetic (pure), plus end-to-end fixtures. The Go fixture needs no
+// external runner; the pytest and Vitest fixtures run inside ./selftest.sh,
+// which pins their coverage tools.
 
 import (
 	"bytes"
@@ -75,7 +75,7 @@ func wantText(t *testing.T, text string, wants ...string) {
 }
 
 func TestParseGoCover(t *testing.T) {
-	got, err := parseGoCover([]byte(signProfile))
+	got, err := parseGoCover(context.Background(), []byte(signProfile), coverFilter{keys: map[string]string{"fx/m.go": "fx/m.go"}, lines: map[string][]int{"fx/m.go": {3, 4, 5, 6, 7, 8, 9, 10, 11}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +84,7 @@ func TestParseGoCover(t *testing.T) {
 		t.Errorf("profile = %v, want %v", got, want)
 	}
 	// two blocks on one line, one never run: the line is uncovered
-	two, err := parseGoCover([]byte("mode: set\nfx/a.go:3.2,3.9 1 1\nfx/a.go:3.10,3.20 1 0\n"))
+	two, err := parseGoCover(context.Background(), []byte("mode: set\nfx/a.go:3.2,3.9 1 1\nfx/a.go:3.10,3.20 1 0\n"), coverFilter{keys: map[string]string{"fx/a.go": "fx/a.go"}, lines: map[string][]int{"fx/a.go": {3}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestParseGoCover(t *testing.T) {
 		t.Errorf("two blocks = %v, want {fx/a.go: {3: false}}", two)
 	}
 	// atomic mode accumulates counts; a count of 7 is covered
-	atomic, err := parseGoCover([]byte("mode: atomic\nfx/a.go:3.2,3.9 1 7\n"))
+	atomic, err := parseGoCover(context.Background(), []byte("mode: atomic\nfx/a.go:3.2,3.9 1 7\n"), coverFilter{keys: map[string]string{"fx/a.go": "fx/a.go"}, lines: map[string][]int{"fx/a.go": {3}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,12 +108,12 @@ func TestParseGoCover(t *testing.T) {
 }
 
 func TestChangedLineCoverage(t *testing.T) {
-	cov, err := parseGoCover([]byte(signProfile))
+	cov, err := parseGoCover(context.Background(), []byte(signProfile), coverFilter{keys: map[string]string{"fx/m.go": "fx/m.go"}, lines: map[string][]int{"fx/m.go": {3, 4, 5, 6, 7, 8, 9, 10, 11}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mapped := map[string]map[int]bool{"m.go": cov["fx/m.go"]} // the fx/ prefix mapped to the repo-relative path
-	changed := map[string]map[int]bool{"m.go": {3: true, 4: true, 5: true, 6: true, 7: true, 8: true, 9: true, 10: true, 11: true}}
+	changed := map[string][]int{"m.go": {3, 4, 5, 6, 7, 8, 9, 10, 11}}
 	covered, total, unc := changedLineCoverage(changed, mapped)
 	if covered != 2 || total != 5 {
 		t.Errorf("covered %d of %d, want 2 of 5", covered, total)
@@ -135,7 +135,7 @@ func TestParseIstanbulCover(t *testing.T) {
 	// hand-written to the istanbul format (what vitest's coverage-final.json
 	// holds): statementMap {id: {start: {line, column}, end: {...}}}, s {id: hits}
 	doc := `{"/w/src/m.ts":{"statementMap":{"0":{"start":{"line":2,"column":2},"end":{"line":2,"column":10}},"1":{"start":{"line":4,"column":4},"end":{"line":4,"column":12}},"2":{"start":{"line":4,"column":14},"end":{"line":4,"column":20}}},"s":{"0":1,"1":1,"2":0}}}`
-	got, err := parseIstanbulCover([]byte(doc), "/w")
+	got, err := parseIstanbulCover(context.Background(), []byte(doc), coverFilter{keys: map[string]string{"/w/src/m.ts": "src/m.ts"}, lines: map[string][]int{"src/m.ts": {2, 4}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +151,7 @@ func TestParseIstanbulCover(t *testing.T) {
 
 func TestParseCoveragePyJSON(t *testing.T) {
 	doc := `{"files":{"/w/lib.py":{"executed_lines":[2,3],"missing_lines":[5]}}}`
-	got, err := parseCoveragePyJSON([]byte(doc), "/w")
+	got, err := parseCoveragePyJSON(context.Background(), []byte(doc), coverFilter{keys: map[string]string{"/w/lib.py": "lib.py"}, lines: map[string][]int{"lib.py": {2, 3, 5}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +205,7 @@ func readGuarded(t *testing.T, path, root string) ([]byte, error) {
 	}
 	done := make(chan out, 1)
 	go func() {
-		data, err := readReportFile(path, root)
+		data, err := readReportFile(context.Background(), path, root)
 		done <- out{data, err}
 	}()
 	select {
@@ -403,7 +403,7 @@ func TestReadReportFileCap(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := f.Truncate(reportCap + 1); err != nil {
+			if err := f.Truncate(maxReportBytes + 1); err != nil {
 				f.Close()
 				t.Fatal(err)
 			}
@@ -418,15 +418,15 @@ func TestReadReportFileCap(t *testing.T) {
 // A malformed profile line is untrusted: the error quoting it is bounded,
 // never the whole line (the Reason goes into the public report).
 func TestParseGoCoverErrorDoesNotEcho(t *testing.T) {
-	if _, err := parseGoCover([]byte("mode: set\n" + strings.Repeat("x", 5000) + "\n")); err == nil || len(err.Error()) > 100 {
+	if _, err := parseGoCover(context.Background(), []byte("mode: set\n"+strings.Repeat("x", 5000)+"\n"), coverFilter{}); err == nil || len(err.Error()) > 100 {
 		t.Errorf("long malformed line: err %v (%d bytes)", err, len(err.Error()))
 	}
 	// control bytes would multiply under %q: the quoted form stays bounded
-	if _, err := parseGoCover([]byte("mode: set\n" + strings.Repeat("\x01", 5000) + "\n")); err == nil || len(err.Error()) > 100 {
+	if _, err := parseGoCover(context.Background(), []byte("mode: set\n"+strings.Repeat("\x01", 5000)+"\n"), coverFilter{}); err == nil || len(err.Error()) > 100 {
 		t.Errorf("control-byte line: err %v (%d bytes)", err, len(err.Error()))
 	}
 	// a line beyond the scanner bound is an error too: bounded, content-free
-	if _, err := parseGoCover([]byte("mode: set\n" + strings.Repeat("a", 17<<20) + "\n")); err == nil || len(err.Error()) > 100 {
+	if _, err := parseGoCover(context.Background(), []byte("mode: set\n"+strings.Repeat("a", 17<<20)+"\n"), coverFilter{}); err == nil || len(err.Error()) > 100 {
 		t.Errorf("oversized line: err %v (%d bytes)", err, len(err.Error()))
 	}
 	// Through the adapters: a malformed report behind a symlink is refused
@@ -479,9 +479,6 @@ func fakeBin(t *testing.T) string {
 // report is read without refusal. Every subtest builds its own stub, so
 // the planted reports never collide inside one run directory.
 
-// reportCap mirrors the production cap (maxReportBytes).
-const reportCap = 64 << 20
-
 // coverStub is one adapter driven to its report read: fakeBin stands in
 // for the toolchain (exit 0), so cover() reaches the read of report — the
 // path the coverage tool would have written under the run directory
@@ -492,11 +489,11 @@ type coverStub struct {
 	rc        *runCtx
 	units     []string
 	only      []string
-	prod      []string
+	prod      map[string][]int
 	report    string
 	valid     []byte
 	malformed []byte
-	cover     func(context.Context, *runCtx, []string, []string, []string) (coverResult, error)
+	cover     func(context.Context, *runCtx, []string, []string, map[string][]int) (coverResult, error)
 }
 
 func newGoStub(t *testing.T) coverStub {
@@ -512,7 +509,7 @@ func newGoStub(t *testing.T) coverStub {
 			iso: &isolation{tmp: tmp, env: os.Environ(), bins: map[string]string{"go": fakeBin(t)}}},
 		units:     []string{"."},
 		only:      []string{key(".", "TestSignNegative")},
-		prod:      []string{"m.go"},
+		prod:      map[string][]int{"m.go": {4, 5, 7, 8, 10}},
 		report:    filepath.Join(tmp, "oxred-cover-go-0.out"),
 		valid:     []byte(signProfile),
 		malformed: []byte("mode: set\n" + strings.Repeat("x", 5000) + "\n"),
@@ -536,6 +533,7 @@ func newVitestStub(t *testing.T) coverStub {
 		rc: &runCtx{opt: &options{timeout: 2 * time.Minute, jsRoot: "."}, wt: wt, out: tmp,
 			iso: &isolation{tmp: tmp, env: os.Environ(), bins: map[string]string{"node": fakeBin(t)}}},
 		units:     []string{"."},
+		prod:      map[string][]int{"src/m.ts": {2, 4}},
 		report:    filepath.Join(cov, "coverage-final.json"),
 		valid:     []byte(doc),
 		malformed: []byte(strings.Repeat("x", 5000)),
@@ -556,6 +554,7 @@ func newPytestStub(t *testing.T) coverStub {
 			iso: &isolation{tmp: tmp, env: os.Environ()}},
 		units:     []string{"."},
 		only:      []string{key(".", "test_lib")},
+		prod:      map[string][]int{"lib.py": {2, 5}},
 		report:    filepath.Join(tmp, "oxred-cov.json"),
 		valid:     []byte(doc),
 		malformed: []byte(strings.Repeat("x", 5000)),
@@ -667,7 +666,7 @@ func TestCoverageBoundedReader(t *testing.T) {
 		}
 		rc := &runCtx{opt: &options{timeout: 2 * time.Minute}, wt: wt, out: tmp,
 			iso: &isolation{tmp: tmp, env: os.Environ(), bins: map[string]string{"go": fakeBin(t)}}}
-		res, err := goAdapter{}.cover(ctx, rc, []string{"."}, []string{key(".", "TestSignNegative")}, []string{"m.go"})
+		res, err := goAdapter{}.cover(ctx, rc, []string{"."}, []string{key(".", "TestSignNegative")}, map[string][]int{"m.go": {4, 5, 7, 8, 10}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -708,7 +707,7 @@ func TestCoverageBoundedReader(t *testing.T) {
 		}
 		rc := &runCtx{opt: &options{timeout: 2 * time.Minute, jsRoot: "."}, wt: wt, out: tmp,
 			iso: &isolation{tmp: tmp, env: os.Environ(), bins: map[string]string{"node": fakeBin(t)}}}
-		res, err := vitestAdapter{}.cover(ctx, rc, []string{"."}, nil, []string{"src/m.ts"})
+		res, err := vitestAdapter{}.cover(ctx, rc, []string{"."}, nil, map[string][]int{"src/m.ts": {2, 4}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -739,7 +738,7 @@ func TestCoverageBoundedReader(t *testing.T) {
 		}
 		rc := &runCtx{opt: &options{timeout: 2 * time.Minute, python: fakeBin(t)}, wt: wt, out: tmp,
 			iso: &isolation{tmp: tmp, env: os.Environ()}}
-		res, err := pytestAdapter{}.cover(ctx, rc, []string{"."}, []string{key(".", "test_lib")}, nil)
+		res, err := pytestAdapter{}.cover(ctx, rc, []string{"."}, []string{key(".", "test_lib")}, map[string][]int{"lib.py": {2, 5}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -884,6 +883,62 @@ func TestDiffCoverageFailOn(t *testing.T) {
 	}
 }
 
+// Real pytest-cov report: the negative branch is covered, the positive
+// branch and fallthrough stay uncovered.
+func TestDiffCoveragePytestRealReport(t *testing.T) {
+	py := os.Getenv("OXRED_PYTHON")
+	if py == "" {
+		t.Skip("OXRED_PYTHON unset outside ./selftest.sh")
+	}
+	base := "def sign(x):\n    return 0\n"
+	head := "def sign(x):\n    if x < 0:\n        return -1\n    if x > 0:\n        return 1\n    return 0\n"
+	f := newFixture(t, map[string]string{"lib.py": base}, map[string]string{
+		"lib.py":            head,
+		"tests/test_lib.py": "from lib import sign\n\ndef test_negative():\n    assert sign(-2) == -1\n",
+	})
+	r := f.run("--python", py)
+	expect(t, r, "RED", map[string]string{"test_negative": vRed})
+	if r.Coverage == nil {
+		t.Fatal("no coverage report")
+	}
+	t.Logf("pytest coverage %+v uncovered %+v reason %q", *r.Coverage, r.Uncovered, r.Coverage.Reason)
+	if !r.Coverage.Supported || r.Coverage.Covered != 2 || r.Coverage.Total != 4 {
+		t.Errorf("coverage %+v, want supported, 2 of 4", *r.Coverage)
+	}
+	if len(r.Uncovered) != 1 || r.Uncovered[0].File != "lib.py" || !reflect.DeepEqual(r.Uncovered[0].Lines, []int{4, 5}) {
+		t.Errorf("uncovered %+v, want [{lib.py [4 5]}]", r.Uncovered)
+	}
+}
+
+// Real @vitest/coverage-v8 istanbul report through the intersection parser.
+func TestDiffCoverageVitestRealReport(t *testing.T) {
+	nm := os.Getenv("OXRED_NODE_MODULES")
+	if nm == "" {
+		t.Skip("OXRED_NODE_MODULES unset outside ./selftest.sh")
+	}
+	pkg := "{\"type\":\"module\"}\n"
+	base := "export function sign(x: number): number {\n  return 0\n}\n"
+	head := "export function sign(x: number): number {\n  if (x < 0) {\n    return -1\n  }\n  if (x > 0) {\n    return 1\n  }\n  return 0\n}\n"
+	f := newFixture(t, map[string]string{
+		"package.json": pkg, ".gitignore": "node_modules\n", "src/m.ts": base,
+	}, map[string]string{
+		"src/m.ts":      head,
+		"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { sign } from './m'\n\nit('negative sign', () => {\n  expect(sign(-2)).toBe(-1)\n})\n",
+	})
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "RED", map[string]string{"negative sign": vRed})
+	if r.Coverage == nil {
+		t.Fatal("no coverage report")
+	}
+	t.Logf("vitest coverage %+v uncovered %+v reason %q", *r.Coverage, r.Uncovered, r.Coverage.Reason)
+	if !r.Coverage.Supported || r.Coverage.Covered != 2 || r.Coverage.Total != 4 {
+		t.Errorf("coverage %+v, want supported, 2 of 4", *r.Coverage)
+	}
+	if len(r.Uncovered) != 1 || r.Uncovered[0].File != "src/m.ts" || !reflect.DeepEqual(r.Uncovered[0].Lines, []int{5, 6}) {
+		t.Errorf("uncovered %+v, want [{src/m.ts [5 6]}]", r.Uncovered)
+	}
+}
+
 // The coverage tool failure path, end to end. No fixture fails honestly
 // under -coverpkg alone (instrumentation is semantics-preserving), so the
 // head test refuses to run under the coverage flags: it passes at head and
@@ -913,8 +968,11 @@ func TestDiffCoverageToolFailure(t *testing.T) {
 	if r.Coverage.Supported {
 		t.Errorf("a failed coverage tool counted as measured: %+v", *r.Coverage)
 	}
-	if !strings.Contains(r.Coverage.Reason, "go test") || !strings.Contains(r.Coverage.Reason, "refusing to run under coverage") {
-		t.Errorf("coverage reason %q, want the tool failure as the reason", r.Coverage.Reason)
+	if !strings.Contains(r.Coverage.Reason, "go test failed under coverage") {
+		t.Errorf("coverage reason %q, want the fixed tool-failure reason", r.Coverage.Reason)
+	}
+	if strings.Contains(r.Coverage.Reason, "refusing to run under coverage") {
+		t.Errorf("coverage reason echoes test output: %q", r.Coverage.Reason)
 	}
 	if got := uncoveredFindings(r); len(got) != 0 {
 		t.Errorf("%d uncovered_change findings, want none: %+v", len(got), got)
