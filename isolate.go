@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Isolation of the code under check. Test code is untrusted (a coder agent
+// wrote it), so it runs:
+//   - in a standalone clone (`git clone --shared`) inside a private run dir,
+//     never in a worktree of the caller's repo: a worktree's .git file points
+//     back at the real repo, whatever GIT_CEILING_DIRECTORIES says, and a
+//     global GIT_DIR would break tests that create their own repos. The clone
+//     reads the real object store through alternates and writes only its own
+//     .git; its origin remote is removed;
+//   - with HOME, TMPDIR and tool caches inside the run dir, the toolchain
+//     resolved to real binaries first (version-manager shims read ~/.config),
+//     and no credentials in the environment;
+//   - with --link sources copied (APFS clone where possible), never symlinked,
+//     so a test cannot write into the caller's node_modules or .venv;
+//   - on macOS under sandbox-exec (sandbox.go): writes only to the run dir;
+//     reads under user-data roots denied except the toolchains; no network,
+//     no host listener on loopback, no Keychain or LaunchServices.
+
+const (
+	runPrefix = "oxred-run-"
+	runMarker = ".oxred-run"
+)
+
+type isolation struct {
+	run, home, tmp, cache string
+	env                   []string
+	bins                  map[string]string // logical name -> real binary
+	profile               string            // sandbox profile path; "" = no sandbox
+	params                []string          // sandbox-exec -D NAME=VALUE
+	status                string            // "on" or "off: reason"
+	notes                 []string          // setup notes for the report
+	fetchEnv              []string          // env for go mod download
+	profileBase           string            // profile without the per-command loopback rules
+	loopback              []int             // --loopback-port
+	seq                   int
+	mu                    sync.Mutex
+}
+
+// newRunDir makes the private run dir: out/, home/, tmp/, cache/ and the
+// clone at wt/. It carries a marker so removeRunDir deletes only our dirs.
+func newRunDir() (string, error) {
+	d, err := os.MkdirTemp("", runPrefix)
+	if err != nil {
+		return "", err
+	}
+	if d, err = filepath.EvalSymlinks(d); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(d, runMarker), nil, 0o600); err != nil {
+		return "", err
+	}
+	for _, s := range []string{"out", "home", "tmp", "cache"} {
+		if err := os.Mkdir(filepath.Join(d, s), 0o700); err != nil {
+			return "", err
+		}
+	}
+	return d, nil
+}
+
+// removeRunDir deletes a dir made by newRunDir and refuses anything else: a
+// symlink, a dir outside the temp dir, a name without our prefix, or one
+// without our marker.
+func removeRunDir(d string) error {
+	fi, err := os.Lstat(d)
+	if err != nil {
+		return err
+	}
+	tmp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		return err
+	}
+	switch {
+	case fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir():
+		return fmt.Errorf("refusing to remove %s: not a plain dir", d)
+	case filepath.Dir(d) != tmp || !strings.HasPrefix(filepath.Base(d), runPrefix):
+		return fmt.Errorf("refusing to remove %s: not a oxred run dir", d)
+	case !fileExists(filepath.Join(d, runMarker)):
+		return fmt.Errorf("refusing to remove %s: no %s marker", d, runMarker)
+	}
+	// the marker goes last: a removal cut short (oxred killed during
+	// cleanup) leaves a dir that is still recognisably ours
+	ents, err := os.ReadDir(d)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if e.Name() != runMarker {
+			if err := os.RemoveAll(filepath.Join(d, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return os.RemoveAll(d)
+}
+
+// copyLink copies src to dst for --link: an APFS clone on macOS (cheap),
+// reflink where the filesystem has it, a plain copy otherwise. Symlinks inside
+// are copied as links (pnpm's relative store links keep working).
+func copyLink(ctx context.Context, src, dst string) error {
+	var tries [][]string
+	if runtime.GOOS == "darwin" {
+		tries = append(tries, []string{"-c", "-R", src, dst})
+	} else {
+		tries = append(tries, []string{"-R", "--reflink=auto", src, dst})
+	}
+	tries = append(tries, []string{"-R", src, dst})
+	var last error
+	for _, a := range tries {
+		_ = os.RemoveAll(dst) // dst is inside our clone; a failed try may leave a partial copy
+		out, err := exec.CommandContext(ctx, "cp", a...).CombinedOutput()
+		if err == nil {
+			return nil
+		}
+		last = fmt.Errorf("cp %s: %v: %s", strings.Join(a, " "), err, strings.TrimSpace(string(out)))
+	}
+	return last
+}
+
+// rehomeVenv rewrites .pth files and editable-install finders in a copied
+// virtualenv so they point at the clone, not at the caller's checkout: an
+// editable install would otherwise import the unreverted source and make
+// every revert invisible.
+func rehomeVenv(venv, repo, wt string) (int, error) {
+	olds := []string{repo}
+	if r, err := filepath.EvalSymlinks(repo); err == nil && r != repo {
+		olds = append(olds, r)
+	}
+	n := 0
+	err := filepath.WalkDir(venv, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		b := filepath.Base(p)
+		if !strings.HasSuffix(b, ".pth") && !(strings.HasPrefix(b, "__editable__") && strings.HasSuffix(b, ".py")) {
+			return nil
+		}
+		c, err := os.ReadFile(p)
+		if err != nil {
+			return nil
+		}
+		s := string(c)
+		for _, o := range olds {
+			s = strings.ReplaceAll(s, o, wt)
+		}
+		if s != string(c) {
+			n++
+			return os.WriteFile(p, []byte(s), 0o644)
+		}
+		return nil
+	})
+	return n, err
+}
+
+// goEnvKeys are carried into the test env explicitly (GOENV=off there).
+var goEnvKeys = []string{"GOROOT", "GOPATH", "GOCACHE", "GOMODCACHE", "GOFLAGS", "GOPRIVATE", "GONOPROXY",
+	"GONOSUMDB", "GOINSECURE", "GOEXPERIMENT", "CGO_ENABLED", "GOAMD64", "GOARM64", "GOTOOLCHAIN"}
+
+// newIsolation resolves the toolchain in the caller's environment, then
+// builds the test environment and the sandbox profile.
+func newIsolation(ctx context.Context, rc *runCtx, run string, noSandbox bool) (*isolation, error) {
+	iso := &isolation{run: run, home: filepath.Join(run, "home"), tmp: filepath.Join(run, "tmp"),
+		cache: filepath.Join(run, "cache"), bins: map[string]string{}}
+	goenv := map[string]string{}
+	if out, err := exec.CommandContext(ctx, "go", append([]string{"env", "-json", "GOPROXY", "GOSUMDB"}, goEnvKeys...)...).Output(); err == nil {
+		_ = json.Unmarshal(out, &goenv)
+		if g := filepath.Join(goenv["GOROOT"], "bin", "go"); goenv["GOROOT"] != "" && fileExists(g) {
+			iso.bins["go"] = g
+		}
+	}
+	if out, err := exec.CommandContext(ctx, "node", "-p", "process.execPath").Output(); err == nil {
+		iso.bins["node"] = strings.TrimSpace(string(out))
+	}
+	py := rc.python()
+	if !filepath.IsAbs(py) {
+		if out, err := exec.CommandContext(ctx, py, "-c", "import sys; print(sys.executable)").Output(); err == nil {
+			iso.bins[py] = strings.TrimSpace(string(out))
+		}
+	}
+	extra := []string{
+		"HOME=" + iso.home, "TMPDIR=" + iso.tmp + "/", "XDG_CACHE_HOME=" + iso.cache,
+		"XDG_CONFIG_HOME=" + filepath.Join(iso.home, ".config"), "XDG_DATA_HOME=" + filepath.Join(iso.home, ".local", "share"),
+		"npm_config_cache=" + filepath.Join(iso.cache, "npm"), "UV_CACHE_DIR=" + filepath.Join(iso.cache, "uv"),
+		"PIP_CACHE_DIR=" + filepath.Join(iso.cache, "pip"), "PYTHONDONTWRITEBYTECODE=1", "NO_COLOR=1", "FORCE_COLOR=0",
+		// modules are downloaded before the sandbox starts; inside it nothing is fetched
+		"GOENV=off", "GOPROXY=off", "GOSUMDB=off", "GOWORK=" + os.Getenv("GOWORK"),
+	}
+	for _, k := range goEnvKeys {
+		if v := goenv[k]; v != "" && k != "GOCACHE" {
+			extra = append(extra, k+"="+v)
+		}
+	}
+	gc, note := goCacheEnv(goenv["GOCACHE"], iso.cache)
+	extra = append(extra, gc...)
+	iso.notes = append(iso.notes, note...)
+	var binDirs []string
+	for _, b := range iso.bins {
+		binDirs = append(binDirs, filepath.Dir(b))
+	}
+	extra = append(extra, "PATH="+strings.Join(append(binDirs, os.Getenv("PATH")), string(os.PathListSeparator)))
+	extra = append(extra, cToolchainEnv(ctx, iso.cache)...)
+	iso.env = testEnv(extra...)
+	// go mod download: the test env (no credentials, private HOME) with the
+	// caller's module proxy and checksum db; it reads a go.mod the change
+	// controls, so it gets nothing more
+	var fetch []string
+	for _, e := range extra {
+		if k, _, _ := strings.Cut(e, "="); k != "GOPROXY" && k != "GOSUMDB" && k != "GOCACHEPROG" {
+			fetch = append(fetch, e)
+		}
+	}
+	for _, k := range []string{"GOPROXY", "GOSUMDB"} {
+		if v := goenv[k]; v != "" {
+			fetch = append(fetch, k+"="+v)
+		}
+	}
+	iso.fetchEnv = testEnv(fetch...)
+	switch {
+	case noSandbox:
+		iso.status = "off: --no-sandbox"
+	case runtime.GOOS != "darwin":
+		iso.status = "off: no sandbox on " + runtime.GOOS + " (sandbox-exec is macOS only)"
+	default:
+		if err := exec.CommandContext(ctx, "sandbox-exec", "-p", "(version 1)(allow default)", "/usr/bin/true").Run(); err != nil {
+			iso.status = "off: sandbox-exec does not run here (" + err.Error() + "); is oxred itself sandboxed?"
+			break
+		}
+		reads := append(iso.toolchainReads(ctx, rc, goenv), iso.run)
+		if err := iso.writeProfile(reads, rc.opt.loopbackPorts); err != nil {
+			return nil, err
+		}
+		iso.status = "on"
+	}
+	return iso, nil
+}
+
+// cToolchainEnv resolves the C toolchain once, outside the sandbox, for cgo.
+// /usr/bin/clang is an xcrun shim: inside the sandbox it can neither read
+// nor write xcrun's lookup cache or clang's module cache in the per-user
+// /var/folders dir, so every cgo compile re-resolved the SDK and rebuilt the
+// system modules (vaelor ./internal/embeddings: 47 s per build, 4.7 s with
+// these set). Values the caller set are kept; the module cache goes to the
+// run dir either way.
+func cToolchainEnv(ctx context.Context, cache string) []string {
+	env := []string{"CLANG_MODULE_CACHE_PATH=" + filepath.Join(cache, "clang")}
+	if runtime.GOOS != "darwin" {
+		return env
+	}
+	resolve := func(key string, args ...string) {
+		if os.Getenv(key) != "" {
+			return
+		}
+		if out, err := exec.CommandContext(ctx, "xcrun", args...).Output(); err == nil {
+			if v := strings.TrimSpace(string(out)); v != "" {
+				env = append(env, key+"="+v)
+			}
+		}
+	}
+	resolve("CC", "-f", "clang")
+	resolve("CXX", "-f", "clang++")
+	resolve("SDKROOT", "--show-sdk-path")
+	return env
+}
+
+// goCacheEnv points test runs at a private GOCACHE, served read-through from
+// the caller's cache by this binary's GOCACHEPROG (gocacheprog.go), so test
+// code never writes the caller's cache.
+func goCacheEnv(real, cache string) ([]string, []string) {
+	env := []string{"GOCACHE=" + filepath.Join(cache, "go-build")}
+	exe, err := os.Executable()
+	if err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	overlay := filepath.Join(cache, "go-overlay")
+	switch {
+	case real == "":
+		return env, []string{"GOCACHEPROG off (no GOCACHE from go env): Go builds start from an empty private cache"}
+	case err != nil:
+		return env, []string{"GOCACHEPROG off (" + err.Error() + "): Go builds start from an empty private cache"}
+	case strings.ContainsAny(exe+real+overlay, " \t\n"):
+		return env, []string{"GOCACHEPROG off (a path holds a space): Go builds start from an empty private cache"}
+	}
+	if os.Getenv("GOCACHEPROG") != "" {
+		return append(env, "GOCACHEPROG="+exe+" "+goCacheProgCmd+" "+real+" "+overlay),
+			[]string{"your GOCACHEPROG is replaced by oxred's read-only overlay of GOCACHE " + real}
+	}
+	return append(env, "GOCACHEPROG="+exe+" "+goCacheProgCmd+" "+real+" "+overlay), nil
+}
+
+// exec runs a command of the code under check: resolved binary, test env,
+// sandbox when on, process-group kill on timeout.
+func (rc *runCtx) exec(ctx context.Context, dir, name string, args ...string) (procResult, error) {
+	return rc.execReport(ctx, dir, false, name, args...)
+}
+
+// execReport is exec with a report pipe on fd 3 (reportPath) when report is
+// set: the runner writes its JSON/XML report there, never into a file test
+// code could rewrite.
+func (rc *runCtx) execReport(ctx context.Context, dir string, report bool, name string, args ...string) (procResult, error) {
+	bin := name
+	if b := rc.iso.bins[name]; b != "" {
+		bin = b
+	}
+	if rc.iso.profile != "" {
+		rc.iso.mu.Lock()
+		prof, err := rc.iso.profileNow()
+		rc.iso.mu.Unlock()
+		if err != nil {
+			return procResult{}, err
+		}
+		full := append(append([]string{"-f", prof}, rc.iso.params...), bin)
+		return runProcReport(ctx, dir, rc.iso.env, rc.opt.timeout, report, "sandbox-exec", append(full, args...)...)
+	}
+	return runProcReport(ctx, dir, rc.iso.env, rc.opt.timeout, report, bin, args...)
+}
+
+// goModDownload fetches every module the clone's go.mod files need, outside
+// the sandbox and before any test code runs (it executes no repo code), so
+// the sandboxed runs can keep the network closed.
+func goModDownload(ctx context.Context, iso *isolation, wt string, extra map[string][]byte) []string {
+	goBin := "go"
+	if b := iso.bins["go"]; b != "" {
+		goBin = b
+	}
+	var notes []string
+	_ = filepath.WalkDir(wt, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() && (d.Name() == ".git" || d.Name() == "node_modules" || d.Name() == "vendor" || d.Name() == "testdata") {
+			return filepath.SkipDir
+		}
+		if d.Name() != "go.mod" {
+			return nil
+		}
+		dir := filepath.Dir(p)
+		pr, err := runProc(ctx, dir, iso.fetchEnv, 10*time.Minute, goBin, "mod", "download")
+		if err != nil || pr.Exit != 0 {
+			notes = append(notes, fmt.Sprintf("go mod download in %s: %v %s", strings.TrimPrefix(dir, wt), err, tail(string(pr.Stderr), 3)))
+		}
+		return nil
+	})
+	// the merge-base module graph too: a dependency bump must still build at base
+	for p, src := range extra {
+		dir, err := os.MkdirTemp("", "oxred-basemod-")
+		if err != nil {
+			continue
+		}
+		_ = os.WriteFile(filepath.Join(dir, "go.mod"), src, 0o644)
+		if sum, ok := extra[strings.TrimSuffix(p, "go.mod")+"go.sum"]; ok {
+			_ = os.WriteFile(filepath.Join(dir, "go.sum"), sum, 0o644)
+		}
+		if strings.HasSuffix(p, "go.mod") {
+			pr, err := runProc(ctx, dir, iso.fetchEnv, 10*time.Minute, goBin, "mod", "download")
+			if err != nil || pr.Exit != 0 {
+				notes = append(notes, fmt.Sprintf("go mod download for merge-base %s: %v %s", p, err, tail(string(pr.Stderr), 3)))
+			}
+		}
+		_ = os.Remove(filepath.Join(dir, "go.mod"))
+		_ = os.Remove(filepath.Join(dir, "go.sum"))
+		_ = os.Remove(dir)
+	}
+	return notes
+}

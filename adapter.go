@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+)
+
+type outcome string
+
+const (
+	oPass   outcome = "pass"
+	oFail   outcome = "fail"   // the test ran and failed (assertion, panic, timeout inside the test)
+	oError  outcome = "error"  // build / collection / setup failure: the test never ran
+	oSkip   outcome = "skip"   // skip, xfail, todo
+	oAbsent outcome = "absent" // not collected / filter matched nothing
+)
+
+type tres struct {
+	O   outcome `json:"outcome"`
+	Msg string  `json:"msg,omitempty"`
+}
+
+// runResult is one test-command run. Keys are unit + "::" + name.
+type runResult struct {
+	Tests   map[string]tres
+	UnitErr map[string]string // unit -> build/collection/setup error
+	Cmd     string
+}
+
+func (r runResult) get(key, unit string) tres {
+	if t, ok := r.Tests[key]; ok {
+		return t
+	}
+	if e, ok := r.UnitErr[unit]; ok {
+		return tres{O: oError, Msg: e}
+	}
+	return tres{O: oAbsent}
+}
+
+// testDecl is one test function found by static parsing.
+type testDecl struct {
+	Name       string   `json:"name"`
+	Start, End int      `json:"-"`
+	Body       string   `json:"-"`
+	Refs       []string `json:"-"`
+}
+
+type parsed struct {
+	Tests   []testDecl
+	Helpers map[string]string // non-test top-level name -> hash of its text
+	Spans   [][2]int          // 1-based line extents of every helper (diff-side unidentified check)
+}
+
+// adapter is one language's test runner. One place defines each.
+type adapter interface {
+	name() string
+	owns(path string) bool
+	// unit is what the runner addresses: Go a package dir, others the file.
+	unit(path string) string
+	// parse finds tests statically in src (the file at path, any revision).
+	parse(ctx context.Context, rc *runCtx, path string, src []byte) (parsed, error)
+	// run runs whole units, or only the named tests (keys) when only != nil.
+	run(ctx context.Context, rc *runCtx, units []string, only []string) (runResult, error)
+	// scope lists every test file in a unit at head (Go: all _test.go of the package).
+	scope(ctx context.Context, rc *runCtx, unit string) []string
+}
+
+func key(unit, name string) string { return unit + "::" + name }
+
+func splitKey(k string) (unit, name string) {
+	i := strings.Index(k, "::")
+	return k[:i], k[i+2:]
+}
+
+func hashText(s string) string {
+	var b strings.Builder
+	for _, ln := range strings.Split(s, "\n") {
+		b.WriteString(strings.TrimSpace(ln))
+		b.WriteByte('\n')
+	}
+	h := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(h[:8])
+}
+
+// oneJSONDoc / oneXMLDoc decode a runner's report from the fd-3 pipe. The
+// stream must hold exactly one document, from a runner that exited rather
+// than being killed: a test that writes its own document into the pipe, or
+// kills the runner before it reports, gets an error, not a verdict.
+func oneJSONDoc(pr procResult, v any) error {
+	if err := reportUsable(pr); err != nil {
+		return err
+	}
+	dec := json.NewDecoder(bytes.NewReader(pr.Report))
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("unreadable: %v", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("more than one document in the report stream (a test wrote into it?)")
+	}
+	return nil
+}
+
+func oneXMLDoc(pr procResult, v any) error {
+	if err := reportUsable(pr); err != nil {
+		return err
+	}
+	dec := xml.NewDecoder(bytes.NewReader(pr.Report))
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("unreadable: %v", err)
+	}
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("unreadable after the document: %v", err)
+		}
+		if cd, ok := tok.(xml.CharData); ok && len(bytes.TrimSpace(cd)) == 0 {
+			continue
+		}
+		return errors.New("more than one document in the report stream (a test wrote into it?)")
+	}
+}
+
+func reportUsable(pr procResult) error {
+	switch {
+	case pr.Signaled:
+		return errors.New("the runner was killed by a signal")
+	case len(bytes.TrimSpace(pr.Report)) == 0:
+		return errors.New("none written")
+	}
+	return nil
+}

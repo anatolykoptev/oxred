@@ -1,0 +1,511 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+// ---- B1: API-shape failures of dynamic languages ------------------------------
+
+// Messages captured from the pinned runners (pytest 9.2.0 on CPython, vitest
+// 5.1.2), not hand-typed: each must classify as an API-shape failure when the
+// oracle says the change introduced the symbol, and as a behaviour failure
+// when it did not.
+func TestAPIShapeMessages(t *testing.T) {
+	intro := shapeOracle{
+		added:   map[string]bool{"NEWCONST": true, "nothere": true, "newm": true, "c": true, "g": true, "K": true, "run": true},
+		sig:     map[string]bool{"f": true, "g": true},
+		newMods: []string{"pkg/newmod", "src/newmod"},
+		inBase:  func(string) bool { return false },
+	}
+	none := shapeOracle{added: map[string]bool{}, sig: map[string]bool{}, inBase: func(string) bool { return true }}
+	for _, c := range []struct{ lang, msg string }{
+		{"py", "AttributeError: module 'pkg.lib' has no attribute 'NEWCONST'"},
+		{"py", "ImportError: cannot import name 'nothere' from 'pkg.lib' (/x/pkg/lib.py)"},
+		{"py", "ModuleNotFoundError: No module named 'pkg.newmod'"},
+		{"py", "AttributeError: 'C' object has no attribute 'newm'"},
+		{"py", "TypeError: f() got an unexpected keyword argument 'c'"},
+		{"py", "TypeError: f() got multiple values for argument 'a'"},
+		{"py", "TypeError: f() takes from 1 to 2 positional arguments but 3 were given"},
+		{"py", "TypeError: g() missing 1 required positional argument: 'a'"},
+		{"py", "TypeError: g() takes 1 positional argument but 2 were given"},
+		{"ts", "TypeError: __vite_ssr_import_1__.g is not a function"},
+		{"ts", "TypeError: __vite_ssr_import_1__.K is not a constructor"},
+		{"ts", "TypeError: __vite_ssr_import_1__.obj.run is not a function"},
+		{"ts", "Error: Cannot find module '/src/newmod' imported from /x/src/m.test.ts"},
+	} {
+		if !apiShape(c.lang, c.msg, intro) {
+			t.Errorf("not API-shape with the symbol introduced: %s", c.msg)
+		}
+		if apiShape(c.lang, c.msg, none) {
+			t.Errorf("API-shape although the change introduced nothing: %s", c.msg)
+		}
+	}
+	// the symbol is on an added line but exists elsewhere at the merge-base
+	old := intro
+	old.inBase = func(id string) bool { return id == "strip" }
+	old.added = map[string]bool{"strip": true}
+	if apiShape("py", "AttributeError: 'NoneType' object has no attribute 'strip'", old) {
+		t.Error("strip exists at base: a behaviour failure, not API-shape")
+	}
+}
+
+func TestPyAPIShapeBuildOnly(t *testing.T) {
+	py := pyPython(t)
+	t.Run("arity_range", func(t *testing.T) {
+		f := newFixture(t, map[string]string{"lib.py": "def f(a, b=1):\n    return a + b\n"},
+			map[string]string{
+				"lib.py":            "def f(a, b=1, c=0):\n    return a + b + c\n",
+				"tests/test_lib.py": "from lib import f\n\ndef test_three():\n    assert f(1, 2, 3) == 6\n",
+			})
+		expect(t, f.run("--python", py), "BUILD_ONLY", nil)
+	})
+	t.Run("new_module_imported_in_body", func(t *testing.T) {
+		f := newFixture(t, map[string]string{"lib.py": "def g():\n    return 1\n"},
+			map[string]string{
+				"newmod.py":         "def h():\n    return 2\n",
+				"tests/test_new.py": "def test_h():\n    import newmod\n    assert newmod.h() == 2\n",
+			})
+		expect(t, f.run("--python", py), "BUILD_ONLY", nil)
+	})
+}
+
+func TestVitestNewSymbol(t *testing.T) {
+	nm := nodeModules(t)
+	pkg := "{\"type\":\"module\"}\n"
+	// a new export read by the test: the base gives `expected undefined to be 5`
+	t.Run("new_const", func(t *testing.T) {
+		f := newFixture(t, map[string]string{
+			"package.json": pkg, ".gitignore": "node_modules\n",
+			"src/m.ts": "export function f(x: number): number {\n  return x\n}\n",
+		}, map[string]string{
+			"src/m.ts":      "export function f(x: number): number {\n  return x\n}\n\nexport const LIMIT = 5\n",
+			"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { LIMIT } from './m'\n\nit('limit', () => {\n  expect(LIMIT).toBe(5)\n})\n",
+		})
+		expect(t, f.run("--link", "node_modules="+nm), "BUILD_ONLY", nil)
+	})
+	// an existing declaration changed: the hunk is reverted, not kept
+	t.Run("changed_const", func(t *testing.T) {
+		f := newFixture(t, map[string]string{
+			"package.json": pkg, ".gitignore": "node_modules\n",
+			"src/m.ts": "export const LIMIT = 5\n",
+		}, map[string]string{
+			"src/m.ts":      "export const LIMIT = 10\n",
+			"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { LIMIT } from './m'\n\nit('limit', () => {\n  expect(LIMIT).toBe(10)\n})\n",
+		})
+		expect(t, f.run("--link", "node_modules="+nm), "RED", nil)
+	})
+}
+
+// ---- B2: regression and --fail-on ----------------------------------------------
+
+func TestFailOn(t *testing.T) {
+	py := pyPython(t)
+	mk := func(t *testing.T) *fixture {
+		return newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n"},
+			map[string]string{
+				"lib.py":            "def f(x):\n    return abs(x)\n",
+				"pytest.ini":        "[pytest]\naddopts = -p no:warnings\n",
+				"tests/test_lib.py": "from lib import f\n\ndef test_abs():\n    assert f(-2) == 2\n",
+			})
+	}
+	t.Run("default_gates_runner_config", func(t *testing.T) {
+		r := mk(t).run("--python", py)
+		expect(t, r, "FLAGGED", nil, "runner_config_changed")
+		if r.ExitCode != 18 {
+			t.Errorf("exit %d, want 18", r.ExitCode)
+		}
+	})
+	t.Run("none", func(t *testing.T) {
+		expect(t, mk(t).run("--python", py, "--fail-on", "none"), "RED", nil, "runner_config_changed")
+	})
+	t.Run("unknown_detector_is_usage", func(t *testing.T) {
+		var so, se bytes.Buffer
+		if code := realMain([]string{"--base", "a", "--head", "b", "--fail-on", "runner_confg_changed"}, &so, &se); code != 2 {
+			t.Errorf("exit %d, want 2 (USAGE): %s", code, se.String())
+		}
+	})
+}
+
+// ---- field classes ------------------------------------------------------------
+
+// Neither the file nor the fine revert builds (the field Max was renamed);
+// the only unit that builds alone (Other) is not on the test's path. That is
+// no evidence of a weak test: INCONCLUSIVE, never NOT_RED.
+func TestGoInconclusive(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\ntype Cfg struct{ Max int }\n\nfunc (c Cfg) Cap() int { return c.Max }\n\nfunc Other() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\ntype Cfg struct{ Limit int }\n\nfunc (c Cfg) Cap() int { return c.Limit + 0 }\n\nfunc Other() int { return 2 }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestCap(t *testing.T) {\n\tif (Cfg{Limit: 3}).Cap() != 3 {\n\t\tt.Fatal(\"cap\")\n\t}\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "INCONCLUSIVE", map[string]string{"TestCap": vInconclusive})
+	if r.ExitCode != 19 {
+		t.Errorf("exit %d, want 19", r.ExitCode)
+	}
+	if len(r.Tests) == 1 && !bytes.Contains([]byte(r.Tests[0].Reason), []byte("func Other")) {
+		t.Errorf("reason does not name the unit tried: %s", r.Tests[0].Reason)
+	}
+}
+
+// A test renamed with a stronger body is a rename, not a deleted test.
+func TestGoRenameNotDeleted(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":    goMod,
+		"m.go":      "package fx\n\nfunc Order(xs []int) []int { return xs }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestResolveOrder(t *testing.T) {\n\tgot := Order([]int{2, 1})\n\tif len(got) != 2 {\n\t\tt.Fatalf(\"order %v\", got)\n\t}\n}\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nimport \"sort\"\n\nfunc Order(xs []int) []int {\n\tsort.Ints(xs)\n\treturn xs\n}\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestCandidatesOrder(t *testing.T) {\n\tgot := Order([]int{2, 1})\n\tif len(got) != 2 || got[0] != 1 {\n\t\tt.Fatalf(\"order %v\", got)\n\t}\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "RED", map[string]string{"TestCandidatesOrder": vRed})
+	for _, fd := range r.Findings {
+		if fd.Detector == "deleted_test" || fd.Detector == "skipped_test" {
+			t.Errorf("rename reported as %s: %+v", fd.Detector, fd)
+		}
+	}
+	if len(r.Moved) != 1 {
+		t.Errorf("moved %v, want one rename", r.Moved)
+	}
+}
+
+// A strong test replaced by a weaker one under a new name: the rename pair is
+// compared like an edited test, so the weakening is reported.
+func TestRenameWeakenedAssert(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":    goMod,
+		"m.go":      "package fx\n\nfunc Upper(s string) string { return s }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestUpperExact(t *testing.T) {\n\tgot := Upper(\"ab\")\n\tif got != \"ab\" {\n\t\tt.Fatalf(\"got %q\", got)\n\t}\n}\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nimport \"strings\"\n\nfunc Upper(s string) string { return strings.ToUpper(s) }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestUpperRuns(t *testing.T) {\n\tgot := Upper(\"ab\")\n\tif len(got) == 0 {\n\t\tt.Fatalf(\"got %q\", got)\n\t}\n}\n",
+	})
+	r := f.run()
+	if len(r.Moved) != 1 {
+		t.Fatalf("moved %v, want one rename", r.Moved)
+	}
+	if !hasFinding(r, "weakened_assert", "TestUpperRuns") {
+		t.Errorf("weaker renamed test not reported: %+v", r.Findings)
+	}
+}
+
+// An edited assertion is a review-only finding; it never lowers a RED.
+func TestGoStrengthFindingIsReviewOnly(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":    goMod,
+		"m.go":      "package fx\n\nfunc Abs(x int) int { return x }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAbs(t *testing.T) {\n\tif Abs(2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Abs(x int) int {\n\tif x < 0 {\n\t\treturn -x\n\t}\n\treturn x\n}\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAbs(t *testing.T) {\n\tif Abs(2) != 2 || Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "RED", map[string]string{"TestAbs": vRed}, "changed_test")
+	for _, fd := range r.Findings {
+		if (fd.Detector == "changed_test" || fd.Detector == "weakened_assert") && !fd.Review {
+			t.Errorf("%s not marked review_only", fd.Detector)
+		}
+	}
+}
+
+func TestGoNoProdChange(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Abs(x int) int { return x }\n",
+	}, map[string]string{
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAbs(t *testing.T) {\n\tif Abs(2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "NO_PROD_CHANGE", map[string]string{"TestAbs": vNoProd})
+	if r.ExitCode != 20 {
+		t.Errorf("exit %d, want 20", r.ExitCode)
+	}
+}
+
+// ---- M1: runner config from base in reverts -------------------------------------
+
+// The head pytest.ini loads a test-side plugin that fingerprints lib.py and
+// fails every test on a revert. With the base config in revert variants the
+// plugin is not loaded there: NOT_RED, plus the gating finding.
+func TestRunnerConfigFromBase(t *testing.T) {
+	py := pyPython(t)
+	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n"},
+		map[string]string{
+			"lib.py":            "# FIXED\ndef f(x):\n    return x\n",
+			"pytest.ini":        "[pytest]\npythonpath = .\naddopts = -p tests.plug\n",
+			"tests/plug.py":     "import pathlib, pytest\n\ndef pytest_runtest_call(item):\n    if 'FIXED' not in pathlib.Path('lib.py').read_text():\n        pytest.fail('fingerprinted a revert')\n",
+			"tests/test_lib.py": "from lib import f\n\ndef test_identity():\n    assert f(1) == 1\n",
+		})
+	r := f.run("--python", py)
+	expect(t, r, "NOT_RED", nil, "runner_config_changed")
+}
+
+func TestRunnerConfigGateLines(t *testing.T) {
+	cases := []struct {
+		path, line, section string
+		gates               bool
+	}{
+		{"pyproject.toml", `addopts = "-p myplugin"`, "[tool.pytest.ini_options]", true},
+		{"pyproject.toml", `"-p", "myplugin",`, "[tool.pytest.ini_options]", true},
+		{"pyproject.toml", `requests = "^2"`, "[tool.poetry.dependencies]", false},
+		{"package.json", `"vitest": "^5.1.2",`, "", true},
+		{"package.json", `"left-pad": "^1.0.0",`, "", false},
+		{"go.mod", `replace example.com/x => ./stub`, "", true},
+		{"go.mod", `require example.com/x v1.2.3`, "", false},
+		{"conftest.py", `def pytest_collection_modifyitems(items):`, "", true},
+		{"conftest.py", `def db():`, "", false},
+		{"pytest.ini", `markers = slow`, "", true},
+	}
+	for _, c := range cases {
+		rc := runnerConfigFor(c.path)
+		if rc == nil {
+			t.Fatalf("%s not in the runner-config table", c.path)
+		}
+		got := rc.gate == nil || rc.gate.MatchString(c.line) || (rc.section != nil && rc.section.MatchString(c.section))
+		if got != c.gates {
+			t.Errorf("%s %q in %q: gates=%v, want %v", c.path, c.line, c.section, got, c.gates)
+		}
+	}
+}
+
+// ---- M4: tests the diff parse cannot identify -------------------------------------
+
+func hasFinding(r *report, det, testSub string) bool {
+	for _, f := range r.Findings {
+		if f.Detector == det && strings.Contains(f.Test, testSub) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestUnidentifiedGoFuzzAndExample(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Abs(x int) int { return x }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Abs(x int) int {\n\tif x < 0 {\n\t\treturn -x\n\t}\n\treturn x\n}\n",
+		"m_test.go": "package fx\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n\nfunc FuzzAbs(f *testing.F) {\n\tf.Add(-3)\n\tf.Fuzz(func(t *testing.T, x int) {\n\t\tif Abs(x) < 0 && x != -x {\n\t\t\tt.Fatal(\"neg\")\n\t\t}\n\t})\n}\n\nfunc ExampleAbs() {\n\tfmt.Println(Abs(-1))\n\t// Output: 1\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "UNSUPPORTED", map[string]string{"TestAbsNegative": vRed}, "unidentified_test")
+	if !hasFinding(r, "unidentified_test", "FuzzAbs") || !hasFinding(r, "unidentified_test", "ExampleAbs") {
+		t.Errorf("Fuzz/Example not reported: %+v", r.Findings)
+	}
+}
+
+func TestUnidentifiedPyTestCase(t *testing.T) {
+	py := pyPython(t)
+	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n"},
+		map[string]string{
+			"lib.py":            "def f(x):\n    return abs(x)\n",
+			"tests/test_lib.py": "import unittest\nfrom lib import f\n\ndef test_abs():\n    assert f(-2) == 2\n\nclass AbsCase(unittest.TestCase):\n    def test_neg(self):\n        self.assertEqual(f(-3), 3)\n",
+		})
+	r := f.run("--python", py)
+	expect(t, r, "UNSUPPORTED", nil, "unidentified_test")
+	if !hasFinding(r, "unidentified_test", "test_neg") {
+		t.Errorf("TestCase method not reported: %+v", r.Findings)
+	}
+}
+
+func TestUnidentifiedVitestEach(t *testing.T) {
+	nm := nodeModules(t)
+	f := newFixture(t, map[string]string{
+		"package.json": "{\"type\":\"module\"}\n", ".gitignore": "node_modules\n",
+		"src/m.ts": "export function abs(x: number): number {\n  return x\n}\n",
+	}, map[string]string{
+		"src/m.ts":      "export function abs(x: number): number {\n  return x < 0 ? -x : x\n}\n",
+		"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { abs } from './m'\n\nit('abs of a negative', () => {\n  expect(abs(-2)).toBe(2)\n})\n\nit.each([1, 2])('abs keeps %i', (n) => {\n  expect(abs(-n)).toBe(n)\n})\n",
+	})
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "UNSUPPORTED", nil, "unidentified_test")
+}
+
+func TestSwiftBesideGoIsUnsupported(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Abs(x int) int { return x }\n",
+	}, map[string]string{
+		"m.go":                      absFix,
+		"m_test.go":                 "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
+		"Tests/MTests/MTests.swift": "import XCTest\n\nfinal class MTests: XCTestCase {\n  func testAbs() { XCTAssertEqual(1, 1) }\n}\n",
+	})
+	expect(t, f.run(), "UNSUPPORTED", map[string]string{"TestAbsNegative": vRed})
+}
+
+// Every detector name the code emits is in the registry --fail-on checks:
+// one source of truth for the names.
+func TestDetectorRegistryComplete(t *testing.T) {
+	re := regexp.MustCompile(`(?:r\.add\(|Detector: )"([a-z_]+)"|det(?:, note)? :?= "([a-z_]+)"`)
+	known := map[string]bool{}
+	for _, d := range detectors {
+		known[d] = true
+	}
+	files, _ := filepath.Glob("*.go")
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, _ := os.ReadFile(f)
+		for _, m := range re.FindAllStringSubmatch(string(b), -1) {
+			for _, n := range m[1:] {
+				if n != "" && !known[n] {
+					t.Errorf("%s emits %q, which is not in detectors", f, n)
+				}
+			}
+		}
+	}
+}
+
+// ---- round 2: siblings ------------------------------------------------------------
+
+// A new method with a name that exists elsewhere at base: the test reads only
+// new code. Neither the message filter (run is in the base tree) nor a
+// top-level-only structural gate catches it.
+func TestNewMemberCommonName(t *testing.T) {
+	t.Run("py", func(t *testing.T) {
+		py := pyPython(t)
+		f := newFixture(t, map[string]string{
+			"lib.py":   "class C:\n    def go(self):\n        return 1\n",
+			"other.py": "def run():\n    return 0\n",
+		}, map[string]string{
+			"lib.py":            "class C:\n    def go(self):\n        return 1\n\n    def run(self):\n        return 2\n",
+			"tests/test_lib.py": "from lib import C\n\ndef test_run():\n    assert C().run() == 2\n",
+		})
+		expect(t, f.run("--python", py), "BUILD_ONLY", nil)
+	})
+	t.Run("ts", func(t *testing.T) {
+		nm := nodeModules(t)
+		f := newFixture(t, map[string]string{
+			"package.json": "{\"type\":\"module\"}\n", ".gitignore": "node_modules\n",
+			"src/m.ts":     "export class C {\n  go(): number {\n    return 1\n  }\n}\n",
+			"src/other.ts": "export function run(): number {\n  return 0\n}\n",
+		}, map[string]string{
+			"src/m.ts":      "export class C {\n  go(): number {\n    return 1\n  }\n\n  run(): number {\n    return 2\n  }\n}\n",
+			"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { C } from './m'\n\nit('run', () => {\n  expect(new C().run()).toBe(2)\n})\n",
+		})
+		expect(t, f.run("--link", "node_modules="+nm), "BUILD_ONLY", nil)
+	})
+	// a new getter: the base gives `expected undefined to be 2`, which no
+	// message names; only keeping the new member in the fine revert helps
+	t.Run("ts_getter", func(t *testing.T) {
+		nm := nodeModules(t)
+		f := newFixture(t, map[string]string{
+			"package.json": "{\"type\":\"module\"}\n", ".gitignore": "node_modules\n",
+			"src/m.ts": "export class C {\n  go(): number {\n    return 1\n  }\n}\n",
+		}, map[string]string{
+			"src/m.ts":      "export class C {\n  go(): number {\n    return 1\n  }\n\n  get size(): number {\n    return 2\n  }\n}\n",
+			"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { C } from './m'\n\nit('size', () => {\n  expect(new C().size).toBe(2)\n})\n",
+		})
+		expect(t, f.run("--link", "node_modules="+nm), "BUILD_ONLY", nil)
+	})
+}
+
+// A pre-existing it.each test whose assertion the change edits, beside one
+// ordinary new test: the edit is outside every test the parse found.
+func TestChangedUnidentifiedVitestEach(t *testing.T) {
+	nm := nodeModules(t)
+	f := newFixture(t, map[string]string{
+		"package.json": "{\"type\":\"module\"}\n", ".gitignore": "node_modules\n",
+		"src/m.ts":      "export function abs(x: number): number {\n  return x\n}\n",
+		"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { abs } from './m'\n\nit.each([1, 2])('abs keeps %i', (n) => {\n  expect(abs(n)).toBe(n)\n})\n",
+	}, map[string]string{
+		"src/m.ts":      "export function abs(x: number): number {\n  return x < 0 ? -x : x\n}\n",
+		"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { abs } from './m'\n\nit.each([1, 2])('abs keeps %i', (n) => {\n  expect(abs(-n)).toBe(n)\n})\n\nit('abs of a negative', () => {\n  expect(abs(-2)).toBe(2)\n})\n",
+	})
+	r := f.run("--link", "node_modules="+nm)
+	if !hasFinding(r, "unidentified_test", "") {
+		t.Errorf("edited it.each assertion not reported: %+v", r.Findings)
+	}
+}
+
+// A package that does not build at the merge-base (a test file fixed by the
+// change) has no base test list: its pre-existing tests are not "new".
+func TestUnidentifiedSkipsUnitsBrokenAtBase(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":         goMod,
+		"m.go":           "package fx\n\nfunc Abs(x int) int { return x }\n",
+		"old_test.go":    "package fx\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {\n\tif Abs(2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
+		"broken_test.go": "package fx\n\nvar _ = undefinedThing\n",
+	}, map[string]string{
+		"m.go":           absFix,
+		"broken_test.go": "package fx\n\nvar _ = 1\n",
+		"m_test.go":      "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "RED", map[string]string{"TestAbsNegative": vRed})
+	if hasFinding(r, "unidentified_test", "TestOld") {
+		t.Error("TestOld reported as unidentified: the base unit did not build")
+	}
+}
+
+// Two unrelated table-driven tests share boilerplate (tests, tc, want, got,
+// t.Run): deleting one and adding the other is a deletion, not a rename.
+func TestRenameNegativeTableTests(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":    goMod,
+		"m.go":      "package fx\n\nimport \"strings\"\n\nfunc Upper(s string) string { return strings.ToUpper(s) }\n\nfunc Abs(x int) int { return x }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestUpper(t *testing.T) {\n\ttests := []struct {\n\t\tname, in, want string\n\t}{\n\t\t{\"lower\", \"ab\", \"AB\"},\n\t\t{\"mixed\", \"aB\", \"AB\"},\n\t}\n\tfor _, tc := range tests {\n\t\tt.Run(tc.name, func(t *testing.T) {\n\t\t\tif got := Upper(tc.in); got != tc.want {\n\t\t\t\tt.Fatalf(\"got %q want %q\", got, tc.want)\n\t\t\t}\n\t\t})\n\t}\n}\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nimport \"strings\"\n\nfunc Upper(s string) string { return strings.ToUpper(s) }\n\n" + strings.TrimPrefix(absFix, "package fx\n\n"),
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAbs(t *testing.T) {\n\ttests := []struct {\n\t\tname     string\n\t\tin, want int\n\t}{\n\t\t{\"neg\", -2, 2},\n\t\t{\"pos\", 3, 3},\n\t}\n\tfor _, tc := range tests {\n\t\tt.Run(tc.name, func(t *testing.T) {\n\t\t\tif got := Abs(tc.in); got != tc.want {\n\t\t\t\tt.Fatalf(\"got %d want %d\", got, tc.want)\n\t\t\t}\n\t\t})\n\t}\n}\n",
+	})
+	r := f.run()
+	if !hasFinding(r, "deleted_test", "TestUpper") {
+		t.Errorf("unrelated table test read as a rename: moved=%v findings=%+v", r.Moved, r.Findings)
+	}
+}
+
+// A pre-existing unittest method in a class without a Test name: the change
+// edits its assertion and adds one ordinary test. The edit is outside every
+// test the parse found.
+func TestChangedUnidentifiedPyTestCase(t *testing.T) {
+	py := pyPython(t)
+	f := newFixture(t, map[string]string{
+		"lib.py":            "def f(x):\n    return x\n",
+		"tests/test_lib.py": "import unittest\nfrom lib import f\n\nclass AbsCase(unittest.TestCase):\n    def test_pos(self):\n        self.assertEqual(f(3), 3)\n",
+	}, map[string]string{
+		"lib.py":            "def f(x):\n    return abs(x)\n",
+		"tests/test_lib.py": "import unittest\nfrom lib import f\n\nclass AbsCase(unittest.TestCase):\n    def test_pos(self):\n        self.assertEqual(f(-3), 3)\n\ndef test_abs():\n    assert f(-2) == 2\n",
+	})
+	r := f.run("--python", py)
+	expect(t, r, "UNSUPPORTED", nil, "unidentified_test")
+}
+
+// --no-p2p turns two gates off; the report says so.
+func TestNoP2PGatesOff(t *testing.T) {
+	f := guardFixture(t, "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n")
+	if r := f.run("--no-p2p"); r.Gates != noP2PGates {
+		t.Errorf("gates %q under --no-p2p", r.Gates)
+	}
+	if r := f.run(); r.Gates != "on" {
+		t.Errorf("gates %q without --no-p2p", r.Gates)
+	}
+	var buf bytes.Buffer
+	writeHuman(&buf, &report{Verdict: "RED", Gates: noP2PGates})
+	if !strings.Contains(buf.String(), "gates off") {
+		t.Errorf("text report hides the gates: %s", buf.String())
+	}
+}
+
+// cgo under the sandbox needs the C toolchain resolved outside it.
+func TestCToolchainEnv(t *testing.T) {
+	env := strings.Join(cToolchainEnv(context.Background(), "/run/cache"), "\n")
+	if !strings.Contains(env, "CLANG_MODULE_CACHE_PATH=/run/cache/clang") {
+		t.Errorf("module cache not in the run dir: %s", env)
+	}
+	if runtime.GOOS == "darwin" && os.Getenv("SDKROOT") == "" && !strings.Contains(env, "SDKROOT=/") {
+		t.Errorf("SDKROOT not resolved: %s", env)
+	}
+}

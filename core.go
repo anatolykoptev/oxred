@@ -1,0 +1,464 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+type options struct {
+	repo, base, head, holdout string
+	pr                        int
+	prod, links, exempt       []string
+	vitestArgs                []string
+	python, goTags, jsRoot    string
+	timeout                   time.Duration
+	maxMutants                int
+	jsonOut                   string
+	noP2P, keep, noSandbox    bool
+	loopbackPorts             []int
+	failOn                    map[string]bool
+}
+
+type runCtx struct {
+	opt            *options
+	repo, wt, out  string
+	head, base, mb string
+	bl             *blobs
+	iso            *isolation
+}
+
+func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }
+func (rc *runCtx) python() string {
+	if rc.opt.python != "" {
+		return rc.opt.python
+	}
+	if p := filepath.Join(rc.wt, ".venv", "bin", "python"); fileExists(p) {
+		return p
+	}
+	return "python3"
+}
+func (rc *runCtx) goTimeout() string {
+	t := rc.opt.timeout - 20*time.Second
+	if t < 10*time.Second {
+		t = rc.opt.timeout
+	}
+	return t.String()
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
+
+var allAdapters = []adapter{goAdapter{}, vitestAdapter{}, pytestAdapter{}}
+
+func adapterByName(n string) adapter {
+	for _, a := range allAdapters {
+		if a.name() == n {
+			return a
+		}
+	}
+	return nil
+}
+
+// ---- report shapes ------------------------------------------------------------
+
+type variantOutcome struct {
+	Variant string `json:"variant"`
+	tres
+}
+
+type testReport struct {
+	ID              string           `json:"id"`
+	Adapter         string           `json:"adapter"`
+	Unit            string           `json:"unit"`
+	Name            string           `json:"name"`
+	Kind            string           `json:"kind"` // new | changed | helper-changed | holdout
+	RenamedFrom     string           `json:"renamed_from,omitempty"`
+	Verdict         string           `json:"verdict"`
+	Reason          string           `json:"reason,omitempty"`
+	Variant         string           `json:"decided_by,omitempty"`
+	Head            []tres           `json:"head,omitempty"`
+	Base            []variantOutcome `json:"base,omitempty"`
+	ReadsProdSource bool             `json:"reads_prod_source,omitempty"`
+	Exempt          bool             `json:"exempt,omitempty"`
+	body, baseBody  string
+	file            string
+}
+
+type finding struct {
+	Detector string `json:"detector"`
+	File     string `json:"file"`
+	Line     int    `json:"line,omitempty"`
+	Test     string `json:"test,omitempty"`
+	Text     string `json:"text"`
+	Note     string `json:"note,omitempty"`
+	// Review: a line-level detector that cannot judge assertion strength;
+	// it asks a human to review the delta and never changes the verdict.
+	Review bool `json:"review_only,omitempty"`
+	// Gates: the detector is in --fail-on and turned a RED into FLAGGED.
+	Gates bool `json:"gates,omitempty"`
+}
+
+type tried struct {
+	Variant string   `json:"variant"`
+	Files   []string `json:"files,omitempty"`
+	Applied []string `json:"applied,omitempty"`
+	Result  string   `json:"result"`
+}
+
+type mutantReport struct {
+	ID       string   `json:"id"`
+	File     string   `json:"file"`
+	Compiled bool     `json:"compiled"`
+	Killed   []string `json:"killed_by,omitempty"`
+	Survived []string `json:"survived,omitempty"`
+}
+
+type report struct {
+	Tool        string         `json:"tool"`
+	Repo        string         `json:"repo"`
+	BaseRef     string         `json:"base_ref"`
+	Head        string         `json:"head"`
+	MergeBase   string         `json:"merge_base"`
+	Verdict     string         `json:"verdict"`
+	ExitCode    int            `json:"exit_code"`
+	Reason      string         `json:"reason,omitempty"`
+	Adapters    []string       `json:"adapters"`
+	ProdFiles   []string       `json:"prod_files"`
+	TestFiles   []string       `json:"test_files"`
+	KeptFiles   []string       `json:"kept_files_not_reverted"`
+	NarrowedBy  []string       `json:"prod_narrowed_by,omitempty"`
+	Tests       []*testReport  `json:"tests"`
+	NotGuarding []string       `json:"not_guarding"`
+	Deleted     []string       `json:"deleted_tests,omitempty"`
+	Moved       []string       `json:"moved_tests,omitempty"`
+	Tried       []tried        `json:"tried"`
+	Mutants     []mutantReport `json:"mutants,omitempty"`
+	Findings    []finding      `json:"findings"`
+	Holdout     *holdoutReport `json:"holdout,omitempty"`
+	Exempt      []string       `json:"exempt,omitempty"`
+	Commands    []string       `json:"commands"`
+	Runs        []runSummary   `json:"runs"`
+	DurationS   float64        `json:"duration_s"`
+	Error       string         `json:"error,omitempty"`
+	Sandbox     string         `json:"sandbox"`
+	Gates       string         `json:"gates"` // "on", or "off: ..." under --no-p2p
+	Setup       []string       `json:"setup,omitempty"`
+	RunDir      string         `json:"run_dir,omitempty"`
+}
+
+type runSummary struct {
+	Variant  string            `json:"variant"`
+	Counts   map[outcome]int   `json:"counts"`
+	UnitErrs map[string]string `json:"unit_errors,omitempty"`
+}
+
+type holdoutReport struct {
+	Dir    string            `json:"dir"`
+	Status string            `json:"status"` // pass | fail
+	Tests  map[string][]tres `json:"tests"`
+}
+
+// ---- the run ------------------------------------------------------------------
+
+type target struct {
+	ad   adapter
+	key  string
+	unit string
+	name string
+	tr   *testReport
+}
+
+type runner struct {
+	rc      *runCtx
+	rep     *report
+	changes []change
+	status  map[string]byte
+	prod    []string
+	ads     []adapter
+	targets []*target
+	holdout map[string][]byte // path -> content
+	hoKeys  map[adapter][]string
+	shape   shapeOracle       // what the change introduced, for API-shape failures
+	baseCfg map[string][]byte // runner config at the merge-base, for revert variants
+	// unidentified: tests the runner reports that the diff parse did not find;
+	// unsupportedTests: changed test files in languages without an adapter.
+	unidentified, unsupportedTests []string
+}
+
+func (r *runner) cmd(s string) {
+	if s != "" {
+		r.rep.Commands = append(r.rep.Commands, s)
+	}
+}
+
+func resolveRefs(ctx context.Context, o *options) (base, head string, err error) {
+	if o.pr > 0 {
+		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefOid,headRefOid")
+		cmd.Dir = o.repo
+		cmd.Env = cleanEnv()
+		b, e := cmd.Output()
+		if e != nil {
+			return "", "", fmt.Errorf("gh pr view %d: %v", o.pr, e)
+		}
+		var v struct{ BaseRefOid, HeadRefOid string }
+		if e := json.Unmarshal(b, &v); e != nil {
+			return "", "", e
+		}
+		return v.BaseRefOid, v.HeadRefOid, nil
+	}
+	return o.base, o.head, nil
+}
+
+func ensureCommit(ctx context.Context, repo, ref string) (string, error) {
+	if sha, err := gitOut(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}"); err == nil {
+		return sha, nil
+	}
+	if _, err := gitCmd(ctx, repo, "fetch", "--quiet", "origin", ref); err != nil {
+		return "", fmt.Errorf("commit %s not in %s and fetch failed: %v", ref, repo, err)
+	}
+	return gitOut(ctx, repo, "rev-parse", "--verify", ref+"^{commit}")
+}
+
+// noP2PGates: --no-p2p skips the merge-base run, which both the REGRESSION
+// gate and the unidentified-test gate compare against.
+const noP2PGates = "off: --no-p2p skips the merge-base run, so neither REGRESSION nor unidentified tests are checked"
+
+func run(ctx context.Context, o *options) (*report, error) {
+	start := time.Now()
+	rep := &report{Tool: "oxred", Repo: o.repo, Findings: []finding{}, NotGuarding: []string{}, Tests: []*testReport{}, Tried: []tried{}, Commands: []string{}, Runs: []runSummary{}, Gates: "on"}
+	if o.noP2P {
+		rep.Gates = noP2PGates
+	}
+	defer func() { rep.DurationS = time.Since(start).Round(time.Second).Seconds() }()
+	baseRef, headRef, err := resolveRefs(ctx, o)
+	if err != nil {
+		return rep, err
+	}
+	rep.BaseRef = baseRef
+	head, err := ensureCommit(ctx, o.repo, headRef)
+	if err != nil {
+		return rep, err
+	}
+	base, err := ensureCommit(ctx, o.repo, baseRef)
+	if err != nil {
+		return rep, err
+	}
+	mb, err := gitOut(ctx, o.repo, "merge-base", base, head)
+	if err != nil {
+		return rep, err
+	}
+	rep.Head, rep.MergeBase, rep.BaseRef = head, mb, base
+	bl := &blobs{repo: o.repo, m: map[string][]byte{}, ok: map[string]bool{}}
+	r := &runner{rc: &runCtx{opt: o, repo: o.repo, head: head, base: base, mb: mb, bl: bl}, rep: rep, status: map[string]byte{}}
+	if r.changes, err = changedFiles(ctx, o.repo, mb, head); err != nil {
+		return rep, err
+	}
+	if err := r.classifyFiles(); err != nil {
+		return rep, err
+	}
+	if err := r.loadHoldout(); err != nil {
+		return rep, err
+	}
+	// Static detectors need no tree.
+	r.detectStatic(ctx)
+	if len(r.ads) == 0 {
+		unsupported := false
+		for _, c := range r.changes {
+			if testAdapterFor(c.Path) == "unsupported" {
+				unsupported = true
+			}
+		}
+		if unsupported {
+			return r.finish("UNSUPPORTED", "the changed tests are in a language oxred has no adapter for (Swift, Rust, ...)"), nil
+		}
+		return r.finish("NO_TESTS", "the diff changes no test file of a supported runner"), nil
+	}
+	run, err := newRunDir()
+	if err != nil {
+		return rep, err
+	}
+	if o.keep {
+		rep.RunDir = run
+	} else {
+		defer func() {
+			if err := removeRunDir(run); err != nil {
+				fmt.Fprintln(os.Stderr, "oxred: cleanup:", err)
+			}
+		}()
+	}
+	r.rc.out = filepath.Join(run, "out")
+	t, err := newTree(ctx, o.repo, filepath.Join(run, "wt"), r.rc.out, head, bl)
+	if err != nil {
+		return rep, err
+	}
+	r.rc.wt = t.dir
+	for _, l := range o.links {
+		name, src, _ := strings.Cut(l, "=")
+		if src == "" {
+			src = filepath.Join(o.repo, name)
+		}
+		if !fileExists(src) {
+			return rep, fmt.Errorf("--link %s: source %s does not exist", name, src)
+		}
+		if err := t.link(ctx, name, src); err != nil {
+			return rep, err
+		}
+		if fileExists(filepath.Join(src, "pyvenv.cfg")) {
+			if n, err := rehomeVenv(filepath.Join(t.dir, name), o.repo, t.dir); err != nil {
+				return rep, err
+			} else if n > 0 {
+				rep.Setup = append(rep.Setup, fmt.Sprintf("--link %s: %d editable-install path file(s) repointed at the clone", name, n))
+			}
+		}
+	}
+	if r.rc.iso, err = newIsolation(ctx, r.rc, run, o.noSandbox); err != nil {
+		return rep, err
+	}
+	rep.Sandbox = r.rc.iso.status
+	rep.Setup = append(rep.Setup, r.rc.iso.notes...)
+	if r.rc.iso.profile == "" {
+		fmt.Fprintln(os.Stderr, "oxred: WARNING: sandbox "+r.rc.iso.status+": test code runs with your user's file and network access")
+	}
+	if containsAdapter(r.ads, "go") {
+		baseMods := map[string][]byte{}
+		for _, c := range r.changes {
+			if b := filepath.Base(c.Path); (b == "go.mod" || b == "go.sum") && c.Status == 'M' {
+				if src, ok := bl.get(ctx, mb, c.Path); ok {
+					baseMods[c.Path] = src
+				}
+			}
+		}
+		rep.Setup = append(rep.Setup, goModDownload(ctx, r.rc.iso, t.dir, baseMods)...)
+	}
+	if err := r.identify(ctx); err != nil {
+		return rep, err
+	}
+	if len(r.targets) == 0 {
+		return r.finish("NO_TESTS", "the changed test files add or change no test function"), nil
+	}
+	if err := r.execute(ctx, t); err != nil {
+		return rep, err
+	}
+	return r.finish(r.overall()), nil
+}
+
+func (r *runner) classifyFiles() error {
+	narrow := r.rc.opt.prod
+	used := map[string]bool{}
+	adSet := map[string]bool{}
+	for _, c := range r.changes {
+		r.status[c.Path] = c.Status
+		switch classify(c.Path) {
+		case roleTest:
+			r.rep.TestFiles = append(r.rep.TestFiles, c.Path)
+			if a := testAdapterFor(c.Path); a != "" && a != "unsupported" && c.Status != 'D' {
+				adSet[a] = true
+			} else if a == "unsupported" && c.Status != 'D' {
+				r.unsupportedTests = append(r.unsupportedTests, c.Path)
+			}
+		case roleKept:
+			r.rep.KeptFiles = append(r.rep.KeptFiles, c.Path)
+		default:
+			if len(narrow) > 0 {
+				ok := false
+				for _, n := range narrow {
+					if c.Path == n || strings.HasPrefix(c.Path, strings.TrimSuffix(n, "/")+"/") {
+						ok, used[n] = true, true
+					}
+				}
+				if !ok {
+					r.rep.KeptFiles = append(r.rep.KeptFiles, c.Path)
+					continue
+				}
+			}
+			r.prod = append(r.prod, c.Path)
+		}
+	}
+	for _, n := range narrow {
+		if !used[n] {
+			return usageError{fmt.Sprintf("--prod %s matches no changed production file", n)}
+		}
+	}
+	r.rep.NarrowedBy = narrow
+	r.rep.ProdFiles = append([]string{}, r.prod...)
+	for _, a := range allAdapters {
+		if adSet[a.name()] {
+			r.ads = append(r.ads, a)
+			r.rep.Adapters = append(r.rep.Adapters, a.name())
+		}
+	}
+	return nil
+}
+
+type usageError struct{ msg string }
+
+func (u usageError) Error() string { return u.msg }
+
+func (r *runner) loadHoldout() error {
+	dir := r.rc.opt.holdout
+	if dir == "" {
+		return nil
+	}
+	r.holdout = map[string][]byte{}
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, p)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		r.holdout[filepath.ToSlash(rel)] = b
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(r.holdout) == 0 {
+		return usageError{"--holdout " + dir + " holds no files"}
+	}
+	for p := range r.holdout {
+		if a := adapterByName(testAdapterFor(p)); a != nil {
+			found := false
+			for _, x := range r.ads {
+				found = found || x.name() == a.name()
+			}
+			if !found {
+				r.ads = append(r.ads, a)
+				r.rep.Adapters = append(r.rep.Adapters, a.name())
+			}
+		}
+	}
+	return nil
+}
+
+func (r *runner) finish(verdict, reason string) *report {
+	r.rep.Verdict, r.rep.Reason = verdict, reason
+	r.rep.ExitCode = exitCodes[verdict]
+	sort.Slice(r.rep.Findings, func(i, j int) bool {
+		a, b := r.rep.Findings[i], r.rep.Findings[j]
+		if a.Detector != b.Detector {
+			return a.Detector < b.Detector
+		}
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		return a.Line < b.Line
+	})
+	return r.rep
+}
+
+var exitCodes = map[string]int{
+	"RED": 0, "NOT_RED": 10, "PARTIAL": 11, "BUILD_ONLY": 12, "HEAD_FAILS": 13,
+	"NO_TESTS": 14, "UNSUPPORTED": 15, "HOLDOUT_FAILS": 16, "REGRESSION": 17, "FLAGGED": 18,
+	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "USAGE": 2, "ERROR": 3,
+}

@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+type pytestAdapter struct{}
+
+func (pytestAdapter) name() string { return "pytest" }
+func (pytestAdapter) owns(p string) bool {
+	b := filepath.Base(p)
+	return strings.HasSuffix(b, ".py") && (strings.HasPrefix(b, "test_") || strings.HasSuffix(b, "_test.py"))
+}
+func (pytestAdapter) unit(p string) string { return p }
+func (pytestAdapter) scope(_ context.Context, _ *runCtx, unit string) []string {
+	return []string{unit}
+}
+
+func (pytestAdapter) parse(ctx context.Context, rc *runCtx, path string, src []byte) (parsed, error) {
+	return parseWithScript(ctx, rc, "scripts/pyparse.py", "python3", []string{"-I"}, path, src)
+}
+
+type junitCase struct {
+	Classname string `xml:"classname,attr"`
+	Name      string `xml:"name,attr"`
+	Failure   *struct {
+		Message string `xml:"message,attr"`
+		Text    string `xml:",chardata"`
+	} `xml:"failure"`
+	Error *struct {
+		Message string `xml:"message,attr"`
+		Text    string `xml:",chardata"`
+	} `xml:"error"`
+	Skipped *struct {
+		Message string `xml:"message,attr"`
+	} `xml:"skipped"`
+}
+
+type junitDoc struct {
+	Cases []junitCase `xml:"testsuite>testcase"`
+}
+
+var paramSuffix = regexp.MustCompile(`\[.*\]$`)
+
+func (pytestAdapter) run(ctx context.Context, rc *runCtx, units []string, only []string) (runResult, error) {
+	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
+	var ids []string
+	present := map[string]bool{}
+	for _, u := range units {
+		if _, err := os.Stat(filepath.Join(rc.wt, u)); err != nil {
+			res.UnitErr[u] = "test file absent in this variant"
+			continue
+		}
+		present[u] = true
+	}
+	if only != nil {
+		for _, k := range only {
+			u, n := splitKey(k)
+			if present[u] {
+				ids = append(ids, u+"::"+n)
+			}
+		}
+	} else {
+		for u := range present {
+			ids = append(ids, u)
+		}
+	}
+	if len(ids) == 0 {
+		return res, nil
+	}
+	args := []string{"-m", "pytest", "-p", "no:cacheprovider", "-q", "--junitxml=" + reportPath, "-o", "junit_family=xunit2"}
+	args = append(args, ids...)
+	res.Cmd = rc.python() + " " + strings.Join(args, " ")
+	pr, err := rc.execReport(ctx, rc.wt, true, rc.python(), args...)
+	if err != nil {
+		return res, err
+	}
+	var doc junitDoc
+	if rerr := oneXMLDoc(pr, &doc); rerr != nil {
+		for u := range present {
+			res.UnitErr[u] = "pytest junit report: " + rerr.Error() + ": " + tail(string(pr.Stdout)+string(pr.Stderr), 25)
+		}
+		return res, nil
+	}
+	dotted := map[string]string{}
+	for u := range present {
+		dotted[strings.ReplaceAll(strings.TrimSuffix(u, ".py"), "/", ".")] = u
+	}
+	for _, c := range doc.Cases {
+		if c.Classname == "" { // collection error: name is the dotted module
+			if u, ok := dotted[c.Name]; ok && c.Error != nil {
+				res.UnitErr[u] = "collection error: " + tail(c.Error.Message+"\n"+c.Error.Text, 20)
+			}
+			continue
+		}
+		u, class := "", ""
+		for d, f := range dotted {
+			if c.Classname == d {
+				u = f
+			} else if strings.HasPrefix(c.Classname, d+".") {
+				u, class = f, strings.TrimPrefix(c.Classname, d+".")
+			}
+		}
+		if u == "" {
+			continue
+		}
+		name := paramSuffix.ReplaceAllString(c.Name, "")
+		if class != "" {
+			name = class + "::" + name
+		}
+		k := key(u, name)
+		t := tres{O: oPass}
+		switch {
+		case c.Failure != nil:
+			t = tres{O: oFail, Msg: tail(c.Failure.Message+"\n"+c.Failure.Text, 30)}
+		case c.Error != nil:
+			t = tres{O: oError, Msg: "setup error: " + tail(c.Error.Message+"\n"+c.Error.Text, 20)}
+		case c.Skipped != nil:
+			t = tres{O: oSkip, Msg: c.Skipped.Message}
+		}
+		prev, seen := res.Tests[k] // parametrized: fail > error > pass > skip
+		if !seen || rank(t.O) > rank(prev.O) {
+			res.Tests[k] = t
+		}
+	}
+	return res, nil
+}
+
+func rank(o outcome) int {
+	return map[outcome]int{oSkip: 1, oPass: 2, oError: 3, oFail: 4}[o]
+}

@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// The macOS sandbox profile for test code (sandbox-exec, SBPL; the last
+// matching rule wins). What it enforces:
+//
+//   - writes: only the run dir and /dev, and not the run dir's out/ (oxred's
+//     own state: the check-ignore repo, parse inputs);
+//   - reads: denied under every user-data root (all of /Users, /Volumes, the
+//     caller's per-user /var/folders dir, /private/tmp, /private/var/tmp),
+//     then allowed back only for the run dir, the toolchains (GOROOT, the
+//     module cache, GOCACHE read-only, node and python installs, this binary
+//     for GOCACHEPROG), the caller's git object stores the clone borrows,
+//     and absolute symlink targets inside --link copies. Everything outside
+//     those roots (/usr, /System, /Library, /opt, /etc) stays readable;
+//   - network: no outbound at all, except unix sockets inside the run dir and
+//     loopback to ports nothing on the host listened on when the command
+//     started (a test's own httptest server or port-0 listener); every host
+//     listener (agent-chrome's CDP port, databases, dev servers) is denied,
+//     re-read before each command; --loopback-port allows a port back;
+//   - Mach services: no Keychain (SecurityServer/securityd), LaunchServices,
+//     pasteboard or Apple Events. launchctl does not work inside any
+//     sandbox-exec profile.
+
+// userDataRoots are where the caller's data lives: reads there are denied
+// unless allowed back.
+func userDataRoots() []string {
+	roots := []string{"/Users", "/Volumes", "/private/tmp", "/private/var/tmp"}
+	if home, err := os.UserHomeDir(); err == nil {
+		roots = append(roots, canonPath(home))
+	}
+	if out, err := exec.Command("getconf", "DARWIN_USER_TEMP_DIR").Output(); err == nil {
+		if t := strings.TrimSpace(string(out)); t != "" {
+			roots = append(roots, filepath.Dir(canonPath(strings.TrimSuffix(t, "/")))) // .../T -> the user's folder (T, C, X)
+		}
+	}
+	roots = append(roots, canonPath(os.TempDir()))
+	return roots
+}
+
+func canonPath(p string) string {
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	return filepath.Clean(p)
+}
+
+// toolchainReads lists what test runs must read outside the run dir.
+func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[string]string) []string {
+	var r []string
+	for _, k := range []string{"GOROOT", "GOMODCACHE", "GOCACHE"} {
+		if v := goenv[k]; v != "" {
+			r = append(r, v)
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		r = append(r, exe) // the GOCACHEPROG
+	}
+	for name, b := range iso.bins {
+		r = append(r, b)
+		if name == "node" { // .../bin/node -> the install prefix (lib/node_modules, include)
+			r = append(r, filepath.Dir(filepath.Dir(canonPath(b))))
+		}
+	}
+	py := rc.python()
+	if out, err := exec.CommandContext(ctx, py, "-c", "import sys; print(sys.prefix); print(sys.base_prefix); print(sys.executable)").Output(); err == nil {
+		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if l = strings.TrimSpace(l); filepath.IsAbs(l) {
+				r = append(r, l)
+			}
+		}
+	}
+	if filepath.IsAbs(py) {
+		r = append(r, py)
+	}
+	r = append(r, objectStores(ctx, rc.repo)...)
+	r = append(r, linkTargets(rc.wt, rc.opt.links)...)
+	var chains []string
+	for _, p := range r {
+		chains = append(chains, symlinkChain(p)...)
+	}
+	return append(r, chains...)
+}
+
+// symlinkChain lists every symlink met while resolving p, component by
+// component (a venv's bin/python -> a versionless install dir symlink -> the
+// real install): reading through a link needs read access to the link itself.
+func symlinkChain(p string) []string {
+	var out []string
+	seen := map[string]bool{}
+	var walk func(p string, depth int)
+	walk = func(p string, depth int) {
+		if depth > 40 || !filepath.IsAbs(p) {
+			return
+		}
+		cur := "/"
+		parts := strings.Split(strings.TrimPrefix(filepath.Clean(p), "/"), "/")
+		for i, seg := range parts {
+			next := filepath.Join(cur, seg)
+			fi, err := os.Lstat(next)
+			if err != nil {
+				return
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				if seen[next] {
+					return
+				}
+				seen[next] = true
+				out = append(out, next)
+				t, err := os.Readlink(next)
+				if err != nil {
+					return
+				}
+				if !filepath.IsAbs(t) {
+					t = filepath.Join(cur, t)
+				}
+				walk(filepath.Join(append([]string{t}, parts[i+1:]...)...), depth+1)
+				return
+			}
+			cur = next
+		}
+	}
+	walk(p, 0)
+	return out
+}
+
+// objectStores: the clone reads the caller's objects through alternates.
+func objectStores(ctx context.Context, repo string) []string {
+	common, err := gitOut(ctx, repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	var walk func(objs string, depth int)
+	walk = func(objs string, depth int) {
+		objs = canonPath(objs)
+		if seen[objs] || depth > 5 {
+			return
+		}
+		seen[objs] = true
+		out = append(out, objs)
+		b, err := os.ReadFile(filepath.Join(objs, "info", "alternates"))
+		if err != nil {
+			return
+		}
+		for _, l := range strings.Split(string(b), "\n") {
+			if l = strings.TrimSpace(l); l == "" || strings.HasPrefix(l, "#") {
+				continue
+			}
+			if !filepath.IsAbs(l) {
+				l = filepath.Join(objs, l)
+			}
+			walk(l, depth+1)
+		}
+	}
+	walk(filepath.Join(common, "objects"), 0)
+	return out
+}
+
+// linkTargets: absolute symlinks inside --link copies (a pnpm global store,
+// a venv's python) must stay readable.
+func linkTargets(wt string, links []string) []string {
+	var out []string
+	for _, l := range links {
+		name, _, _ := strings.Cut(l, "=")
+		root := filepath.Join(wt, name)
+		_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil || d.Type()&fs.ModeSymlink == 0 {
+				return nil
+			}
+			if t, err := os.Readlink(p); err == nil && filepath.IsAbs(t) {
+				out = append(out, t)
+			}
+			return nil
+		})
+	}
+	return out
+}
+
+// hostListeners lists the TCP/UDP ports anything on the host listens on now
+// (netstat sees other users' sockets too; lsof would not).
+func hostListeners() []int {
+	seen := map[int]bool{}
+	for _, proto := range []string{"tcp", "udp"} {
+		out, err := exec.Command("netstat", "-an", "-p", proto).Output()
+		if err != nil {
+			continue
+		}
+		sc := bufio.NewScanner(bytes.NewReader(out))
+		for sc.Scan() {
+			f := strings.Fields(sc.Text())
+			if len(f) < 4 || (proto == "tcp" && !strings.Contains(sc.Text(), "LISTEN")) {
+				continue
+			}
+			if proto == "udp" && !strings.HasPrefix(f[0], "udp") {
+				continue
+			}
+			local := f[3]
+			if i := strings.LastIndex(local, "."); i >= 0 {
+				if p, err := strconv.Atoi(local[i+1:]); err == nil {
+					seen[p] = true
+				}
+			}
+		}
+	}
+	var ports []int
+	for p := range seen {
+		ports = append(ports, p)
+	}
+	sort.Ints(ports)
+	return ports
+}
+
+func sbString(s string) string {
+	return strconv.Quote(s) // SBPL strings take the same escapes for " and \
+}
+
+// sbPaths renders (subpath ...) filters, dropping paths under another one.
+func sbPaths(kind string, paths []string) string {
+	ps := map[string]bool{}
+	for _, p := range paths {
+		if p != "" && filepath.IsAbs(p) {
+			ps[canonPath(p)] = true
+			ps[filepath.Clean(p)] = true
+		}
+	}
+	var keep []string
+	for p := range ps {
+		keep = append(keep, p)
+	}
+	sort.Strings(keep)
+	var b strings.Builder
+	var last string
+	for _, p := range keep {
+		if last != "" && (p == last || strings.HasPrefix(p, last+"/")) {
+			continue
+		}
+		last = p
+		fmt.Fprintf(&b, " (%s %s)", kind, sbString(p))
+	}
+	return b.String()
+}
+
+func ancestors(paths []string) []string {
+	set := map[string]bool{}
+	for _, p := range paths {
+		for _, q := range []string{filepath.Clean(p), canonPath(p)} {
+			for d := filepath.Dir(q); d != "/" && d != "."; d = filepath.Dir(d) {
+				set[d] = true
+			}
+		}
+	}
+	var out []string
+	for d := range set {
+		out = append(out, d)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// deniedMach are Mach services test code has no business reaching.
+var deniedMach = []string{
+	"com.apple.SecurityServer", "com.apple.securityd", "com.apple.securityd.xpc", "com.apple.security.agent",
+	"com.apple.coreservices.launchservicesd", "com.apple.lsd.mapdb", "com.apple.lsd.modifydb", "com.apple.lsd.open",
+	"com.apple.pasteboard.1", "com.apple.coreservices.appleevents",
+}
+
+func (iso *isolation) writeProfile(reads []string, loopback []int) error {
+	run := canonPath(iso.run)
+	out := filepath.Join(run, "out")
+	var b strings.Builder
+	b.WriteString("(version 1)\n(allow default)\n")
+	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))\n(deny file-write*%s)\n",
+		sbPaths("subpath", []string{run}), sbPaths("subpath", []string{out}))
+	fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", userDataRoots()))
+	fmt.Fprintf(&b, "(allow file-read*%s)\n", sbPaths("subpath", reads))
+	var lits strings.Builder
+	for _, a := range ancestors(reads) {
+		fmt.Fprintf(&lits, " (literal %s)", sbString(a))
+	}
+	if lits.Len() > 0 {
+		fmt.Fprintf(&b, "(allow file-read-metadata%s)\n", lits.String())
+	}
+	b.WriteString("(deny mach-lookup")
+	for _, m := range deniedMach {
+		fmt.Fprintf(&b, " (global-name %s)", sbString(m))
+	}
+	b.WriteString(")\n(deny appleevent-send)\n(deny job-creation)\n")
+	fmt.Fprintf(&b, "(deny network-outbound)\n(allow network-outbound (remote unix-socket%s))\n", sbPaths("subpath", []string{run}))
+	b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
+	iso.loopback = loopback
+	iso.params = nil
+	// in out/: the profile denies writes there, so test code cannot rewrite
+	// the profile later runs use
+	iso.profileBase = b.String()
+	iso.profile = filepath.Join(out, "sandbox.sb")
+	_, err := iso.profileNow()
+	return err
+}
+
+// profileNow writes the profile for the next command: the base plus a deny
+// for every port the host listens on at this moment, so test code reaches
+// only listeners it opened itself (SBPL has no port ranges, and enumerating
+// the ephemeral range as an allow list costs 1-3 s of profile compile per
+// command). --loopback-port ports are allowed back.
+func (iso *isolation) profileNow() (string, error) {
+	var b strings.Builder
+	b.WriteString(iso.profileBase)
+	for _, p := range hostListeners() {
+		fmt.Fprintf(&b, "(deny network-outbound (remote ip \"localhost:%d\"))\n", p)
+	}
+	for _, p := range iso.loopback {
+		fmt.Fprintf(&b, "(allow network-outbound (remote ip \"localhost:%d\"))\n", p)
+	}
+	iso.seq++
+	p := filepath.Join(filepath.Dir(iso.profile), fmt.Sprintf("sandbox-%d.sb", iso.seq))
+	return p, os.WriteFile(p, []byte(b.String()), 0o400)
+}

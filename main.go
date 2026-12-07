@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Command oxred proves that a change's new or changed tests guard its
+// production change (FAIL_TO_PASS), keep old tests passing (PASS_TO_PASS),
+// and reports diff-level test-cheating patterns beside the verdict.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type multi []string
+
+func (m *multi) String() string     { return strings.Join(*m, ",") }
+func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
+
+const usageText = `oxred: do a change's new tests fail on the code before the change?
+
+usage: oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
+
+Revisions: --base and --head are any commits; the check runs from
+merge-base(base, head) to head. --pr N asks gh for the PR's base and head.
+
+flags:
+`
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == goCacheProgCmd { // see gocacheprog.go
+		os.Exit(goCacheProg(os.Args[2:], os.Stdin, os.Stdout))
+	}
+	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func realMain(args []string, stdout, stderr io.Writer) int {
+	o := &options{}
+	fs := flag.NewFlagSet("oxred", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	fs.Usage = func() { fmt.Fprint(stderr, usageText); fs.PrintDefaults() }
+	var prod, links, exempt, vargs, lports multi
+	fs.StringVar(&o.repo, "repo", ".", "git checkout or linked worktree to check (never modified; a throwaway shared clone is used)")
+	fs.IntVar(&o.pr, "pr", 0, "pull request number (needs gh)")
+	fs.StringVar(&o.base, "base", "", "base revision")
+	fs.StringVar(&o.head, "head", "", "head revision")
+	fs.Var(&prod, "prod", "narrow the production set to this path or dir (repeatable; default: every changed non-test file)")
+	fs.Var(&links, "link", "NAME[=SRC]: copy SRC (default REPO/NAME) into the clone, e.g. node_modules or .venv (repeatable; APFS clone/reflink when possible)")
+	fs.StringVar(&o.holdout, "holdout", "", "dir of held-out test files (repo-relative layout) copied in at head only; they must pass")
+	fs.Var(&exempt, "exempt", "test id or name the orchestrator exempts from the RED requirement (repeatable, echoed in the JSON)")
+	fs.Var(&vargs, "vitest-arg", "extra argument for vitest run (repeatable)")
+	fs.StringVar(&o.python, "python", "", "python interpreter for pytest (default: CLONE/.venv/bin/python, else python3)")
+	fs.StringVar(&o.goTags, "go-tags", "", "build tags for go test")
+	fs.StringVar(&o.jsRoot, "js-root", ".", "repo-relative dir where vitest runs (holds node_modules)")
+	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "timeout per test command (TERM to the process group, KILL 30s later)")
+	fs.IntVar(&o.maxMutants, "max-mutants", 16, "cap on single-unit reverts in the last fallback")
+	failOn := fs.String("fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
+	fs.StringVar(&o.jsonOut, "json", "", "write the JSON summary to this file instead of stdout")
+	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base run: turns off the REGRESSION and unidentified-test gates (the report says gates: off)")
+	fs.Var(&lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default only the ephemeral range minus ports the host listens on)")
+	fs.BoolVar(&o.noSandbox, "no-sandbox", false, "run test code without sandbox-exec (macOS); the JSON records sandbox: off")
+	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return exitCodes["USAGE"]
+	}
+	o.prod, o.links, o.exempt, o.vitestArgs = prod, links, exempt, vargs
+	for _, v := range lports {
+		for _, p := range strings.Split(v, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(p))
+			if err != nil || n < 1 || n > 65535 {
+				fmt.Fprintf(stderr, "oxred: --loopback-port %q: want a port number\n", p)
+				return exitCodes["USAGE"]
+			}
+			o.loopbackPorts = append(o.loopbackPorts, n)
+		}
+	}
+	fo, err := parseFailOn(*failOn)
+	if err != nil {
+		fmt.Fprintln(stderr, "oxred:", err)
+		return exitCodes["USAGE"]
+	}
+	o.failOn = fo
+	if fs.NArg() > 0 || (o.pr == 0 && (o.base == "" || o.head == "")) || (o.pr > 0 && (o.base != "" || o.head != "")) {
+		fmt.Fprintln(stderr, "oxred: give --pr N, or both --base and --head")
+		fs.Usage()
+		return exitCodes["USAGE"]
+	}
+	abs, err := filepath.Abs(o.repo)
+	if err != nil {
+		fmt.Fprintln(stderr, "oxred:", err)
+		return exitCodes["USAGE"]
+	}
+	o.repo = abs
+	unlock, err := lockHost(stderr)
+	if err != nil {
+		fmt.Fprintln(stderr, "oxred: lock:", err)
+		return exitCodes["ERROR"]
+	}
+	defer unlock()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	rep, err := run(ctx, o)
+	if err != nil {
+		var ue usageError
+		if errors.As(err, &ue) {
+			rep.Verdict, rep.ExitCode = "USAGE", exitCodes["USAGE"]
+		} else {
+			rep.Verdict, rep.ExitCode = "ERROR", exitCodes["ERROR"]
+		}
+		rep.Error = err.Error()
+	}
+	writeHuman(stderr, rep)
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	if o.jsonOut != "" {
+		if err := os.WriteFile(o.jsonOut, append(b, '\n'), 0o644); err != nil {
+			fmt.Fprintln(stderr, "oxred:", err)
+			return exitCodes["ERROR"]
+		}
+	} else {
+		fmt.Fprintln(stdout, string(b))
+	}
+	return rep.ExitCode
+}
+
+// lockHost serialises oxred runs on one machine: one test run at a time.
+// lockPath is one fixed path per user (not under TMPDIR: agent shells get
+// per-session TMPDIRs, and two runs there would not serialise).
+// OXRED_LOCK overrides it (self-tests use their own).
+func lockPath() (string, error) {
+	if p := os.Getenv("OXRED_LOCK"); p != "" {
+		return p, nil
+	}
+	d, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(d, "oxred", "lock"), nil
+}
+
+// lockWait bounds the wait for another run; OXRED_LOCK_WAIT overrides it.
+func lockWait() time.Duration {
+	if d, err := time.ParseDuration(os.Getenv("OXRED_LOCK_WAIT")); err == nil {
+		return d
+	}
+	return 30 * time.Minute
+}
+
+// lockHost allows one run at a time per user: test suites are heavy.
+func lockHost(stderr io.Writer) (func(), error) {
+	p, err := lockPath()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(lockWait())
+	for said := false; ; {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+		}
+		if err != syscall.EWOULDBLOCK {
+			f.Close()
+			return nil, err
+		}
+		if time.Now().After(deadline) {
+			f.Close()
+			return nil, fmt.Errorf("another oxred run holds %s; gave up after %s (OXRED_LOCK_WAIT)", p, lockWait())
+		}
+		if !said {
+			fmt.Fprintf(stderr, "oxred: waiting for another run (lock %s, up to %s)\n", p, lockWait())
+			said = true
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+func writeHuman(w io.Writer, r *report) {
+	short := func(s string) string {
+		if len(s) > 12 {
+			return s[:12]
+		}
+		return s
+	}
+	fmt.Fprintf(w, "oxred %s  (%s..%s, exit %d)\n", r.Verdict, short(r.MergeBase), short(r.Head), r.ExitCode)
+	if r.Gates != "on" && r.Gates != "" {
+		fmt.Fprintf(w, "  gates %s\n", r.Gates)
+	}
+	if r.Sandbox != "" && r.Sandbox != "on" {
+		fmt.Fprintf(w, "  sandbox %s\n", r.Sandbox)
+	}
+	if r.Reason != "" {
+		fmt.Fprintf(w, "  %s\n", r.Reason)
+	}
+	if r.Error != "" {
+		fmt.Fprintf(w, "  error: %s\n", r.Error)
+	}
+	if len(r.ProdFiles) > 0 {
+		fmt.Fprintf(w, "  prod: %s\n", strings.Join(r.ProdFiles, ", "))
+	}
+	for _, t := range r.Tests {
+		ex := ""
+		if t.Exempt {
+			ex = " [exempt]"
+		}
+		fmt.Fprintf(w, "  %-16s %s (%s)%s: %s\n", t.Verdict, t.ID, t.Kind, ex, t.Reason)
+	}
+	for _, t := range r.Tried {
+		fmt.Fprintf(w, "  tried %s: %s\n", t.Variant, t.Result)
+	}
+	if r.Holdout != nil {
+		fmt.Fprintf(w, "  holdout: %s (%d tests)\n", r.Holdout.Status, len(r.Holdout.Tests))
+	}
+	for _, f := range r.Findings {
+		loc := f.File
+		if f.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", f.File, f.Line)
+		}
+		if f.Test != "" {
+			loc += " " + f.Test
+		}
+		fmt.Fprintf(w, "  finding %s %s: %s\n", f.Detector, loc, f.Text)
+	}
+}

@@ -1,0 +1,282 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+type goAdapter struct{}
+
+func (goAdapter) name() string         { return "go" }
+func (goAdapter) owns(p string) bool   { return strings.HasSuffix(p, "_test.go") }
+func (goAdapter) unit(p string) string { return filepath.Dir(p) }
+
+var goTestName = regexp.MustCompile(`^Test([A-Z0-9_]|$)`)
+
+// goTestLikeName: functions the go tool runs that the parse does not target.
+var goTestLikeName = regexp.MustCompile(`^(Test|Fuzz|Example|Benchmark)([A-Z0-9_]|$)`)
+
+func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (parsed, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
+	if err != nil {
+		return parsed{}, err
+	}
+	out := parsed{Helpers: map[string]string{}}
+	text := func(n ast.Node) string {
+		return string(src[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
+	}
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			if d.Recv == nil && goTestName.MatchString(d.Name.Name) && d.Name.Name != "TestMain" && isTestingT(d) {
+				td := testDecl{Name: d.Name.Name, Start: fset.Position(d.Pos()).Line, End: fset.Position(d.End()).Line, Body: text(d)}
+				ast.Inspect(d.Body, func(n ast.Node) bool {
+					if id, ok := n.(*ast.Ident); ok {
+						td.Refs = append(td.Refs, id.Name)
+					}
+					return true
+				})
+				out.Tests = append(out.Tests, td)
+				continue
+			}
+			out.Helpers[goDeclKey(d)] = hashText(text(d))
+			if goTestLikeName.MatchString(d.Name.Name) {
+				continue // a suite method or Fuzz/Example: not a helper extent
+			}
+			out.Spans = append(out.Spans, [2]int{fset.Position(d.Pos()).Line, fset.Position(d.End()).Line})
+		case *ast.GenDecl:
+			if d.Tok == token.IMPORT {
+				continue
+			}
+			for _, s := range d.Specs {
+				for _, n := range specNames(s) {
+					out.Helpers[n] = hashText(text(s))
+				}
+				out.Spans = append(out.Spans, [2]int{fset.Position(s.Pos()).Line, fset.Position(s.End()).Line})
+			}
+		}
+	}
+	return out, nil
+}
+
+func isTestingT(d *ast.FuncDecl) bool {
+	ps := d.Type.Params.List
+	if len(ps) != 1 {
+		return false
+	}
+	st, ok := ps[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := st.X.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "T"
+}
+
+func specNames(s ast.Spec) []string {
+	switch s := s.(type) {
+	case *ast.ValueSpec:
+		var ns []string
+		for _, n := range s.Names {
+			ns = append(ns, n.Name)
+		}
+		return ns
+	case *ast.TypeSpec:
+		return []string{s.Name.Name}
+	}
+	return nil
+}
+
+func (goAdapter) scope(ctx context.Context, rc *runCtx, unit string) []string {
+	var out []string
+	for _, f := range rc.bl.list(ctx, rc.head, unit) {
+		if strings.HasSuffix(f, "_test.go") && filepath.Dir(f) == unit {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// goModule finds the module root (dir holding go.mod) for a package dir
+// inside the worktree, and the module path.
+func goModule(wt, pkgDir string) (root, modPath string, err error) {
+	d := filepath.Join(wt, pkgDir)
+	for {
+		b, e := os.ReadFile(filepath.Join(d, "go.mod"))
+		if e == nil {
+			for _, ln := range strings.Split(string(b), "\n") {
+				if f := strings.Fields(ln); len(f) == 2 && f[0] == "module" {
+					return d, strings.Trim(f[1], `"`), nil
+				}
+			}
+			return "", "", fmt.Errorf("no module line in %s/go.mod", d)
+		}
+		if d == wt || len(d) <= len(wt) {
+			return "", "", fmt.Errorf("no go.mod above %s", pkgDir)
+		}
+		d = filepath.Dir(d)
+	}
+}
+
+type goEvent struct {
+	Action, Package, Test, Output, ImportPath, FailedBuild string
+}
+
+func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []string) (runResult, error) {
+	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
+	wanted := map[string][]string{} // unit -> names
+	for _, k := range only {
+		u, n := splitKey(k)
+		wanted[u] = append(wanted[u], n)
+	}
+	byMod := map[string][]string{}
+	modPath := map[string]string{}
+	for _, u := range units {
+		if _, err := os.Stat(filepath.Join(rc.wt, u)); err != nil {
+			res.UnitErr[u] = "package dir absent in this variant"
+			continue
+		}
+		root, mp, err := goModule(rc.wt, u)
+		if err != nil {
+			res.UnitErr[u] = err.Error()
+			continue
+		}
+		byMod[root] = append(byMod[root], u)
+		modPath[root] = mp
+	}
+	var cmds []string
+	for root, us := range byMod {
+		sort.Strings(us)
+		args := []string{"test", "-json", "-count=1", "-vet=off", "-timeout", rc.goTimeout()}
+		if rc.opt.goTags != "" {
+			args = append(args, "-tags", rc.opt.goTags)
+		}
+		if only != nil {
+			names := map[string]bool{}
+			for _, u := range us {
+				for _, n := range wanted[u] {
+					names[regexp.QuoteMeta(n)] = true
+				}
+			}
+			if len(names) == 0 {
+				continue
+			}
+			var ns []string
+			for n := range names {
+				ns = append(ns, n)
+			}
+			sort.Strings(ns)
+			args = append(args, "-run", "^("+strings.Join(ns, "|")+")$")
+		}
+		ipToUnit := map[string]string{}
+		for _, u := range us {
+			rel, _ := filepath.Rel(root, filepath.Join(rc.wt, u))
+			ip := modPath[root]
+			pkgArg := "."
+			if rel != "." {
+				ip += "/" + filepath.ToSlash(rel)
+				pkgArg = "./" + filepath.ToSlash(rel)
+			}
+			ipToUnit[ip] = u
+			args = append(args, pkgArg)
+		}
+		cmds = append(cmds, "go "+strings.Join(args, " "))
+		pr, err := rc.exec(ctx, root, "go", args...)
+		if err != nil {
+			return res, err
+		}
+		parseGoEvents(pr, ipToUnit, &res)
+	}
+	res.Cmd = strings.Join(cmds, " ; ")
+	return res, nil
+}
+
+func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult) {
+	out := map[string]*strings.Builder{}   // test key -> output
+	build := map[string]*strings.Builder{} // unit -> build output
+	pkgOut := map[string]*strings.Builder{}
+	sawTest := map[string]bool{}
+	pkgDone := map[string]bool{}
+	unitOf := func(ip string) string {
+		ip = strings.SplitN(ip, " ", 2)[0]
+		return ipToUnit[ip]
+	}
+	add := func(m map[string]*strings.Builder, k, s string) {
+		if m[k] == nil {
+			m[k] = &strings.Builder{}
+		}
+		if m[k].Len() < 64<<10 {
+			m[k].WriteString(s)
+		}
+	}
+	sc := bufio.NewScanner(bytes.NewReader(pr.Stdout))
+	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	for sc.Scan() {
+		var e goEvent
+		if json.Unmarshal(sc.Bytes(), &e) != nil {
+			continue
+		}
+		if e.ImportPath != "" && (e.Action == "build-output" || e.Action == "build-fail") {
+			if u := unitOf(e.ImportPath); u != "" {
+				add(build, u, e.Output)
+			}
+			continue
+		}
+		u := unitOf(e.Package)
+		if u == "" {
+			continue
+		}
+		top := strings.SplitN(e.Test, "/", 2)[0]
+		switch {
+		case e.Test != "" && e.Action == "output":
+			add(out, key(u, top), e.Output)
+		case e.Test == "" && e.Action == "output":
+			add(pkgOut, u, e.Output)
+		case e.Test != "" && strings.Contains(e.Test, "/"):
+			// subtest verdicts roll up into the top-level test
+		case e.Test != "" && (e.Action == "pass" || e.Action == "fail" || e.Action == "skip"):
+			sawTest[u] = true
+			o := map[string]outcome{"pass": oPass, "fail": oFail, "skip": oSkip}[e.Action]
+			msg := ""
+			if b := out[key(u, top)]; b != nil && o != oPass {
+				msg = tail(b.String(), 30)
+			}
+			res.Tests[key(u, top)] = tres{O: o, Msg: msg}
+		case e.Test == "" && (e.Action == "fail" || e.Action == "pass" || e.Action == "skip"):
+			pkgDone[u] = true
+			if e.Action == "fail" && e.FailedBuild != "" {
+				msg := "build failed"
+				if b := build[u]; b != nil {
+					msg = tail(b.String(), 30)
+				}
+				res.UnitErr[u] = msg
+			} else if e.Action == "fail" && !sawTest[u] {
+				msg := "package failed before any test ran (TestMain/init/setup)"
+				if b := pkgOut[u]; b != nil {
+					msg += ": " + tail(b.String(), 20)
+				}
+				res.UnitErr[u] = msg
+			}
+		}
+	}
+	for ip, u := range ipToUnit {
+		if !pkgDone[u] && !sawTest[u] {
+			if _, ok := res.UnitErr[u]; !ok {
+				res.UnitErr[u] = fmt.Sprintf("no result for %s: %s", ip, tail(string(pr.Stderr), 20))
+			}
+		}
+	}
+}
