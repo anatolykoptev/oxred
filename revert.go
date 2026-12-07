@@ -214,30 +214,16 @@ func goRevert(filename string, baseSrc, headSrc []byte, spec goRevertSpec) ([]by
 	return fixed, applied, nil
 }
 
-// goZeroResults is the zero-value expression text ("*new(T)") of every result
-// type of ft, in order. ok is false when a result is named: a named result
-// has no single zero expression to return.
-func goZeroResults(src []byte, ft *ast.FuncType) ([]string, bool) {
-	if ft.Results == nil || len(ft.Results.List) == 0 {
-		return nil, true
+func goStubBody(src []byte, d *ast.FuncDecl) string {
+	if d.Type.Results == nil || len(d.Type.Results.List) == 0 {
+		return "{}"
 	}
 	var zs []string
-	for _, f := range ft.Results.List {
+	for _, f := range d.Type.Results.List {
 		if len(f.Names) > 0 {
-			return nil, false
+			return "{ return }"
 		}
 		zs = append(zs, "*new("+string(src[f.Type.Pos()-1:f.Type.End()-1])+")")
-	}
-	return zs, true
-}
-
-func goStubBody(src []byte, d *ast.FuncDecl) string {
-	zs, ok := goZeroResults(src, d.Type)
-	switch {
-	case !ok:
-		return "{ return }"
-	case len(zs) == 0:
-		return "{}"
 	}
 	return "{ return " + strings.Join(zs, ", ") + " }"
 }
