@@ -177,6 +177,9 @@ type lineMutEdit struct {
 	op, repl   string
 }
 
+// before orders two edits by (line, column); equal anchors compare false and
+// the stable sort keeps the walk's emission order, the reference's order
+// (return-true before return-false on one result).
 func (e lineMutEdit) before(o lineMutEdit) bool {
 	switch {
 	case e.line != o.line:
@@ -184,7 +187,7 @@ func (e lineMutEdit) before(o lineMutEdit) bool {
 	case e.col != o.col:
 		return e.col < o.col
 	}
-	return e.op < o.op
+	return false
 }
 
 // lineMutGen walks one parsed file and collects the edits of its changed
@@ -199,7 +202,7 @@ type lineMutGen struct {
 	edits   []lineMutEdit
 }
 
-func (g *lineMutGen) off(p token.Pos) int { return g.fset.Position(p).Offset }
+func (g *lineMutGen) off(p token.Pos) int    { return g.fset.Position(p).Offset }
 func (g *lineMutGen) lineOf(p token.Pos) int { return g.fset.Position(p).Line }
 func (g *lineMutGen) colOf(p token.Pos) int  { return g.fset.Position(p).Column }
 
@@ -238,7 +241,8 @@ func (g *lineMutGen) atRange(s, e int, pos token.Pos, repl, op string) {
 // build. Text that does not parse after the edit is dropped silently.
 // filename names the file: the clone path in the pass (imports resolve
 // against it), any name in a unit test. Mutants come in (line, column,
-// operator) order.
+// operator) order; two operators on one anchor keep the walk's emission
+// order, as the reference lists them.
 func goLineMutants(filename string, src []byte, changed map[int]bool) ([]lineMutant, error) {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
@@ -521,7 +525,7 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 		r.lineMutantDynamicNote()
 		return nil
 	}
-	ms := r.lineMutantSites(ctx)
+	ms, _ := r.lineMutantSites(ctx)
 	if len(ms) == 0 {
 		r.lineMutantsNote("skipped: no mutation site on the changed Go production lines")
 		r.lineMutantDynamicNote()
@@ -575,15 +579,19 @@ func (r *runner) lineMutantDynamicNote() {
 
 // lineMutantSites: the mutants of every changed Go production file, in the
 // diff's file order. A file whose diff cannot be read has no trusted line set
-// and is left out.
-func (r *runner) lineMutantSites(ctx context.Context) []lineMutant {
+// and is left out; the failures are counted, as coverage.go counts its
+// diffFailures — the tried-note format has no slot for them, so the caller
+// drops the count.
+func (r *runner) lineMutantSites(ctx context.Context) ([]lineMutant, int) {
 	var out []lineMutant
+	unreadable := 0
 	for _, p := range r.prod {
 		if r.status[p] != 'A' && r.status[p] != 'M' || codeLang(p) != "go" {
 			continue
 		}
 		lines, err := r.changedLines(ctx, p)
 		if err != nil {
+			unreadable++
 			continue
 		}
 		src, ok := r.rc.bl.get(ctx, r.rc.head, p)
@@ -603,7 +611,7 @@ func (r *runner) lineMutantSites(ctx context.Context) []lineMutant {
 		}
 		out = append(out, ms...)
 	}
-	return out
+	return out, unreadable
 }
 
 func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms []lineMutant) (lineMutTally, error) {

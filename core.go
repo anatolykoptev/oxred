@@ -393,15 +393,16 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.execute(ctx, t); err != nil {
 		return rep, err
 	}
-	// The line mutants run after the ladder decided the per-test verdicts and
-	// before overall(): their surviving_mutant findings gate like every other
-	// detector, and a runner error here is an ERROR like any other.
-	if err := r.lineMutants(ctx, t); err != nil {
-		return rep, err
-	}
 	// findings must exist before overall(): a --fail-on uncovered_change gates
 	// the verdict like every other detector
 	if err := r.coverage(ctx, t); err != nil {
+		return rep, err
+	}
+	// The line mutants run after the coverage pass and before overall(): they
+	// never change the verdict already decided, their surviving_mutant findings
+	// gate only through an explicit --fail-on, and a runner error here is an
+	// ERROR like any other.
+	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}
 	return r.finish(r.overall()), nil

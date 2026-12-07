@@ -92,6 +92,13 @@ runner never ran it: a build tag, a runner config that excludes it),
     "killed_by": ["pkg::TestX"],
     "survived": ["pkg::TestY"]
   }],
+  "line_mutants": {
+    "generated": 3,
+    "tried": 3,
+    "killed": 1,
+    "survived": 2,
+    "not_built": 0
+  },
   "coverage": {
     "supported": true,
     "covered": 2,
@@ -133,6 +140,6 @@ runner never ran it: a build tag, a runner config that excludes it),
 }
 ```
 
-Optional fields are omitted when empty. `coverage` and `uncovered` are omitted when no coverage step ran; `--no-coverage` runs nothing and reports `coverage.supported: false` with the reason instead. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
+Optional fields are omitted when empty. `coverage` and `uncovered` are omitted when no coverage step ran; `--no-coverage` runs nothing and reports `coverage.supported: false` with the reason instead. `line_mutants` is the review-only line mutation pass, separate from the single-unit `mutants` array and never changing the verdict or the exit code: omitted when the pass did not run (`--no-line-mutants`, no diff-derived test passing at head, or no mutation site on the changed Go lines). `generated` is before the cap; `tried` is killed + survived + not_built. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
 
 For a Go build failure, `msg` starts with `build failed:` and carries the first 20 lines of compiler output, including failures in dependency packages. Paths inside the run directory are relative to it. The human report prints the same error detail under the affected test.

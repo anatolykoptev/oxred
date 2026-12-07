@@ -3,7 +3,9 @@
 package main
 
 // Line mutants: pure generation/apply/sampling tests plus end-to-end fixtures
-// through newFixture (no pytest or Vitest runner needed).
+// through newFixture (no pytest or Vitest runner needed). The expected
+// mutant lists are the reference tool's (go-mutants, commit e7e4105e82f9,
+// the four ported families) measured on the same sources.
 
 import (
 	"go/parser"
@@ -38,6 +40,8 @@ func allLinesChanged(n int) map[int]bool {
 	return m
 }
 
+// Mutation: drop any operator case from lineMutGen.visit and this fails by
+// assertion (the mutants of the dropped family disappear).
 func TestLineMutantsGenerate(t *testing.T) {
 	ms, err := goLineMutants("m.go", []byte(lineMutSrc), allLinesChanged(13))
 	if err != nil {
@@ -47,16 +51,19 @@ func TestLineMutantsGenerate(t *testing.T) {
 		line         int
 		op, from, to string
 	}
+	// The reference lists exactly these 8, in this order; nothing for line 4
+	// (n := a is a definition), nothing for line 7 (n += b is not a plain
+	// assignment) and nothing for the nil on line 12 (an error result, and
+	// nil already is the zero).
 	wants := []want{
-		{5, "flip_comparison", "<", "<="},
-		{5, "flip_comparison", ">", ">="},
-		{5, "negate_condition", "", ""},
-		{6, "delete_statement", "", ""},
-		{7, "delete_statement", "", ""},
-		{9, "flip_comparison", ">", ">="},
-		{9, "negate_condition", "", ""},
-		{10, "delete_statement", "", ""},
-		{12, "zero_return", "", "*new(int), *new(error)"},
+		{5, "condition-negation/negate-condition", "a < b && n > 0", "!(a < b && n > 0)"},
+		{5, "comparison/lt-to-le", "<", "<="},
+		{5, "comparison/gt-to-ge", ">", ">="},
+		{6, "statement-deletion/delete-call-statement", "println(a)", ""},
+		{9, "condition-negation/negate-loop-condition", "n > 0", "!(n > 0)"},
+		{9, "comparison/gt-to-ge", ">", ">="},
+		{10, "statement-deletion/delete-incdec", "n--", ""},
+		{12, "return-replacement/return-zero-numeric", "n", "0"},
 	}
 	if len(ms) != len(wants) {
 		for _, m := range ms {
@@ -66,52 +73,41 @@ func TestLineMutantsGenerate(t *testing.T) {
 	}
 	for i, w := range wants {
 		m := ms[i]
-		if m.Line != w.line || m.Op != w.op {
-			t.Errorf("mutant %d: line %d op %s, want line %d op %s", i, m.Line, m.Op, w.line, w.op)
-		}
-		if w.from != "" && m.From != w.from {
-			t.Errorf("mutant %d (%s): From %q, want %q", i, m.Op, m.From, w.from)
-		}
-		if w.to != "" && m.To != w.to {
-			t.Errorf("mutant %d (%s): To %q, want %q", i, m.Op, m.To, w.to)
-		}
-		if m.Op == "negate_condition" && m.To != "!("+m.From+")" {
-			t.Errorf("mutant %d: To %q is not !(%q)", i, m.To, m.From)
-		}
-		if m.Op == "delete_statement" && m.To != "" {
-			t.Errorf("mutant %d: delete To %q, want empty", i, m.To)
+		if m.Line != w.line || m.Op != w.op || m.From != w.from || m.To != w.to {
+			t.Errorf("mutant %d: line %d op %s %q -> %q, want line %d op %s %q -> %q",
+				i, m.Line, m.Op, m.From, m.To, w.line, w.op, w.from, w.to)
 		}
 		if _, err := parser.ParseFile(token.NewFileSet(), "m.go", m.Content, 0); err != nil {
 			t.Errorf("mutant %d does not parse: %v", i, err)
 		}
 	}
-	for _, m := range ms {
-		if m.Line == 4 {
-			t.Errorf("line 4 (n := a, a := definition) got a mutant: %s", m.Op)
-		}
-	}
-	// only line 12 changed: just the zero_return
+	// only line 12 changed: just the return-zero-numeric
 	only := map[int]bool{12: true}
 	ms, err = goLineMutants("m.go", []byte(lineMutSrc), only)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ms) != 1 || ms[0].Line != 12 || ms[0].Op != "zero_return" {
-		t.Errorf("changed {12}: got %d mutants %+v, want just the zero_return at line 12", len(ms), ms)
+	if len(ms) != 1 || ms[0].Line != 12 || ms[0].Op != "return-replacement/return-zero-numeric" {
+		t.Errorf("changed {12}: got %d mutants %+v, want just the return-zero-numeric at line 12", len(ms), ms)
 	}
 }
 
+// Mutation: replace the wrong byte range in lineMutGen.apply and this fails
+// by assertion.
 func TestLineMutantsApply(t *testing.T) {
 	ms, err := goLineMutants("m.go", []byte(lineMutSrc), allLinesChanged(13))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ms) == 0 {
-		t.Fatal("no mutants")
+	var m *lineMutant
+	for i := range ms {
+		if ms[i].Line == 5 && ms[i].Op == "comparison/lt-to-le" {
+			m = &ms[i]
+			break
+		}
 	}
-	m := ms[0] // the (5 flip "<") mutant
-	if m.Line != 5 || m.Op != "flip_comparison" || m.From != "<" || m.To != "<=" {
-		t.Fatalf("first mutant: line %d %s %q -> %q, want line 5 flip_comparison < -> <=", m.Line, m.Op, m.From, m.To)
+	if m == nil {
+		t.Fatal("no (5 comparison/lt-to-le) mutant")
 	}
 	content := string(m.Content)
 	if !strings.Contains(content, "a <= b && n > 0") {
@@ -134,26 +130,86 @@ func TestLineMutantsApply(t *testing.T) {
 	}
 }
 
+// Mutation: change sampleIdx's index arithmetic and this fails by assertion.
 func TestLineMutantsSample(t *testing.T) {
-	if got := sampleLineMutants(10, 4); !slices.Equal(got, []int{0, 2, 5, 7}) {
-		t.Errorf("sample(10, 4) = %v, want [0 2 5 7]", got)
+	if got := sampleIdx(10, 4); !slices.Equal(got, []int{0, 2, 5, 7}) {
+		t.Errorf("sampleIdx(10, 4) = %v, want [0 2 5 7]", got)
 	}
-	if got := sampleLineMutants(3, 8); !slices.Equal(got, []int{0, 1, 2}) {
-		t.Errorf("sample(3, 8) = %v, want all in order", got)
+	if got := sampleIdx(3, 8); !slices.Equal(got, []int{0, 1, 2}) {
+		t.Errorf("sampleIdx(3, 8) = %v, want all in order", got)
 	}
-	if got := sampleLineMutants(0, 4); len(got) != 0 {
-		t.Errorf("sample(0, 4) = %v, want none", got)
+	if got := sampleIdx(3, 0); !slices.Equal(got, []int{0, 1, 2}) {
+		t.Errorf("sampleIdx(3, 0) = %v, want all in order", got)
+	}
+	if got := sampleIdx(0, 4); len(got) != 0 {
+		t.Errorf("sampleIdx(0, 4) = %v, want none", got)
 	}
 }
 
-// The boundary flip survives a one-sided test; the zero return is killed.
-// Review-only: the verdict stays RED either way.
+// Mutation: drop a skip region from lineMutSkips, the generated-file check,
+// the "C" import check or the panic exclusion, and this fails by assertion.
+func TestLineMutantsSkips(t *testing.T) {
+	all := func(src string) map[int]bool {
+		return allLinesChanged(strings.Count(src, "\n"))
+	}
+	none := func(t *testing.T, name, src string) {
+		t.Helper()
+		ms, err := goLineMutants("m.go", []byte(src), all(src))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(ms) != 0 {
+			t.Errorf("%s: %d mutants, want none: %+v", name, len(ms), ms)
+		}
+	}
+	// a generated file is skipped whole
+	none(t, "generated", "// Code generated by hand. DO NOT EDIT.\n\npackage fx\n\nfunc G(n int) int {\n\tif n > 0 {\n\t\treturn 1\n\t}\n\treturn 0\n}\n")
+	// a file importing "C" is skipped whole
+	none(t, "cgo", "package fx\n\nimport \"C\"\n\nfunc G(n int) int {\n\treturn 1\n}\n")
+	// a package-level var initialiser is a skip region: the comparison inside
+	// it would otherwise emit gt-to-ge
+	none(t, "package var init", "package fx\n\nvar Limit = 5\nvar ready = Limit > 2\n")
+	// a const declaration is a skip region
+	none(t, "const", "package fx\n\nconst Limit = 5\nconst ok = Limit > 2\n")
+	// an array length is a skip region
+	none(t, "array length", "package fx\n\nconst Limit = 5\n\nvar arr [Limit]int\n")
+	// a goto is a skip region (and the naked return has nothing to replace)
+	none(t, "goto", "package fx\n\nfunc G() {\n\tgoto end\nend:\n\treturn\n}\n")
+	// a panic statement is never a deletable call
+	none(t, "panic", "package fx\n\nfunc G() {\n\tpanic(\"boom\")\n}\n")
+
+	// a deleted call statement takes its import with it: the mutant's
+	// content has no "fmt" import left
+	src := "package fx\n\nimport \"fmt\"\n\nfunc F(n int) {\n\tfmt.Println(n)\n}\n"
+	ms, err := goLineMutants("m.go", []byte(src), all(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) != 1 || ms[0].Op != "statement-deletion/delete-call-statement" {
+		t.Fatalf("got %d mutants %+v, want just the delete-call-statement", len(ms), ms)
+	}
+	if strings.Contains(string(ms[0].Content), `"fmt"`) {
+		t.Errorf("mutant keeps the unused fmt import:\n%s", ms[0].Content)
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "m.go", ms[0].Content, 0); err != nil {
+		t.Errorf("mutant does not parse: %v", err)
+	}
+}
+
+// isBigHead is the head m.go of the end-to-end fixtures: line 4 changed,
+// with three mutants (return-true, return-false, gt-to-ge).
+const isBigHead = "package fx\n\nfunc IsBig(x int) bool {\n\treturn x > 10\n}\n"
+
+const isBigBase = "package fx\n\nfunc IsBig(x int) bool { return false }\n"
+
+// Mutation: comment out r.lineMutants(ctx, t) in run() and this fails by
+// assertion (no line_mutants report, no surviving_mutant findings).
 func TestLineMutantsGo(t *testing.T) {
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,
-		"m.go":   "package fx\n\nfunc IsBig(x int) bool { return false }\n",
+		"m.go":   isBigBase,
 	}, map[string]string{
-		"m.go":      "package fx\n\nfunc IsBig(x int) bool {\n\treturn x > 10\n}\n",
+		"m.go":      isBigHead,
 		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestIsBigAbove(t *testing.T) {\n\tif !IsBig(20) { t.Fatal(\"big\") }\n}\n",
 	})
 	r := f.run()
@@ -162,27 +218,32 @@ func TestLineMutantsGo(t *testing.T) {
 		t.Fatal("no line_mutants report")
 	}
 	lm := *r.LineMutants
-	if lm.Generated != 2 || lm.Tried != 2 || lm.Killed != 1 || lm.Survived != 1 || lm.NotBuilt != 0 {
-		t.Errorf("line mutants %+v, want generated 2, tried 2, killed 1, survived 1, not_built 0", lm)
+	if lm.Generated != 3 || lm.Tried != 3 || lm.Killed != 1 || lm.Survived != 2 || lm.NotBuilt != 0 {
+		t.Errorf("line mutants %+v, want generated 3, tried 3, killed 1, survived 2, not_built 0", lm)
 	}
-	var survivors int
+	// the one-sided test kills return-false only: return-true and gt-to-ge
+	// survive and are reported, review-only
+	var survivors []string
 	for _, fi := range r.Findings {
 		if fi.Detector != "surviving_mutant" {
 			continue
 		}
-		survivors++
+		survivors = append(survivors, fi.Text)
 		if fi.File != "m.go" || fi.Line != 4 {
 			t.Errorf("surviving_mutant at %s:%d, want m.go:4", fi.File, fi.Line)
 		}
 		if !fi.Review {
 			t.Error("surviving_mutant is not review_only")
 		}
-		if !strings.Contains(fi.Text, "flip_comparison") {
-			t.Errorf("surviving_mutant text %q lacks flip_comparison", fi.Text)
-		}
 	}
-	if survivors != 1 {
-		t.Errorf("%d surviving_mutant findings, want 1: %+v", survivors, r.Findings)
+	if len(survivors) != 2 {
+		t.Fatalf("%d surviving_mutant findings, want 2: %+v", len(survivors), r.Findings)
+	}
+	joined := strings.Join(survivors, "\n")
+	for _, op := range []string{"return-true", "gt-to-ge"} {
+		if !strings.Contains(joined, op) {
+			t.Errorf("surviving_mutant texts lack %q: %s", op, joined)
+		}
 	}
 	n := 0
 	for _, tr := range r.Tried {
@@ -195,13 +256,14 @@ func TestLineMutantsGo(t *testing.T) {
 	}
 }
 
-// A test that sees the boundary: both mutants die, no survivor.
+// Mutation: comment out r.lineMutants(ctx, t) in run() and this fails by
+// assertion (no line_mutants report).
 func TestLineMutantsAllKilled(t *testing.T) {
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,
-		"m.go":   "package fx\n\nfunc IsBig(x int) bool { return false }\n",
+		"m.go":   isBigBase,
 	}, map[string]string{
-		"m.go":      "package fx\n\nfunc IsBig(x int) bool {\n\treturn x > 10\n}\n",
+		"m.go":      isBigHead,
 		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestIsBigAbove(t *testing.T) {\n\tif !IsBig(20) || IsBig(10) { t.Fatal(\"big\") }\n}\n",
 	})
 	r := f.run()
@@ -210,8 +272,8 @@ func TestLineMutantsAllKilled(t *testing.T) {
 		t.Fatal("no line_mutants report")
 	}
 	lm := *r.LineMutants
-	if lm.Killed != 2 || lm.Survived != 0 {
-		t.Errorf("line mutants %+v, want killed 2, survived 0", lm)
+	if lm.Generated != 3 || lm.Tried != 3 || lm.Killed != 3 || lm.Survived != 0 || lm.NotBuilt != 0 {
+		t.Errorf("line mutants %+v, want generated 3, tried 3, killed 3, survived 0, not_built 0", lm)
 	}
 	for _, fi := range r.Findings {
 		if fi.Detector == "surviving_mutant" {
@@ -220,14 +282,39 @@ func TestLineMutantsAllKilled(t *testing.T) {
 	}
 }
 
-// --max-mutants caps this pass separately: the first mutant in order is the
-// surviving flip.
+// A pre-existing test is not a diff-derived test: the line mutants run only
+// against the tests that pass at head from the diff, so gt-to-ge still
+// survives even though old_test.go sees the boundary.
+// Mutation: comment out r.lineMutants(ctx, t) in run() and this fails by
+// assertion (no line_mutants report).
+func TestLineMutantsPreexistingTest(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":      goMod,
+		"m.go":        isBigBase,
+		"old_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestIsBigOld(t *testing.T) {\n\tif IsBig(10) != false { t.Fatal(\"old\") }\n}\n",
+	}, map[string]string{
+		"m.go":      isBigHead,
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestIsBigAbove(t *testing.T) {\n\tif !IsBig(20) { t.Fatal(\"big\") }\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "RED", map[string]string{"TestIsBigAbove": vRed})
+	if r.LineMutants == nil {
+		t.Fatal("no line_mutants report")
+	}
+	lm := *r.LineMutants
+	if lm.Generated != 3 || lm.Tried != 3 || lm.Killed != 1 || lm.Survived != 2 || lm.NotBuilt != 0 {
+		t.Errorf("line mutants %+v, want generated 3, tried 3, killed 1, survived 2, not_built 0", lm)
+	}
+}
+
+// Mutation: comment out r.lineMutants(ctx, t) in run() and this fails by
+// assertion (no line_mutants note with the cap).
 func TestLineMutantsCap(t *testing.T) {
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,
-		"m.go":   "package fx\n\nfunc IsBig(x int) bool { return false }\n",
+		"m.go":   isBigBase,
 	}, map[string]string{
-		"m.go":      "package fx\n\nfunc IsBig(x int) bool {\n\treturn x > 10\n}\n",
+		"m.go":      isBigHead,
 		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestIsBigAbove(t *testing.T) {\n\tif !IsBig(20) { t.Fatal(\"big\") }\n}\n",
 	})
 	r := f.run("--max-mutants", "1")
@@ -236,8 +323,10 @@ func TestLineMutantsCap(t *testing.T) {
 		t.Fatal("no line_mutants report")
 	}
 	lm := *r.LineMutants
-	if lm.Generated != 2 || lm.Tried != 1 || lm.Killed != 0 || lm.Survived != 1 || lm.NotBuilt != 0 {
-		t.Errorf("line mutants %+v, want generated 2, tried 1, killed 0, survived 1, not_built 0", lm)
+	// the even sample of 3 under cap 1 keeps index 0: the return-true mutant,
+	// which the one-sided test does not kill
+	if lm.Generated != 3 || lm.Tried != 1 || lm.Killed != 0 || lm.Survived != 1 || lm.NotBuilt != 0 {
+		t.Errorf("line mutants %+v, want generated 3, tried 1, killed 0, survived 1, not_built 0", lm)
 	}
 	var noted bool
 	for _, tr := range r.Tried {
@@ -250,12 +339,14 @@ func TestLineMutantsCap(t *testing.T) {
 	}
 }
 
+// Mutation: comment out r.lineMutants(ctx, t) in run() and this fails by
+// assertion (no off note).
 func TestLineMutantsOff(t *testing.T) {
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,
-		"m.go":   "package fx\n\nfunc IsBig(x int) bool { return false }\n",
+		"m.go":   isBigBase,
 	}, map[string]string{
-		"m.go":      "package fx\n\nfunc IsBig(x int) bool {\n\treturn x > 10\n}\n",
+		"m.go":      isBigHead,
 		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestIsBigAbove(t *testing.T) {\n\tif !IsBig(20) { t.Fatal(\"big\") }\n}\n",
 	})
 	r := f.run("--no-line-mutants")
