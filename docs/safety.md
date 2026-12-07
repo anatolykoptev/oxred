@@ -50,13 +50,26 @@ Separate from the macOS sandbox profile, oxred enforces:
   reports are plain files in the run directory — unlike the verdict reports
   over the pipe, they sit where test code can rewrite them: code that
   outlives its runner (an `atexit` hook, a late signal handler) can replace
-  a report with a symlink, a FIFO or a giant file. oxred reads them back
-  through one bounded reader: the path's parent must resolve inside the run
-  directory, the open is `O_NOFOLLOW|O_NONBLOCK`, the open file descriptor
-  must be a regular file, and the read stops at 64 MiB. A forged report can
-  therefore only mislead the review-only coverage result — it can also hide
-  uncovered lines, so `--fail-on uncovered_change` is not a trustworthy
-  gate against a hostile author.
+  a report with a symlink, a FIFO, a giant file or hostile content. Before
+  any report is read, oxred derives the sorted changed lines from the git
+  diff. A report parser is only an intersection filter: report keys are
+  exact-matched against keys built from trusted data (the diff path,
+  `go.mod` and oxred's own clone root), never joined, cleaned, resolved,
+  statted or opened; blocks and JSON arrays are tested against those
+  changed lines as they stream by, with no report-sized blocks, slices or
+  maps retained. Istanbul statement bookkeeping is capped by the file's
+  changed-line count. Read plus parse share one wall-clock budget; expiry
+  makes coverage unavailable, while cancellation of oxred itself remains
+  "interrupted". Reports are read through one bounded reader: the path's
+  parent must resolve inside the run directory, the open is
+  `O_NOFOLLOW|O_NONBLOCK`, the open file descriptor must be a regular
+  file, and the read stops at 64 MiB. `EvalSymlinks(Dir(path))` followed
+  by `OpenFile(path)` is still a TOCTOU window, but using it needs a
+  process that escaped the runner's process-group cleanup. Coverage
+  Reasons are fixed strings or counts, never report content or test-tool
+  output. A forged report can therefore only mislead the review-only
+  coverage result — it can also hide uncovered lines, so `--fail-on
+  uncovered_change` is not a trustworthy gate against a hostile author.
 - **Processes.** Commands run niced, in their own process group: SIGTERM to the
   group on timeout, SIGKILL 30 s later, leftovers killed after a normal exit.
 - **One run at a time per user**: a lock file under the user cache directory,
