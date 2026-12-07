@@ -2,16 +2,20 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
 jobs:
+  # The macOS job exists because the sandbox tests need sandbox-exec.
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
@@ -45,8 +49,8 @@ jobs:
         if: github.event.repository.private
         env:
           GOWORK: off
-        run: go run github.com/anatolykoptev/repo-standards/cmd/repo-standards@v0.5.1 check --visibility public --history .
-      - uses: anatolykoptev/repo-standards@v0.5.1
+        run: go run github.com/anatolykoptev/repo-standards/cmd/repo-standards@e6f8993ca6f8f9e4f97560e2b0c80f03b9b850a5 check --visibility public --history . # v0.5.1
+      - uses: anatolykoptev/repo-standards@e6f8993ca6f8f9e4f97560e2b0c80f03b9b850a5 # v0.5.1
         if: github.event.repository.private == false
         with:
           visibility: public
