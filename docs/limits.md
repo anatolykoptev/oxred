@@ -54,6 +54,10 @@
 - `--python` pointing at a virtualenv with an editable install of the repository
   imports the caller's checkout and bypasses every revert; only a `--link`ed
   virtualenv is repointed at the clone. Pass the virtualenv with `--link .venv`.
+  The same holds for the repository's own `.venv` when oxred picks it
+  automatically (uv/venv projects keep it in the main checkout): its editable
+  installs still point at the caller's checkout. A pytest run that fails at
+  head on a missing import is reported as `INCONCLUSIVE`, never `HEAD_FAILS`.
 - A repository pinning a newer Go toolchain gets it through the pre-sandbox `go mod
   download` (the caller's `GOTOOLCHAIN` is kept); that path is not covered by
   a fixture.

@@ -39,12 +39,20 @@ type runCtx struct {
 }
 
 func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }
+
+// python picks the interpreter for pytest: --python, then the clone's
+// .venv, then the repository's own .venv (uv/venv projects keep it in the
+// main checkout, where the throwaway clone never has one), then python3.
+// Mutation: drop the rc.repo root from the search and
+// TestPythonInterpreterOrder fails by assertion.
 func (rc *runCtx) python() string {
 	if rc.opt.python != "" {
 		return rc.opt.python
 	}
-	if p := filepath.Join(rc.wt, ".venv", "bin", "python"); fileExists(p) {
-		return p
+	for _, root := range []string{rc.wt, rc.repo} {
+		if p := filepath.Join(root, ".venv", "bin", "python"); fileExists(p) {
+			return p
+		}
 	}
 	return "python3"
 }
