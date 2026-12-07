@@ -320,6 +320,8 @@ is hostile.
 ./selftest.sh            # pins pytest and vitest + typescript in $TMPDIR/oxred-selftest
 ```
 
+The self-test script needs `uv` when it has to build its pinned pytest virtualenv; Node and npm are needed when it has to install the pinned Vitest and TypeScript packages.
+
 Throwaway fixture repos cover every verdict and every guard: each RED rung
 (file, fine, mutant, stub); helper-only `NOT_RED` (Go and TS); `BUILD_ONLY` for
 a new export, a new module and an arity change; `INCONCLUSIVE`; `PARTIAL` and
