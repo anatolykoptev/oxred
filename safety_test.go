@@ -293,7 +293,7 @@ func TestAbsNegative(t *testing.T) {
 		return
 	}
 	if _, err := os.Stat(filepath.Join(home, ".ssh")); err != nil {
-		t.Fatalf("this check needs %s/.ssh to exist", home)
+		t.Skipf("this check needs %s/.ssh to exist", home)
 	}
 	if r.Sandbox != "on" {
 		t.Fatalf("sandbox %q on macOS, want on", r.Sandbox)

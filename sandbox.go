@@ -31,7 +31,7 @@ import (
 //   - network: no outbound at all, except unix sockets inside the run dir and
 //     loopback to ports nothing on the host listened on when the command
 //     started (a test's own httptest server or port-0 listener); every host
-//     listener (agent-chrome's CDP port, databases, dev servers) is denied,
+//     listener (a browser debugging port, databases, dev servers) is denied,
 //     re-read before each command; --loopback-port allows a port back;
 //   - Mach services: no Keychain (SecurityServer/securityd), LaunchServices,
 //     pasteboard or Apple Events. launchctl does not work inside any
