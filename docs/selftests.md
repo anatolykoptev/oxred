@@ -1,0 +1,15 @@
+# Self-test coverage
+
+[CONTRIBUTING.md](../CONTRIBUTING.md) describes how to run `./selftest.sh` and which runner environment variables it reads. A missing pytest or Vitest runner fails the suite. Platform-specific guard coverage requires the platform feature it exercises; in particular, the full sandbox coverage requires macOS.
+
+Throwaway fixture repositories cover every verdict and every guard: each RED rung
+(file, fine, mutant, stub); helper-only `NOT_RED` (Go and TypeScript); `BUILD_ONLY` for
+a new export, a new module and an arity change; `INCONCLUSIVE`; `PARTIAL` and
+`--exempt`; `FLAKY`, `UNSTABLE_ON_BASE`, `REGRESSION`, `FLAGGED`,
+`NO_PROD_CHANGE`, `UNSUPPORTED` (Swift; Fuzz/Example; `TestCase`; `it.each`),
+`USAGE`, `ERROR` on a dirty tree; a rename; runner config from base; a Python
+bank of small attempts, one per cheat pattern; and the safety guards: environment
+scrubbing, private HOME, timeout and process-group kill, `--link` copies, symlink
+paths, planted git config in the clone, a forged runner report, the read-only
+Go build cache, sandbox denial of writes, reads under the caller's home, the network,
+host loopback listeners and the Keychain, and a linked worktree as `--repo`.

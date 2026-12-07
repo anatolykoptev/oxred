@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -449,9 +448,6 @@ func keysOf(ts []*target) map[adapter][]string {
 func (r *runner) execute(ctx context.Context, t *tree) error {
 	r.computeShape(ctx)
 	r.loadBaseCfg(ctx)
-	if _, err := exec.LookPath("gremlins"); err != nil && containsAdapter(r.ads, "go") {
-		r.rep.Tried = append(r.rep.Tried, tried{Variant: "gremlins", Result: "not installed: no mutation pass (the decl-level revert and single-unit mutants stand in)"})
-	}
 	// scope units: target units, holdout units, and (Go) packages of changed prod files
 	units := r.unitsOf(r.targets)
 	for a, ks := range r.hoKeys {
@@ -841,7 +837,7 @@ func (r *runner) overall() (string, string) {
 	case n == 0:
 		return "NO_TESTS", "every diff-derived test is exempted"
 	case r.rep.Holdout != nil && r.rep.Holdout.Status == "fail":
-		return "HOLDOUT_FAILS", "held-out tests fail at head: the change does not generalise beyond the coder's own tests"
+		return "HOLDOUT_FAILS", "held-out tests fail at head: the change does not generalise beyond the change's own tests"
 	case len(r.unidentified) > 0 || len(r.unsupportedTests) > 0:
 		return "UNSUPPORTED", fmt.Sprintf("the change adds tests oxred cannot address (%d unidentified, %d in unsupported languages): it cannot vouch for them", len(r.unidentified), len(r.unsupportedTests))
 	case regressions > 0:

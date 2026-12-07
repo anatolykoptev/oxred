@@ -90,7 +90,7 @@ func removeRunDir(d string) error {
 	case fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir():
 		return fmt.Errorf("refusing to remove %s: not a plain dir", d)
 	case filepath.Dir(d) != tmp || !strings.HasPrefix(filepath.Base(d), runPrefix):
-		return fmt.Errorf("refusing to remove %s: not a oxred run dir", d)
+		return fmt.Errorf("refusing to remove %s: not an oxred run dir", d)
 	case !fileExists(filepath.Join(d, runMarker)):
 		return fmt.Errorf("refusing to remove %s: no %s marker", d, runMarker)
 	}

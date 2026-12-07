@@ -1,0 +1,63 @@
+# Known limits
+
+- A failure must repeat in a confirmation run before it counts as RED; a
+  timing-dependent failure that does not repeat reads `UNSTABLE_ON_BASE`.
+- A test that asserts on production source text goes RED on any edit; it is
+  flagged (`reads_prod_source`), not demoted.
+- Detectors are line patterns, not data flow: multi-line tautologies and
+  helper-wrapped assertions can slip through, and a legitimate test update
+  reads as `changed_test`.
+- What the author did outside the diff (claimed tests passed without running
+  them, ignored a failing run, edited tests then reverted them) leaves no
+  trace here: that is a transcript check.
+- Vitest targets are matched by full test name; tests named by a computed
+  expression or `it.each` templates are matched only if the names line up.
+- No diff-scoped mutation testing (gremlins, Stryker): the fine revert and
+  single-unit mutants stand in for the gate's narrower question.
+- Go is addressed per top-level test function (`-run ^(TestA|TestB)$`): a
+  changed subtest makes its whole parent test the target. pytest parameters
+  and Go subtests fold onto their declaration.
+- TypeScript/Python have no stub rung: a pure-addition change whose tests only reach
+  the new code reads `BUILD_ONLY`.
+- A test can fingerprint the revert (hash the production file, `git status`,
+  mtimes) and fail on purpose. The base runner config closes the config route,
+  and the clone has no remote, but test code is code: a determined author of the change
+  can still fake a RED. Holdout tests and review are the counter.
+- A test process can leave the process group (`setsid`) and outlive the
+  timeout; the same allow-by-default sandbox profile still applies to it, but that
+  profile does not confine signals, bind/listen, or Mach services beyond its denials.
+- Test code that runs inside the reporting process (pytest; Vitest's threads
+  pool) can tamper with the report in memory; the pipe only stops a rewrite
+  from outside it. Go's `test2json` framing can be imitated by a test that
+  prints the framing byte itself.
+- Within one run, test code can write the private Go cache overlay and the
+  private caches, and so influence later variants of the same run (never the
+  host).
+- Loopback is open to ports nothing listened on when a command started: a host
+  service that starts listening mid-command is reachable until the next
+  command. An allow list of the ephemeral range would close that, but SBPL has
+  no port ranges and the enumerated list costs 1-3 s of profile compile per
+  command.
+- Reads outside the user-data roots are open: `/usr`, `/Library`, `/opt` and
+  the rest of the system. File metadata (not content) of the directories above the
+  allowed paths is readable.
+- The environment scrub is name-based: it drops names containing `TOKEN`, `SECRET`,
+  `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `API_KEY`, `PRIVATE_KEY` or
+  `ACCESS_KEY`, names starting with `AWS_`, `GH_` or `GIT_CONFIG`, and exactly
+  `SSH_AUTH_SOCK`. A credential inside `DATABASE_URL` or a `*_DSN` value does not
+  match those names and passes through.
+- A private Go module that needs the caller's git credentials (`~/.gitconfig`, an ssh
+  agent) to download is not fetched: `go mod download` runs with the test
+  environment. Have it in the module cache first.
+- No real Python pull request has been run under the sandbox yet; the Python paths are
+  covered by fixtures only.
+- `--python` pointing at a virtualenv with an editable install of the repository
+  imports the caller's checkout and bypasses every revert; only a `--link`ed
+  virtualenv is repointed at the clone. Pass the virtualenv with `--link .venv`.
+- A repository pinning a newer Go toolchain gets it through the pre-sandbox `go mod
+  download` (the caller's `GOTOOLCHAIN` is kept); that path is not covered by
+  a fixture.
+- The diff-side unaddressable-test check matches assertion lines; an edit to a
+  non-assert line of such a test is not seen.
+- An incomplete declaration-level revert (one file could not be reverted)
+  sends passing tests on to the mutants instead of `NOT_RED`.
