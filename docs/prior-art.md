@@ -1,0 +1,10 @@
+# Prior art and credits
+
+Ideas, not code, came from:
+
+- **SWE-bench**: the FAIL_TO_PASS / PASS_TO_PASS framing.
+- **citrustudio/fail-to-pass**: head tests over the base snapshot, and assertion-level failure evidence from structured Go and Vitest output.
+- **proofcheck**: undo production hunks and see which ones the tests depend on; oxred's fine revert and single-unit mutants use the idea, but a base that does not compile never counts as fail-to-pass here.
+- **Mutation testing** (`gremlins`, `cargo-mutants --in-diff`, `Stryker`): diff-scoped mutation as the model for the single-unit mutants.
+
+The cheating detectors use a vocabulary common to diff-level test-integrity checkers: skip-added, test-deleted, assertion-weakened, tautology, test-env-branch, error-swallowed and hardcoded-answer.
