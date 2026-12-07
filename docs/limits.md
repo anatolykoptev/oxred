@@ -57,7 +57,9 @@
   The same holds for the repository's own `.venv` when oxred picks it
   automatically (uv/venv projects keep it in the main checkout): its editable
   installs still point at the caller's checkout. A pytest run that fails at
-  head on a missing import is reported as `INCONCLUSIVE`, never `HEAD_FAILS`.
+  head on a missing import is reported as `INCONCLUSIVE`, never `HEAD_FAILS` —
+  unless the missing module is a project module in the head tree, which stays
+  `HEAD_FAILS`.
 - A repository pinning a newer Go toolchain gets it through the pre-sandbox `go mod
   download` (the caller's `GOTOOLCHAIN` is kept); that path is not covered by
   a fixture.
