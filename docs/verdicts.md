@@ -124,3 +124,5 @@ runner never ran it: a build tag, a runner config that excludes it),
 ```
 
 Optional fields are omitted when empty. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
+
+For a Go build failure, `msg` starts with `build failed:` and carries the first 20 lines of compiler output, including failures in dependency packages. Paths inside the run directory are relative to it. The human report prints the same error detail under the affected test.

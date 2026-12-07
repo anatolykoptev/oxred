@@ -140,6 +140,26 @@ func TestGoRed(t *testing.T) {
 	expect(t, f.run(), "RED", map[string]string{"TestAbsNegative": vRed})
 }
 
+func TestGoBuildFailureDetail(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":     goMod,
+		"m.go":       "package fx\n\nimport \"fx/dep\"\n\nfunc Value() int { return dep.Value() }\n",
+		"dep/dep.go": "package dep\n\nfunc Value() int { return 1 }\n",
+	}, map[string]string{
+		"dep/dep.go": "package dep\n\nfunc Value() int { return missingValue }\n",
+		"m_test.go":  "package fx\n\nimport \"testing\"\n\nfunc TestValue(t *testing.T) {\n\tif Value() != 1 {\n\t\tt.Fatal(\"value\")\n\t}\n}\n",
+	})
+	r := f.run("--no-p2p")
+	expect(t, r, "HEAD_FAILS", map[string]string{"TestValue": vHeadFails})
+	for _, tr := range r.Tests {
+		for _, h := range tr.Head {
+			if !strings.Contains(h.Msg, "# fx/dep") || !strings.Contains(h.Msg, "dep/dep.go:3:27: undefined: missingValue") {
+				t.Errorf("head msg lacks the compiler output: %q", h.Msg)
+			}
+		}
+	}
+}
+
 // The test calls only the new helper; the call site change is what matters.
 // File revert breaks the build; the finer revert keeps the helper and puts
 // the call site back, and the test still passes: NOT_RED.

@@ -170,7 +170,8 @@ func rehomeVenv(venv, repo, wt string) (int, error) {
 
 // goEnvKeys are carried into the test env explicitly (GOENV=off there).
 var goEnvKeys = []string{"GOROOT", "GOPATH", "GOCACHE", "GOMODCACHE", "GOFLAGS", "GOPRIVATE", "GONOPROXY",
-	"GONOSUMDB", "GOINSECURE", "GOEXPERIMENT", "CGO_ENABLED", "GOAMD64", "GOARM64", "GOTOOLCHAIN"}
+	"GONOSUMDB", "GOINSECURE", "GOEXPERIMENT", "CGO_ENABLED", "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS",
+	"CGO_FFLAGS", "CGO_LDFLAGS", "GOAMD64", "GOARM64", "GOTOOLCHAIN"}
 
 // newIsolation resolves the toolchain in the caller's environment, then
 // builds the test environment and the sandbox profile.

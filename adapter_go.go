@@ -198,15 +198,34 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 		if err != nil {
 			return res, err
 		}
-		parseGoEvents(pr, ipToUnit, &res)
+		parseGoEvents(pr, ipToUnit, &res, rc.iso.run)
 	}
 	res.Cmd = strings.Join(cmds, " ; ")
 	return res, nil
 }
 
-func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult) {
+func firstLines(s string, n int) string {
+	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	if len(lines) > n {
+		lines = lines[:n]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func relRunPaths(s, run string) string {
+	if run == "" {
+		return s
+	}
+	run = strings.TrimRight(filepath.Clean(run), `/\`)
+	for _, sep := range []string{`\`, "/"} {
+		s = strings.ReplaceAll(s, run+sep, "")
+	}
+	return s
+}
+
+func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, runDir string) {
 	out := map[string]*strings.Builder{}   // test key -> output
-	build := map[string]*strings.Builder{} // unit -> build output
+	build := map[string]*strings.Builder{} // import path -> build output
 	pkgOut := map[string]*strings.Builder{}
 	sawTest := map[string]bool{}
 	pkgDone := map[string]bool{}
@@ -230,9 +249,7 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult) {
 			continue
 		}
 		if e.ImportPath != "" && (e.Action == "build-output" || e.Action == "build-fail") {
-			if u := unitOf(e.ImportPath); u != "" {
-				add(build, u, e.Output)
-			}
+			add(build, e.ImportPath, e.Output)
 			continue
 		}
 		u := unitOf(e.Package)
@@ -259,8 +276,8 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult) {
 			pkgDone[u] = true
 			if e.Action == "fail" && e.FailedBuild != "" {
 				msg := "build failed"
-				if b := build[u]; b != nil {
-					msg = tail(b.String(), 30)
+				if b := build[e.FailedBuild]; b != nil && b.Len() > 0 {
+					msg += ":\n" + firstLines(relRunPaths(b.String(), runDir), 20)
 				}
 				res.UnitErr[u] = msg
 			} else if e.Action == "fail" && !sawTest[u] {

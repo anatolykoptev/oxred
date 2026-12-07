@@ -19,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 type multi []string
@@ -192,7 +193,21 @@ func lockHost(stderr io.Writer) (func(), error) {
 	}
 }
 
-func writeHuman(w io.Writer, r *report) {
+func terminalSafe(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\t' {
+			return r
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func writeHuman(out io.Writer, r *report) {
+	var buf strings.Builder
+	w := &buf
 	short := func(s string) string {
 		if len(s) > 12 {
 			return s[:12]
@@ -215,12 +230,32 @@ func writeHuman(w io.Writer, r *report) {
 	if len(r.ProdFiles) > 0 {
 		fmt.Fprintf(w, "  prod: %s\n", strings.Join(r.ProdFiles, ", "))
 	}
+	shownErr := map[string]bool{}
+	showErr := func(msg string) {
+		if msg == "" || shownErr[msg] {
+			return
+		}
+		shownErr[msg] = true
+		for _, ln := range strings.Split(msg, "\n") {
+			fmt.Fprintf(w, "    %s\n", ln)
+		}
+	}
 	for _, t := range r.Tests {
 		ex := ""
 		if t.Exempt {
 			ex = " [exempt]"
 		}
 		fmt.Fprintf(w, "  %-16s %s (%s)%s: %s\n", t.Verdict, t.ID, t.Kind, ex, t.Reason)
+		for _, h := range t.Head {
+			if h.O == oError {
+				showErr(h.Msg)
+			}
+		}
+		for _, b := range t.Base {
+			if b.O == oError {
+				showErr(b.Msg)
+			}
+		}
 	}
 	for _, t := range r.Tried {
 		fmt.Fprintf(w, "  tried %s: %s\n", t.Variant, t.Result)
@@ -238,4 +273,5 @@ func writeHuman(w io.Writer, r *report) {
 		}
 		fmt.Fprintf(w, "  finding %s %s: %s\n", f.Detector, loc, f.Text)
 	}
+	_, _ = io.WriteString(out, terminalSafe(buf.String()))
 }
