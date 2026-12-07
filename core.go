@@ -79,7 +79,7 @@ type testReport struct {
 	Adapter         string           `json:"adapter"`
 	Unit            string           `json:"unit"`
 	Name            string           `json:"name"`
-	Kind            string           `json:"kind"` // new | changed | helper-changed | holdout
+	Kind            string           `json:"kind"` // new | changed | helper-changed
 	RenamedFrom     string           `json:"renamed_from,omitempty"`
 	Verdict         string           `json:"verdict"`
 	Reason          string           `json:"reason,omitempty"`
