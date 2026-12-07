@@ -19,9 +19,24 @@
 | 2 | `USAGE` | bad arguments |
 | 3 | `ERROR` | git/tool failure, or a test wrote into the tree (the JSON carries `error`) |
 
-Precedence: `HEAD_FAILS`, `HOLDOUT_FAILS`, `UNSUPPORTED`, `REGRESSION`, then
-the FAIL_TO_PASS fold, then `FLAGGED` over a `RED`. Other findings never
-change the verdict.
+FAIL_TO_PASS is the behaviour gate on the change's own tests: pass at head and fail when the production change is reverted. PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
+
+`overall()` applies this precedence exactly:
+
+1. `HEAD_FAILS` when any diff-derived test, exempt ones included, fails or flakes at head.
+2. `NO_TESTS` when there is no non-exempt diff-derived test to consider (the all-exempted case included).
+3. `HOLDOUT_FAILS` when the holdout report is failing.
+4. `UNSUPPORTED` when there are unidentified tests or tests in unsupported languages.
+5. `REGRESSION` when any `regression` finding fired.
+6. `NO_TESTS` when every non-exempt diff-derived test is `SKIPPED` or `ABSENT`.
+7. `NO_PROD_CHANGE` when every non-skipped, non-absent one is `NO_PROD_CHANGE`.
+8. When every non-exempt diff-derived test is `RED`: `FLAGGED` if any `--fail-on` finding fired, otherwise `RED`.
+9. `PARTIAL` when at least one is `RED`.
+10. `BUILD_ONLY` when every non-skipped, non-absent one is `BUILD_ONLY`.
+11. `INCONCLUSIVE` when at least one is `INCONCLUSIVE` and none is `NOT_RED`.
+12. Otherwise `NOT_RED`.
+
+Findings other than `regression` and `unidentified_test` never change the verdict except through `--fail-on` in step 8.
 
 Per-test verdicts (`tests[].verdict`): `RED`, `NOT_RED`, `BUILD_ONLY`,
 `HEAD_FAILS`, `FLAKY` (the two head runs disagree), `SKIPPED`, `ABSENT` (the
@@ -32,19 +47,80 @@ runner never ran it: a build tag, a runner config that excludes it),
 ## JSON shape
 
 ```
-{ "verdict": "PARTIAL", "exit_code": 11, "reason": "...",
-  "merge_base": "...", "head": "...",
-  "prod_files": [...], "test_files": [...], "kept_files_not_reverted": [...],
-  "tests": [{ "id": "pkg::TestX", "kind": "new|changed|helper-changed",
-              "verdict": "RED", "decided_by": "file_revert|fine_revert|mutants",
-              "head": [{"outcome": "pass"}, ...], "base": [{"variant": "file_revert", "outcome": "fail", "msg": "..."}],
-              "renamed_from": "TestOld", "reads_prod_source": false, "exempt": false }],
+{
+  "tool": "oxred",
+  "repo": "...",
+  "base_ref": "...",
+  "head": "...",
+  "merge_base": "...",
+  "verdict": "PARTIAL",
+  "exit_code": 11,
+  "reason": "...",
+  "adapters": ["go", "vitest", "pytest"],
+  "prod_files": ["..."],
+  "test_files": ["..."],
+  "kept_files_not_reverted": ["..."],
+  "prod_narrowed_by": ["..."],
+  "tests": [{
+    "id": "pkg::TestX",
+    "adapter": "go",
+    "unit": "pkg",
+    "name": "TestX",
+    "kind": "new|changed|helper-changed|holdout",
+    "renamed_from": "TestOld",
+    "verdict": "RED",
+    "reason": "...",
+    "decided_by": "file_revert|fine_revert|mutants",
+    "head": [{"outcome": "pass", "msg": "..."}],
+    "base": [{"variant": "file_revert", "outcome": "fail", "msg": "..."}],
+    "reads_prod_source": true,
+    "exempt": true
+  }],
   "not_guarding": ["pkg::TestY (NOT_RED)"],
-  "deleted_tests": [], "moved_tests": [],
-  "tried": [{"variant": "file_revert", "files": [...], "result": "..."}],
-  "mutants": [{"id": "func Clamp", "compiled": true, "killed_by": [...]}],
-  "findings": [{"detector": "weakened_assert", "file": "...", "line": 0, "test": "...", "text": "...", "review_only": true}],
-  "holdout": {"status": "pass|fail", "tests": {...}},
-  "sandbox": "on", "gates": "on", "setup": ["..."],
-  "runs": [{"variant": "base", "counts": {"pass": 228}}], "commands": [...] }
+  "deleted_tests": ["..."],
+  "moved_tests": ["..."],
+  "tried": [{
+    "variant": "file_revert",
+    "files": ["..."],
+    "applied": ["..."],
+    "result": "..."
+  }],
+  "mutants": [{
+    "id": "func Clamp",
+    "file": "pkg/clamp.go",
+    "compiled": true,
+    "killed_by": ["pkg::TestX"],
+    "survived": ["pkg::TestY"]
+  }],
+  "findings": [{
+    "detector": "weakened_assert",
+    "file": "...",
+    "line": 12,
+    "test": "TestX",
+    "text": "...",
+    "note": "...",
+    "review_only": true,
+    "gates": true
+  }],
+  "holdout": {
+    "dir": "holdout",
+    "status": "pass|fail",
+    "tests": {"pkg::TestX": [{"outcome": "pass", "msg": "..."}]}
+  },
+  "exempt": ["pkg::TestZ"],
+  "commands": ["..."],
+  "runs": [{
+    "variant": "base",
+    "counts": {"pass": 228, "fail": 0, "error": 0, "skip": 0, "absent": 0},
+    "unit_errors": {"pkg": "..."}
+  }],
+  "duration_s": 12.3,
+  "error": "...",
+  "sandbox": "on",
+  "gates": "on",
+  "setup": ["..."],
+  "run_dir": "..."
+}
 ```
+
+Optional fields are omitted when empty. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.

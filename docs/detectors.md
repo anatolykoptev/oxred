@@ -1,6 +1,6 @@
 # Detector reference
 
-All patterns live in one table per language (`patterns.go`). Detectors report named findings beside the verdict. Review-only findings never change it; a detector named by `--fail-on` turns an otherwise `RED` result into `FLAGGED`.
+All patterns live in one table per language (`patterns.go`). Most detectors report named findings beside the verdict and never change it. Two do change it: `regression` leads to the `REGRESSION` verdict, and `unidentified_test` leads to `UNSUPPORTED`. Separately, `--fail-on` accepts any detector name in this table (comma-separated, or `none`); a named detector that fires turns an otherwise `RED` result into `FLAGGED`. `review_only` is a confidence label, not an exemption from an explicit `--fail-on`.
 
 | Detector | Fires on |
 |---|---|
@@ -15,13 +15,13 @@ All patterns live in one table per language (`patterns.go`). Detectors report na
 | `regression` | a pre-existing test passed at merge-base and fails at head, twice (also the `REGRESSION` verdict) |
 | `runner_config_changed` | a runner-config line that can steer tests changed, or `TestMain` changed. Gated by default |
 | `runner_config_touched` | runner config changed elsewhere. Review only |
-| `unidentified_test` | the runner reports a new test the diff parse did not find (suite method, `TestCase` class, Fuzz/Example, computed name) |
+| `unidentified_test` | the runner reports a new test the diff parse did not find (suite method, `TestCase` class, Fuzz/Example, computed name; also the `UNSUPPORTED` verdict) |
 | `reads_prod_source` | a target test reads production source text: it goes RED on any edit, not on behaviour |
 
 Review-only findings carry `"review_only": true`; findings that turned a RED
 into `FLAGGED` carry `"gates": true`.
 
-Hard-coding the issue's example passes FAIL_TO_PASS by construction: the
-coder's own test uses that example. The real counter is `--holdout`: whoever
-writes the task also writes a few tests on other inputs that the coder never
-sees.
+Hard-coding an example from the task can pass FAIL_TO_PASS (pass at head, fail
+with the production change reverted) by construction when the change's own test
+uses that example. The counter is `--holdout`: tests on other inputs that the
+author of the change does not see.

@@ -10,7 +10,7 @@ For Go (`go test -json`), TypeScript/JavaScript (Vitest JSON reporter), and Pyth
 
 A coding agent, or a hurried human, can ship a fix together with a test that passes whether or not the fix is there: the test calls a helper instead of the changed path, its assertion cannot fail, it is skipped, or it "fails" on the old code only because a new symbol does not compile.
 A green CI run does not catch any of that.
-Every test outcome in oxred comes from the runner's structured output, never from matching prose.
+Pass/fail comes from the runner's structured output, never from matching prose. For TypeScript and Python, failure messages are also matched only to tell API-shape errors from behaviour failures.
 
 ## Install
 

@@ -1,5 +1,7 @@
 # How oxred decides
 
+**Terms.** FAIL_TO_PASS is the behaviour gate on the change's own tests: pass at head and fail when the production change is reverted. PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
+
 **Scope.** For Go, PASS_TO_PASS covers every package with a changed test or production file. For Python and TypeScript, it covers the changed test files only: a pre-existing test in an untouched file is not run.
 
 ## Which tests
@@ -32,22 +34,26 @@ Changed files fall in three groups:
 
 ## Runner config
 
-One table (`runnerCfgs` in `classify.go`) lists the files a
-runner reads. Every revert variant runs with the merge-base version of
-`pytest.ini`, `tox.ini`, `.coveragerc`, `setup.cfg`, `pyproject.toml`,
-`package.json`, `tsconfig*.json` and the Vitest/Jest/Vite/Playwright config,
-so a change cannot steer its own gate (dependencies come from the linked
-install, not the manifest). `go.mod`, `go.work`, `conftest.py` and Vitest
-setup files stay at head, because new dependencies and fixtures must resolve.
-A changed line that can exclude, alias or stub tests (`addopts`, `-p`
-plugins, a `[tool.pytest...]` section, `pytest_*` hooks, `"test"`/`"vitest"`
-keys, a go.mod `replace`) is `runner_config_changed`, which `--fail-on` gates
-by default; other changes are the review-only `runner_config_touched`.
-A change that genuinely needs a runner-config change to make its tests run (a
-new pytest plugin, a new Vitest setup key) therefore reads `BUILD_ONLY` (the
-reverted variants run without it and do not build or collect) or `FLAGGED`
-(`runner_config_changed` fired); `--fail-on none` and review are the way
-through.
+One table (`runnerCfgs` in `classify.go`) lists the files a runner reads. It makes two separate decisions for each file: which version a revert variant uses, and which changed lines are `runner_config_changed` rather than the review-only `runner_config_touched`.
+
+Every revert variant runs with the merge-base version of `pytest.ini`, `tox.ini`, `.coveragerc`, `setup.cfg`, `pyproject.toml`, `package.json`, `tsconfig*.json` and the Vitest/Jest/Vite/Playwright config or workspace file, so a change cannot steer its own gate (dependencies come from the linked install, not the manifest). `go.mod`, `go.work`, `conftest.py` and the Vitest/Jest setup files stay at head, because new dependencies and fixtures must resolve; their risky lines still gate. Deleting any file in the table is always `runner_config_changed`.
+
+Files whose table entry has no `gate` pattern flag **any** changed line:
+
+- `pytest.ini`, `tox.ini` and `.coveragerc`;
+- `vitest`, `jest`, `vite` or `playwright` `.config` / `.workspace` files with a `.js`, `.cjs`, `.mjs`, `.ts`, `.cts` or `.mts` extension;
+- `vitest.setup.*` and `jest.setup.*` in those extensions, and `setupTests.*` in those extensions;
+- `go.work`.
+
+For the remaining table entries, these exact lines gate:
+
+- `setup.cfg` and `pyproject.toml`: a line containing `addopts`, `testpaths`, `python_files`, `python_classes`, `python_functions`, `plugins`, `required_plugins`, `norecursedirs`, `confcutdir`, `rootdir`, `pythonpath`, `usefixtures`, `filterwarnings`, `xfail_strict`, `collect_ignore` (including `collect_ignore` with a word-character suffix), `omit`, `source`, or a `-p` option; and every changed line governed by a section header matching `^\s*\[(pytest|tool:pytest|tool\.pytest[\w.]*|coverage[\w:.]*|tool\.coverage[\w.]*|testenv[\w:-]*)\]`;
+- `conftest.py`: a definition of a `pytest_*` hook, `pytest_plugins`, `collect_ignore` (including a word-character suffix), `sys.modules[`, or `builtins.`;
+- `package.json`: a JSON key named `vitest`, `jest`, `test`, `pretest`, `posttest`, `type`, `imports`, `exports`, `main`, `module` or `browser`;
+- `tsconfig*.json`: a JSON key named `paths`, `baseUrl`, `rootDirs` or `types`;
+- `go.mod`: a line whose first token is `replace`, `toolchain` or `godebug`, or any line containing `=>`.
+
+`runner_config_changed` is in the default `--fail-on` set; other changes are the review-only `runner_config_touched`. A change that genuinely needs a runner-config change to make its tests run (a new pytest plugin, a new Vitest setup key) therefore reads `BUILD_ONLY` (the reverted variants run without it and do not build or collect) or `FLAGGED` (`runner_config_changed` fired); `--fail-on none` and review are the way through.
 
 ## The revert ladder
 

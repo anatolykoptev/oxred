@@ -21,9 +21,12 @@ Separate from the macOS sandbox profile, oxred enforces:
   the run directory's `out/`, with no system or global git config.
 - **Private environment.** `HOME`, `TMPDIR`, XDG directories and npm/uv/pip caches
   live in the run directory. `go`, `node` and `python` are resolved to real binaries
-  first (version-manager shims read user configuration). Credentials are dropped
-  (names containing TOKEN, SECRET, PASSWORD, AUTH, ...; `GH_*`, `AWS_*`,
-  `SSH_AUTH_SOCK`, `GIT_CONFIG*`), as are `GIT_DIR`-style variables. Go
+  first (version-manager shims read user configuration). The environment scrub is name-based: it drops a variable whose upper-cased name
+  contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `API_KEY`,
+  `PRIVATE_KEY` or `ACCESS_KEY`; whose name starts with `AWS_`, `GH_` or `GIT_CONFIG`;
+  or whose name is exactly `SSH_AUTH_SOCK`. Values whose names do not match, such as
+  `DATABASE_URL` or a `*_DSN` variable, pass through. `GIT_DIR`-style variables are
+  dropped as well. Go
   settings are passed explicitly (`GOENV=off`). Modules are downloaded before
   any test code runs, by `go mod download` with that same environment plus the caller's
   `GOPROXY`/`GOSUMDB` (`GOPROXY=off` inside the test runs).
@@ -47,7 +50,7 @@ Separate from the macOS sandbox profile, oxred enforces:
 
 ## The macOS sandbox profile
 
-On macOS, every test and parse command runs under `sandbox-exec` with the profile in `sandbox.go`:
+On macOS, every test and parse command runs under `sandbox-exec` with the profile in `sandbox.go`. The profile starts from `(allow default)` and then lists denials; the last matching rule wins:
 
 - writes: the run directory and `/dev` only, and not the run directory's `out/` (the
   profiles themselves and the check-ignore repository live there);
@@ -67,6 +70,14 @@ On macOS, every test and parse command runs under `sandbox-exec` with the profil
 - Mach services: no Keychain (`SecurityServer`, `securityd`),
   LaunchServices, pasteboard or Apple Events; Apple Event sending and job
   creation are denied.
+
+### What is not confined
+
+Because the profile starts from `(allow default)`, operations it does not deny remain open. In particular, test code can still:
+
+- signal same-user processes;
+- bind and listen on sockets (the profile filters outbound connections, not listeners);
+- look up Mach services other than the denied names above.
 
 Where `sandbox-exec` is missing or cannot run (Linux; oxred itself
 sandboxed), or with `--no-sandbox`, tests run anyway with a loud warning and

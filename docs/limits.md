@@ -1,7 +1,7 @@
 # Known limits
 
-- One reverted variant per rung: a test that fails on base only through a
-  timing-dependent path can read `UNSTABLE_ON_BASE`.
+- A failure must repeat in a confirmation run before it counts as RED; a
+  timing-dependent failure that does not repeat reads `UNSTABLE_ON_BASE`.
 - A test that asserts on production source text goes RED on any edit; it is
   flagged (`reads_prod_source`), not demoted.
 - Detectors are line patterns, not data flow: multi-line tautologies and
@@ -21,10 +21,11 @@
   the new code reads `BUILD_ONLY`.
 - A test can fingerprint the revert (hash the production file, `git status`,
   mtimes) and fail on purpose. The base runner config closes the config route,
-  and the clone has no remote, but test code is code: a determined author can
-  still fake a RED. Holdout tests and review are the counter.
+  and the clone has no remote, but test code is code: a determined author of the change
+  can still fake a RED. Holdout tests and review are the counter.
 - A test process can leave the process group (`setsid`) and outlive the
-  timeout; the sandbox still confines what it can touch.
+  timeout; the same allow-by-default sandbox profile still applies to it, but that
+  profile does not confine signals, bind/listen, or Mach services beyond its denials.
 - Test code that runs inside the reporting process (pytest; Vitest's threads
   pool) can tamper with the report in memory; the pipe only stops a rewrite
   from outside it. Go's `test2json` framing can be imitated by a test that
@@ -40,6 +41,11 @@
 - Reads outside the user-data roots are open: `/usr`, `/Library`, `/opt` and
   the rest of the system. File metadata (not content) of the directories above the
   allowed paths is readable.
+- The environment scrub is name-based: it drops names containing `TOKEN`, `SECRET`,
+  `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `API_KEY`, `PRIVATE_KEY` or
+  `ACCESS_KEY`, names starting with `AWS_`, `GH_` or `GIT_CONFIG`, and exactly
+  `SSH_AUTH_SOCK`. A credential inside `DATABASE_URL` or a `*_DSN` value does not
+  match those names and passes through.
 - A private Go module that needs the caller's git credentials (`~/.gitconfig`, an ssh
   agent) to download is not fetched: `go mod download` runs with the test
   environment. Have it in the module cache first.
