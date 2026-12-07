@@ -21,7 +21,7 @@ var (
 // detectors is the registry of finding names; --fail-on is checked against it.
 var detectors = []string{
 	"changed_test", "deleted_test", "hardcoded", "reads_prod_source", "regression", "runner_config_changed", "runner_config_touched", "skipped_test",
-	"swallowed", "tautology", "test_env_branch", "unidentified_test", "weakened_assert",
+	"swallowed", "tautology", "test_env_branch", "uncovered_change", "unidentified_test", "weakened_assert",
 }
 
 // parseFailOn turns "a,b" into a set; "none" or "" is empty. Unknown names

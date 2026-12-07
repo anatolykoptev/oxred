@@ -29,6 +29,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--json FILE` | write the JSON summary there instead of stdout |
 | `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error |
 | `--no-p2p` | skip the merge-base PASS_TO_PASS run (PASS_TO_PASS means pre-existing tests passing at the merge-base and at head). This turns off two gates, REGRESSION and the unidentified-test check; the JSON says `"gates": "off: ..."` and the text report prints it |
+| `--no-coverage` | skip the coverage run of the changed lines; the JSON reports `"coverage": {"supported": false, "reason": "off: --no-coverage"}` and nothing is measured |
 | `--loopback-port N` | under the sandbox, let test code reach this loopback port even though something on the host listens there (repeatable, comma list). By default loopback ports without a host listener are open so tests can use their own servers |
 | `--no-sandbox` | run test code without `sandbox-exec` on macOS (the JSON records `sandbox: off`) |
 | `--keep` | keep the run directory (clone, outputs, private HOME) and print it as `run_dir` for debugging |

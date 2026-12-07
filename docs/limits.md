@@ -61,3 +61,17 @@
   non-assert line of such a test is not seen.
 - An incomplete declaration-level revert (one file could not be reverted)
   sends passing tests on to the mutants instead of `NOT_RED`.
+- The coverage step shows execution, not that anything is asserted: a test
+  that calls a changed line without checking its result still counts as
+  covered.
+- The coverage reports are plain files in the run directory that test code
+  can rewrite (safety.md, "The coverage run is a test run"). The parsers
+  cannot be driven into report-controlled filesystem access or report-sized
+  retained state, but a forged report can still mislead the review-only
+  result and hide uncovered lines — `--fail-on uncovered_change` is not a
+  trustworthy gate against a hostile author.
+- A report larger than 64 MiB, a malformed report, an istanbul statement
+  table over the changed-line bound, or a report that exceeds the read/parse
+  time budget makes coverage unavailable rather than partial.
+- TypeScript and Python count only the first line of a multi-line statement:
+  a changed continuation line of one statement falls outside the measurement.

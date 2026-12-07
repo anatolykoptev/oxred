@@ -12,6 +12,7 @@ import (
 	"go/parser"
 	"go/token"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -131,6 +132,24 @@ func goModule(wt, pkgDir string) (root, modPath string, err error) {
 	}
 }
 
+// importPath is the import path of dir, inside the module rooted at root
+// with module path modPath.
+func importPath(root, modPath, dir string) string {
+	rel, _ := filepath.Rel(root, dir)
+	if rel == "." {
+		return modPath
+	}
+	return modPath + "/" + filepath.ToSlash(rel)
+}
+
+// repoDir maps a dir inside the module at root to its repo-relative path
+// (the module root relative to wt, joined with the dir relative to root).
+func repoDir(wt, root, dir string) string {
+	modRel, _ := filepath.Rel(wt, root)
+	pkgRel, _ := filepath.Rel(root, dir)
+	return path.Join(filepath.ToSlash(modRel), filepath.ToSlash(pkgRel))
+}
+
 type goEvent struct {
 	Action, Package, Test, Output, ImportPath, FailedBuild string
 }
@@ -183,11 +202,10 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 		}
 		ipToUnit := map[string]string{}
 		for _, u := range us {
-			rel, _ := filepath.Rel(root, filepath.Join(rc.wt, u))
-			ip := modPath[root]
+			ip := importPath(root, modPath[root], filepath.Join(rc.wt, u))
 			pkgArg := "."
+			rel, _ := filepath.Rel(root, filepath.Join(rc.wt, u))
 			if rel != "." {
-				ip += "/" + filepath.ToSlash(rel)
 				pkgArg = "./" + filepath.ToSlash(rel)
 			}
 			ipToUnit[ip] = u
@@ -202,6 +220,126 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 	}
 	res.Cmd = strings.Join(cmds, " ; ")
 	return res, nil
+}
+
+// cover runs the head-passing tests of the units with coverage on, at head.
+// -coverpkg names the import paths of the packages of the changed Go
+// production files, so the profile covers them even when the tests live in
+// another package. The profile is a regular file under rc.iso.tmp (writable
+// inside the sandbox, outside the clone): -coverprofile=/dev/fd/3 fails
+// with "permission denied". Its keys are matched only against the exact
+// trusted import-path/file.go keys built here.
+func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, prod map[string][]int) (coverResult, error) {
+	wanted := map[string][]string{} // unit -> names
+	for _, k := range only {
+		u, n := splitKey(k)
+		wanted[u] = append(wanted[u], n)
+	}
+	byMod := map[string][]string{}
+	modPath := map[string]string{}
+	for _, u := range units {
+		if _, err := os.Stat(filepath.Join(rc.wt, u)); err != nil {
+			continue // unit absent in this tree: nothing to cover there
+		}
+		root, mp, err := goModule(rc.wt, u)
+		if err != nil {
+			return coverResult{Reason: "coverage unavailable: no Go module for a test package"}, nil
+		}
+		byMod[root] = append(byMod[root], u)
+		modPath[root] = mp
+	}
+	// import path of every changed production package -> repo-relative dir,
+	// and the exact profile key of every changed production file.
+	ipToRel := map[string]string{}
+	expected := map[string]string{}
+	for p := range prod {
+		pkg := filepath.Dir(p)
+		root, mp, err := goModule(rc.wt, pkg)
+		if err != nil {
+			return coverResult{Reason: "coverage unavailable: no Go module for a changed production file"}, nil
+		}
+		full := filepath.Join(rc.wt, pkg)
+		ip := importPath(root, mp, full)
+		ipToRel[ip] = repoDir(rc.wt, root, full)
+		profileKey := ip + "/" + filepath.Base(p)
+		if prev, exists := expected[profileKey]; exists && prev != p {
+			return coverResult{Reason: "coverage unavailable: ambiguous Go package keys"}, nil
+		}
+		expected[profileKey] = p
+	}
+	filter := coverFilter{keys: expected, lines: prod}
+	var cmds []string
+	cov := map[string]map[int]bool{}
+	var roots []string
+	for root := range byMod {
+		roots = append(roots, root)
+	}
+	sort.Strings(roots)
+	for i, root := range roots {
+		us := byMod[root]
+		sort.Strings(us)
+		var ips []string
+		for ip := range ipToRel {
+			if ip == modPath[root] || strings.HasPrefix(ip, modPath[root]+"/") {
+				ips = append(ips, ip)
+			}
+		}
+		if len(ips) == 0 {
+			continue // no changed production package in this module
+		}
+		sort.Strings(ips)
+		args := []string{"test", "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout(),
+			"-coverpkg=" + strings.Join(ips, ",")}
+		if rc.opt.goTags != "" {
+			args = append(args, "-tags", rc.opt.goTags)
+		}
+		names := map[string]bool{}
+		for _, u := range us {
+			for _, n := range wanted[u] {
+				names[regexp.QuoteMeta(n)] = true
+			}
+		}
+		if len(names) == 0 {
+			continue
+		}
+		var ns []string
+		for n := range names {
+			ns = append(ns, n)
+		}
+		sort.Strings(ns)
+		args = append(args, "-run", "^("+strings.Join(ns, "|")+")$")
+		prof := filepath.Join(rc.iso.tmp, fmt.Sprintf("oxred-cover-go-%d.out", i))
+		args = append(args, "-coverprofile="+prof)
+		for _, u := range us {
+			pkgArg := "."
+			if rel, _ := filepath.Rel(root, filepath.Join(rc.wt, u)); rel != "." {
+				pkgArg = "./" + filepath.ToSlash(rel)
+			}
+			args = append(args, pkgArg)
+		}
+		cmds = append(cmds, "go "+strings.Join(args, " "))
+		pr, err := rc.exec(ctx, root, "go", args...)
+		if err != nil {
+			return coverResult{Cmd: strings.Join(cmds, " ; ")}, err
+		}
+		if pr.Exit != 0 {
+			return coverResult{Reason: fmt.Sprintf("go test failed under coverage (exit %d)", pr.Exit), Cmd: strings.Join(cmds, " ; ")}, nil
+		}
+		m, perr := readAndParseReport(ctx, prof, rc.iso.tmp, func(pctx context.Context, data []byte) (map[string]map[int]bool, error) {
+			return parseGoCover(pctx, data, filter)
+		})
+		if perr != nil {
+			if ctx.Err() != nil {
+				return coverResult{Cmd: strings.Join(cmds, " ; ")}, ctx.Err()
+			}
+			return coverResult{Reason: perr.Error(), Cmd: strings.Join(cmds, " ; ")}, nil
+		}
+		mergeCoverLines(cov, m)
+	}
+	if len(cmds) == 0 {
+		return coverResult{Reason: "no test unit of the targets shares a module with the changed production files"}, nil
+	}
+	return coverResult{Lines: cov, Cmd: strings.Join(cmds, " ; ")}, nil
 }
 
 func firstLines(s string, n int) string {
