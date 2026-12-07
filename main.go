@@ -63,11 +63,12 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&o.goTags, "go-tags", "", "build tags for go test")
 	fs.StringVar(&o.jsRoot, "js-root", ".", "repo-relative dir where vitest runs (holds node_modules)")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "timeout per test command (TERM to the process group, KILL 30s later)")
-	fs.IntVar(&o.maxMutants, "max-mutants", 16, "cap on single-unit reverts in the last fallback")
+	fs.IntVar(&o.maxMutants, "max-mutants", 16, "cap on single-unit reverts in the last fallback and on the line mutants of the changed Go lines (each pass capped separately)")
 	failOn := fs.String("fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
 	fs.StringVar(&o.jsonOut, "json", "", "write the JSON summary to this file instead of stdout")
 	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base PASS_TO_PASS run: turns off the REGRESSION and unidentified-test gates (the report explains which gates are off)")
 	fs.BoolVar(&o.noCoverage, "no-coverage", false, "skip the coverage run of the changed lines")
+	fs.BoolVar(&o.noLineMutants, "no-line-mutants", false, "skip the line mutant pass of the changed Go production lines")
 	fs.Var(&lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")
 	fs.BoolVar(&o.noSandbox, "no-sandbox", false, "run test code without sandbox-exec (macOS); the JSON records sandbox: off")
 	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
@@ -260,6 +261,10 @@ func writeHuman(out io.Writer, r *report) {
 	}
 	for _, t := range r.Tried {
 		fmt.Fprintf(w, "  tried %s: %s\n", t.Variant, t.Result)
+	}
+	if r.LineMutants != nil {
+		fmt.Fprintf(w, "  line mutants: %d survived, %d killed, %d did not build (%d run)\n",
+			r.LineMutants.Survived, r.LineMutants.Killed, r.LineMutants.NotBuilt, r.LineMutants.Tried)
 	}
 	if r.Coverage != nil {
 		if r.Coverage.Supported {
