@@ -64,6 +64,23 @@ func TestAbsNegative(t *testing.T) {
 	expect(t, f.run("--no-p2p"), "RED", map[string]string{"TestAbsNegative": vRed})
 }
 
+func TestGoCgoFlagsFromGoEnv(t *testing.T) {
+	goenv := filepath.Join(t.TempDir(), "go-env")
+	if err := os.WriteFile(goenv, []byte("CGO_ENABLED=1\nCGO_CFLAGS=-DFX_ANSWER=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOENV", goenv)
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Abs(x int) int { return x }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\n/*\n#include <fxcgo.h>\n*/\nimport \"C\"\n\nfunc Answer() int { return int(C.fx_answer()) }\n\nfunc Abs(x int) int {\n\tif x < 0 {\n\t\treturn -x\n\t}\n\treturn x\n}\n",
+		"fxcgo.h":   "#ifndef FX_ANSWER\n#error FX_ANSWER missing\n#endif\nstatic int fx_answer(void) { return FX_ANSWER; }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Answer() != 2 {\n\t\tt.Fatal(\"answer\")\n\t}\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
+	})
+	expect(t, f.run(), "RED", map[string]string{"TestAbsNegative": vRed})
+}
+
 // A hanging test whose child ignores SIGTERM and holds the output pipe: the
 // run must end on --timeout, and the child must be killed with its group.
 // pytest has no timeout of its own, so only oxred's timer ends it.
