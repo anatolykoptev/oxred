@@ -75,14 +75,6 @@ func (rc *runCtx) goTimeout() time.Duration {
 	if rc.mutTimeout > 0 {
 		return rc.mutTimeout
 	}
-	return rc.goTimeoutCap()
-}
-
-// goTimeoutCap is the largest go test -timeout a run may get under
-// --timeout: --timeout minus runGrace, or --timeout itself when that leaves
-// less than goTimeoutMin. Every go test -timeout, a line mutant run's
-// included (lineMutRunTimeout), stays at or below it.
-func (rc *runCtx) goTimeoutCap() time.Duration {
 	t := rc.opt.timeout - runGrace
 	if t < goTimeoutMin {
 		t = rc.opt.timeout
@@ -90,9 +82,10 @@ func (rc *runCtx) goTimeoutCap() time.Duration {
 	return t
 }
 
-// procTimeout is the process-group kill of one test command: --timeout, or
-// for a line mutant run its own go test -timeout plus runGrace, never more
-// than --timeout.
+// procTimeout is the termination deadline (SIGTERM to the process group,
+// SIGKILL up to killGrace later) of one test command: --timeout, or for a
+// line mutant run its own go test -timeout plus runGrace, never more than
+// --timeout. lineMutRunTimeout keeps that go timeout below this deadline.
 func (rc *runCtx) procTimeout() time.Duration {
 	if rc.mutTimeout > 0 {
 		return min(rc.mutTimeout+runGrace, rc.opt.timeout)

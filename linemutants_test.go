@@ -491,33 +491,66 @@ func TestLineMutantsUnreadableNote(t *testing.T) {
 	}
 }
 
-// The mutant run's go test -timeout and its process-group kill stay within
-// --timeout for every budget, a small one included, and are never zero or
-// negative. Mutation: drop the goTimeoutCap cap from lineMutRunTimeout, or
+// Across the --timeout band the mutant run's go test -timeout is positive
+// and fires before the run's termination deadline, which never passes
+// --timeout; when --timeout leaves room for runGrace the deadline sits a full
+// runGrace behind go's timer (the deadline's clock starts before the test
+// binary is built). Mutation: cap lineMutRunTimeout at goTimeoutCap-style
+// --timeout (go timer == deadline at --timeout 25s), drop its cap, or drop
 // the --timeout cap from procTimeout, and this fails by assertion.
 func TestLineMutRunTimeoutCap(t *testing.T) {
 	for _, c := range []struct {
 		timeout, head time.Duration
 		want          time.Duration
 	}{
-		{5 * time.Second, 0, 5 * time.Second},
-		{5 * time.Second, time.Minute, 5 * time.Second},
-		{25 * time.Second, 0, goTimeoutMin},
-		{25 * time.Second, time.Minute, 25 * time.Second},
-		{31 * time.Second, time.Minute, 11 * time.Second},
-		{90 * time.Second, 0, goTimeoutMin},
-		{90 * time.Second, 5 * time.Second, 20 * time.Second},
-		{90 * time.Second, time.Minute, 70 * time.Second},
+		{5 * time.Second, 0, 2500 * time.Millisecond},
+		{5 * time.Second, time.Minute, 2500 * time.Millisecond},
+		{20 * time.Second, time.Minute, goTimeoutMin},
+		{25 * time.Second, 0, 5 * time.Second},
+		{25 * time.Second, 7 * time.Second, 5 * time.Second},
+		{31 * time.Second, 0, goTimeoutMin},
+		{60 * time.Second, 0, goTimeoutMin},
+		{60 * time.Second, 7 * time.Second, 28 * time.Second},
+		{60 * time.Second, time.Minute, 40 * time.Second},
 		{10 * time.Minute, time.Minute, 4 * time.Minute},
 	} {
 		r := &runner{rc: &runCtx{opt: &options{timeout: c.timeout}}, headRun: c.head}
 		got := r.lineMutRunTimeout()
-		if got != c.want || got <= 0 || got > c.timeout {
-			t.Errorf("--timeout %v, head %v: go timeout %v, want %v (in (0, --timeout])", c.timeout, c.head, got, c.want)
+		if got != c.want || got <= 0 {
+			t.Errorf("--timeout %v, head %v: go timeout %v, want %v", c.timeout, c.head, got, c.want)
 		}
 		r.rc.mutTimeout = got
-		if k := r.rc.procTimeout(); k <= 0 || k > c.timeout || k < got {
-			t.Errorf("--timeout %v, head %v: kill at %v, want within [go timeout %v, --timeout]", c.timeout, c.head, k, got)
+		k := r.rc.procTimeout()
+		if k > c.timeout || k <= got {
+			t.Errorf("--timeout %v, head %v: deadline %v, want after go timeout %v and within --timeout", c.timeout, c.head, k, got)
 		}
+		if c.timeout > runGrace && k-got != runGrace {
+			t.Errorf("--timeout %v, head %v: deadline %v is %v behind go timeout %v, want runGrace %v", c.timeout, c.head, k, k-got, got, runGrace)
+		}
+	}
+}
+
+// Every changed Go production file fails to parse at head: the pass has no
+// mutation site, and its skip note still counts the skipped file.
+// Mutation: drop unreadableNote from the no-site early return in lineMutants
+// and this fails by assertion.
+func TestLineMutantsAllUnreadableNote(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":   goMod,
+		"fx/m.go":  "package fx\n\nfunc One() int { return 1 }\n",
+		"bad/b.go": "package bad\n\nfunc B(x int) bool { return x > 10 }\n",
+	}, map[string]string{
+		"fx/m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 { t.Fatal(\"one\") }\n}\n",
+		"bad/b.go":     "package bad\n\nfunc B(x int) bool { return x > \n",
+	})
+	r := f.run()
+	var noted string
+	for _, tr := range r.Tried {
+		if tr.Variant == "line_mutants" {
+			noted = tr.Result
+		}
+	}
+	if !strings.HasPrefix(noted, "skipped: no mutation site") || !strings.Contains(noted, "1 changed Go files skipped: unreadable/unparsable") {
+		t.Errorf("line_mutants note %q, want the no-site skip with the unreadable count", noted)
 	}
 }

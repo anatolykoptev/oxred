@@ -527,7 +527,7 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 	}
 	ms, unreadable := r.lineMutantSites(ctx)
 	if len(ms) == 0 {
-		r.lineMutantsNote("skipped: no mutation site on the changed Go production lines")
+		r.lineMutantsNote("skipped: no mutation site on the changed Go production lines" + unreadableNote(unreadable))
 		r.lineMutantDynamicNote()
 		return nil
 	}
@@ -545,9 +545,7 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 	if tally.unconfirmed > 0 {
 		res += fmt.Sprintf(", %d failures that did not repeat counted as survived", tally.unconfirmed)
 	}
-	if unreadable > 0 {
-		res += fmt.Sprintf(", %d changed Go files skipped: unreadable/unparsable", unreadable)
-	}
+	res += unreadableNote(unreadable)
 	r.lineMutantsNote(res)
 	r.lineMutantDynamicNote()
 	for _, m := range tally.survivors {
@@ -556,6 +554,15 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 		r.rep.Findings[len(r.rep.Findings)-1].Review = true
 	}
 	return nil
+}
+
+// unreadableNote is the tried-note suffix that counts the changed Go files
+// lineMutantSites skipped as unreadable/unparsable; empty for none.
+func unreadableNote(n int) string {
+	if n == 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %d changed Go files skipped: unreadable/unparsable", n)
 }
 
 func (r *runner) lineMutantsNote(res string) {
@@ -700,13 +707,19 @@ const lineMutTimeoutFactor = 4
 
 // lineMutRunTimeout is one mutant run's go test -timeout:
 // max(goTimeoutMin, lineMutTimeoutFactor x the head run's measured wall
-// time), capped at goTimeoutCap, the bound every go test -timeout under
-// --timeout has. The cap wins over the floor, so the result is never above
-// --timeout and never zero or negative; the process-group kill of the run is
-// procTimeout, also within --timeout. docs/limits.md.
+// time), capped so go's timer fires before the run's termination deadline
+// (procTimeout), which starts earlier (before the test binary is built) and
+// never passes --timeout. The cap is --timeout minus runGrace, so the
+// deadline sits a full runGrace behind go's timer; when --timeout leaves no
+// room for runGrace it is half of --timeout. The cap wins over the floor:
+// the result is always positive and below --timeout. docs/limits.md.
 func (r *runner) lineMutRunTimeout() time.Duration {
 	t := max(goTimeoutMin, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
-	return min(t, r.rc.goTimeoutCap())
+	c := r.rc.opt.timeout - runGrace
+	if c <= 0 {
+		c = r.rc.opt.timeout / 2
+	}
+	return min(t, c)
 }
 
 // classifyLineMutant classifies one mutant run through the shared
