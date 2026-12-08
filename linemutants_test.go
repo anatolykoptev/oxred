@@ -407,17 +407,6 @@ func TestLineMutantsHangKilled(t *testing.T) {
 	if lm.Generated != 4 || lm.Tried != 4 || lm.Killed != 4 || lm.Survived != 0 || lm.NotBuilt != 0 {
 		t.Errorf("line mutants %+v, want generated 4, tried 4, killed 4, survived 0, not_built 0", lm)
 	}
-	var sawTimeout bool
-	for _, run := range r.Runs {
-		for _, e := range run.UnitErrs {
-			if strings.Contains(e, goTimeoutMark) {
-				sawTimeout = true
-			}
-		}
-	}
-	if !sawTimeout {
-		t.Errorf("no mutant run ended on the go test timeout: %+v", r.Runs)
-	}
 	if elapsed >= 45*time.Second {
 		t.Errorf("run took %v, want far below the 90s --timeout", elapsed)
 	}
@@ -554,29 +543,63 @@ func TestLineMutantsTimerBudget(t *testing.T) {
 	}
 }
 
-// A mutant run that hit oxred's termination deadline is inconclusive even
-// when another target passed in it, and a mutant is not built only when every
-// target's package failed to compile.
-// Mutation: drop the Deadline case from classifyLineMutant (the passing
-// target makes it survive), or count any run where no target could run as
-// not built, and this fails by assertion.
-func TestClassifyLineMutantOutcomes(t *testing.T) {
+// Incomplete evidence is inconclusive, never killed, survived or not built.
+// One table over a mutant run, its candidates and their confirm run.
+// Mutation: drop any one rule from judgeLineMutant (the cancelled or
+// Deadline check, the setup-vs-build check, the incomplete-confirmation
+// check), count FailedBuild without the "[build failed]" frame as BuildFail,
+// or drop mergeEvidence from adoptRetry, and this fails by assertion.
+func TestLineMutantEvidence(t *testing.T) {
 	ta := &target{ad: goAdapter{}, key: "pkg:TestA", unit: "pkg"}
 	tb := &target{ad: goAdapter{}, key: "pkg2:TestB", unit: "pkg2"}
 	ts := []*target{ta, tb}
+	pass := map[string]tres{"pkg:TestA": {O: oPass}, "pkg2:TestB": {O: oPass}}
+	failA := map[string]tres{"pkg:TestA": {O: oFail}, "pkg2:TestB": {O: oPass}}
+	buildErr := map[string]string{"pkg": "build failed", "pkg2": "build failed"}
+	both := map[string]bool{"pkg": true, "pkg2": true}
+
+	// A package-load error carries FailedBuild too; only the "[build failed]"
+	// frame makes it a build failure (parseGoEvents).
+	parse := func(frame string) runResult {
+		ev := `{"Action":"output","Package":"fx/p","Output":"FAIL\tfx/p ` + frame + `\n"}` + "\n" +
+			`{"Action":"fail","Package":"fx/p","FailedBuild":"fx/p"}` + "\n"
+		res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
+		parseGoEvents(procResult{Stdout: []byte(ev)}, map[string]string{"fx/p": "pkg"}, &res, "")
+		res.UnitErr["pkg2"] = "build failed"
+		res.mark(&res.BuildFail, "pkg2")
+		return res
+	}
+	setup, build := parse("[setup failed]"), parse("[build failed]")
+
+	// An isolated retry that hit oxred's deadline keeps Deadline (runVariant).
+	retried := runResult{Tests: map[string]tres{"pkg:TestA": {O: oPass}}, UnitErr: map[string]string{}}
+	adoptRetry(&retried, "pkg2:TestB", runResult{Tests: map[string]tres{"pkg2:TestB": {O: oPass}}, Deadline: true})
+
 	for _, c := range []struct {
-		name string
-		res  runResult
-		want lineMutResult
+		name      string
+		res       runResult
+		cand      []*target
+		again     runResult
+		cancelled bool
+		want      lineMutResult
 	}{
-		{"deadline with a pass", runResult{Deadline: true, Tests: map[string]tres{"pkg:TestA": {O: oPass}}}, lineMutInconclusive},
-		{"deadline, nothing reported", runResult{Deadline: true}, lineMutInconclusive},
-		{"all compile errors", runResult{UnitErr: map[string]string{"pkg": goBuildFailMark + ":\nx.go:1: bad", "pkg2": goBuildFailMark}}, lineMutNotBuilt},
-		{"setup failure", runResult{UnitErr: map[string]string{"pkg": goBuildFailMark, "pkg2": "package failed before any test ran (TestMain/init/setup)"}}, lineMutInconclusive},
-		{"all pass", runResult{Tests: map[string]tres{"pkg:TestA": {O: oPass}, "pkg2:TestB": {O: oPass}}}, lineMutSurvived},
+		{"all pass", runResult{Tests: pass}, nil, runResult{}, false, lineMutSurvived},
+		{"confirmed kill", runResult{Tests: failA}, []*target{ta}, runResult{Tests: failA}, false, lineMutKilled},
+		{"failure did not repeat", runResult{Tests: failA}, []*target{ta}, runResult{Tests: pass}, false, lineMutSurvived},
+		{"go timeout is a kill", runResult{Tests: map[string]tres{"pkg2:TestB": {O: oPass}}, GoTimeout: map[string]bool{"pkg": true}}, []*target{ta}, runResult{GoTimeout: map[string]bool{"pkg": true}}, false, lineMutKilled},
+		{"all compile errors", runResult{UnitErr: buildErr, BuildFail: both}, nil, runResult{}, false, lineMutNotBuilt},
+		{"build frame parsed", build, nil, runResult{}, false, lineMutNotBuilt},
+		{"setup frame parsed", setup, nil, runResult{}, false, lineMutInconclusive},
+		{"setup error beside a pass", runResult{Tests: map[string]tres{"pkg:TestA": {O: oPass}}, UnitErr: map[string]string{"pkg2": "package failed before any test ran (TestMain/init/setup)"}}, nil, runResult{}, false, lineMutInconclusive},
+		{"deadline with a pass", runResult{Tests: map[string]tres{"pkg:TestA": {O: oPass}}, Deadline: true}, nil, runResult{}, false, lineMutInconclusive},
+		{"deadline beside a confirmed kill", runResult{Tests: failA, Deadline: true}, []*target{ta}, runResult{Tests: failA}, false, lineMutInconclusive},
+		{"confirm hit the deadline", runResult{Tests: failA}, []*target{ta}, runResult{Tests: failA, Deadline: true}, false, lineMutInconclusive},
+		{"confirm interrupted after a pass", runResult{Tests: failA}, []*target{ta}, runResult{Tests: pass}, true, lineMutInconclusive},
+		{"confirm setup error", runResult{Tests: failA}, []*target{ta}, runResult{UnitErr: map[string]string{"pkg": "package failed before any test ran (TestMain/init/setup)"}}, false, lineMutInconclusive},
+		{"retry hit the deadline", retried, nil, runResult{}, false, lineMutInconclusive},
 	} {
 		r := &runner{rc: &runCtx{opt: &options{}}, rep: &report{}}
-		got, _, err := r.classifyLineMutant(context.Background(), nil, "m", lineMutant{}, ts, c.res)
+		got, _, err := r.judgeLineMutant(ts, c.res, c.cand, c.again, c.cancelled)
 		if err != nil || got != c.want {
 			t.Errorf("%s: %v (err %v), want %v", c.name, got, err, c.want)
 		}

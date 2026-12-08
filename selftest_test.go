@@ -238,8 +238,8 @@ func TestGoStubPureAddition(t *testing.T) {
 // single-unit mutants a go package timeout is a unit error, not a test
 // failure (the line mutant pass alone takes a hang as a kill): neither test
 // becomes RED off a run in which one of them never ran.
-// Mutation: classify mutantPass's runs with mutantFailKind instead of
-// failKind and this fails by assertion (both tests come out RED).
+// Mutation: classify mutantPass's runs with the line pass's lineMutKind
+// instead of resultKind and this fails by assertion (both tests come out RED).
 func TestGoMutantTimeoutNotKill(t *testing.T) {
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,
@@ -256,16 +256,36 @@ func TestGoMutantTimeoutNotKill(t *testing.T) {
 			t.Errorf("%s is RED (%s: %s), want no verdict from a go package timeout", tr.Name, tr.Variant, tr.Reason)
 		}
 	}
-	var sawTimeout bool
-	for _, run := range r.Runs {
-		for _, e := range run.UnitErrs {
-			if strings.Contains(e, goTimeoutMark) {
-				sawTimeout = true
-			}
-		}
+}
+
+// Under the stubbed Step, TestAFirst passes, TestBHang hangs until go's own
+// -timeout and TestCValue never starts. As on main, a go timeout is no unit
+// error for the single-unit mutants: the targets left without a result are
+// retried one by one, and TestCValue, which checks Step's value, is RED.
+// Mutation: record the go timeout as a package-wide UnitErr in
+// parseGoEvents again and this fails by assertion (TestCValue gets no retry).
+func TestGoMutantTimeoutRetriesRest(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go": "package fx\n\nfunc Old() int { return 1 }\n\nfunc Step() int { return 1 }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\n" +
+			"func TestAFirst(t *testing.T) {\n\tif Old() != 1 {\n\t\tt.Fatal(\"old\")\n\t}\n\t_ = Step()\n}\n\n" +
+			"func TestBHang(t *testing.T) {\n\tn := 0\n\tfor i := 0; i < 3; i += Step() {\n\t\tn++\n\t}\n\tif n != 3 {\n\t\tt.Fatal(\"steps\")\n\t}\n}\n\n" +
+			"func TestCValue(t *testing.T) {\n\tif Step() != 1 {\n\t\tt.Fatal(\"value\")\n\t}\n}\n",
+	})
+	// --timeout 31s: go's own -timeout is 11s, the process kill 31s.
+	r := f.run("--timeout", "31s", "--no-line-mutants")
+	got := map[string]string{}
+	for _, tr := range r.Tests {
+		got[tr.Name] = tr.Verdict
 	}
-	if !sawTimeout {
-		t.Errorf("no mutant run ended on the go test timeout: %+v", r.Runs)
+	if got["TestCValue"] != vRed {
+		t.Errorf("TestCValue %q, want RED: retried alone after the go timeout (%+v)", got["TestCValue"], r.Tests)
+	}
+	if got["TestBHang"] == vRed {
+		t.Errorf("TestBHang RED off a go timeout, want no verdict from it")
 	}
 }
 

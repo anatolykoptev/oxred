@@ -116,8 +116,14 @@ of the same variant before the mutant counts as killed — a mutant that no
 confirmed run kills survives, one whose every target failed to compile is
 `not_built`, one that hit oxred's termination deadline (or whose targets could
 not run for another reason) is `inconclusive`, and a failure that does not
-repeat counts as survived. Go's own `-timeout` on a mutant is a kill: that
-timer is never shorter than the head-derived one (docs/limits.md). Each survivor becomes one
+repeat counts as survived. Incomplete evidence is always `inconclusive`: a
+package-load error (`[setup failed]`) rather than a compile error (`[build
+failed]`), a target with no result beside others that passed, or a candidate
+whose confirmation was interrupted, hit the deadline or gave no verdict. Go's
+own `-timeout` on a mutant is a kill: that timer is never shorter than the
+head-derived one (docs/limits.md). That reading belongs to the line mutant
+pass only; for the single-unit mutants a go timeout is no failure, and the
+targets it left without a result are retried one by one. Each survivor becomes one
 review-only `surviving_mutant` finding naming the operator, the original text
 and the replacement. An equivalent mutant survives by construction, so a
 survivor is a question for the reviewer, not a defect.

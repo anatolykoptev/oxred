@@ -361,44 +361,14 @@ func relRunPaths(s, run string) string {
 	return s
 }
 
-// goTimeoutMark marks the unit error of a go test package that go killed at
-// its own -timeout: the panic names the running test but carries no test
-// verdict, so the package failure lands in UnitErr. A mutant run that ends on
-// it is a kill, not a build error (docs/limits.md).
-const goTimeoutMark = "go test timeout"
+// goTimeoutOut is the text of go's testing alarm (the panic when a test
+// binary reaches its -timeout).
+const goTimeoutOut = "test timed out"
 
-// goBuildFailMark starts the unit error of a go test package that did not
-// compile: the line mutant pass counts a mutant as not built only on it.
-const goBuildFailMark = "build failed"
-
-// goTimeoutUnitErr is the goTimeoutMark unit error.
-const goTimeoutUnitErr = goTimeoutMark + ": test binary killed at its -timeout limit (test timed out)"
-
-// packageFailUnitErr is the unit error of a failed go test package, in the
-// order the causes exclude each other: the -timeout kill first (go killed the
-// binary at its own -timeout and the panic text carried no test verdict, so
-// the marker stands in for the missing one), then a build failure, then a
-// package that failed before any test ran. Empty when the failure needs no
-// unit error (some tests ran and reported).
-func packageFailUnitErr(e goEvent, u string, build, pkgOut map[string]*strings.Builder, timedOut, sawTest map[string]bool, runDir string) string {
-	switch {
-	case timedOut[u]:
-		return goTimeoutUnitErr
-	case e.FailedBuild != "":
-		msg := goBuildFailMark
-		if b := build[e.FailedBuild]; b != nil && b.Len() > 0 {
-			msg += ":\n" + firstLines(relRunPaths(b.String(), runDir), 20)
-		}
-		return msg
-	case !sawTest[u]:
-		msg := "package failed before any test ran (TestMain/init/setup)"
-		if b := pkgOut[u]; b != nil {
-			msg += ": " + tail(b.String(), 20)
-		}
-		return msg
-	}
-	return ""
-}
+// goBuildFailedOut is the terminal frame of a go test package that did not
+// compile; a package-load error ends on "[setup failed]" instead, though both
+// carry FailedBuild.
+const goBuildFailedOut = " [build failed]"
 
 func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, runDir string) {
 	out := map[string]*strings.Builder{}   // test key -> output
@@ -406,7 +376,8 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 	pkgOut := map[string]*strings.Builder{}
 	sawTest := map[string]bool{}
 	pkgDone := map[string]bool{}
-	timedOut := map[string]bool{} // package -> a "test timed out" panic passed through
+	timedOut := map[string]bool{}    // package -> go's testing alarm passed through
+	buildFailed := map[string]bool{} // package -> its "[build failed]" frame passed through
 	unitOf := func(ip string) string {
 		ip = strings.SplitN(ip, " ", 2)[0]
 		return ipToUnit[ip]
@@ -437,8 +408,11 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 		if u == "" {
 			continue
 		}
-		if strings.Contains(e.Output, "test timed out") {
+		if strings.Contains(e.Output, goTimeoutOut) {
 			timedOut[u] = true
+		}
+		if e.Test == "" && strings.HasSuffix(strings.TrimRight(e.Output, "\n"), goBuildFailedOut) {
+			buildFailed[u] = true
 		}
 		top := strings.SplitN(e.Test, "/", 2)[0]
 		switch {
@@ -458,10 +432,26 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 			res.Tests[key(u, top)] = tres{O: o, Msg: msg}
 		case e.Test == "" && (e.Action == "fail" || e.Action == "pass" || e.Action == "skip"):
 			pkgDone[u] = true
-			if e.Action == "fail" {
-				if msg := packageFailUnitErr(e, u, build, pkgOut, timedOut, sawTest, runDir); msg != "" {
-					res.UnitErr[u] = msg
+			if e.Action == "fail" && e.FailedBuild != "" {
+				msg := "build failed"
+				if b := build[e.FailedBuild]; b != nil && b.Len() > 0 {
+					msg += ":\n" + firstLines(relRunPaths(b.String(), runDir), 20)
 				}
+				res.UnitErr[u] = msg
+			} else if e.Action == "fail" && !sawTest[u] {
+				msg := "package failed before any test ran (TestMain/init/setup)"
+				if b := pkgOut[u]; b != nil {
+					msg += ": " + tail(b.String(), 20)
+				}
+				res.UnitErr[u] = msg
+			}
+			// Typed evidence for the line mutant pass only; UnitErr above is
+			// what every other rung reads and stays as it was.
+			if e.Action == "fail" && timedOut[u] {
+				res.mark(&res.GoTimeout, u)
+			}
+			if e.Action == "fail" && e.FailedBuild != "" && buildFailed[u] {
+				res.mark(&res.BuildFail, u)
 			}
 		}
 	}

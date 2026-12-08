@@ -729,52 +729,74 @@ func (r *runner) lineMutRunTimeout() time.Duration {
 	return max(goTimeoutMin, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
 }
 
-// classifyLineMutant classifies one mutant run through the shared
-// candidate/confirm pass (mutantRuns): a target that failed is a candidate
-// kill, confirmed by one more run of the same variant; go's own -timeout is a
-// kill like any failure (mutantFailKind), since the go timer is never shorter
-// than the head-derived one. A run that hit oxred's termination deadline
-// (runResult.Deadline) and was not a confirmed kill is inconclusive, never a
-// kill and never not built. A mutant is not built only when every target's
-// package failed to compile (goBuildFailMark); targets that could not run
-// for another reason make it inconclusive. A mutant no test kills survives.
-// The second result counts the failures of a survived mutant that did not
-// repeat; a cancelled confirmation counts as a failure that did not repeat,
-// any other runner error is an ERROR like anywhere else.
-func (r *runner) classifyLineMutant(ctx context.Context, t *tree, id string, m lineMutant, ts []*target, res runResult) (lineMutResult, int, error) {
-	again, cand, ran, err := r.mutantRuns(ctx, t, variant{name: id, files: map[string][]byte{m.File: m.Content}, revert: false}, ts, res, r.mutantFailKind)
-	if err != nil {
-		if ctx.Err() != nil {
-			return lineMutSurvived, len(cand), nil
-		}
-		return lineMutNotBuilt, 0, err
+// lineMutKind is a target's outcome in a line mutant run: its own verdict,
+// or a failure when go's own -timeout ended its package before it reported
+// (a hang is a kill: the go timer is never shorter than the head-derived
+// one), else its error or absence.
+func (r *runner) lineMutKind(tg *target, res runResult) outcome {
+	o := r.resultKind(tg, res)
+	if (o == oError || o == oAbsent) && res.GoTimeout[tg.unit] {
+		return oFail
 	}
+	return o
+}
+
+// classifyLineMutant classifies one mutant run through the shared
+// candidate/confirm step (mutantRuns). Incomplete evidence is inconclusive,
+// never killed, survived or not built: a run or confirmation that hit
+// oxred's termination deadline (runResult.Deadline) or was cancelled, a
+// target with no verdict that did not fail to compile (setup failure, no
+// result), or a candidate whose confirmation gave no verdict. Otherwise a
+// candidate whose confirmation fails again is a kill; a mutant whose every
+// target failed to compile (runResult.BuildFail) is not built; else it
+// survives, the second result counting its failures that did not repeat. A
+// runner error other than a cancellation is an ERROR like anywhere else.
+func (r *runner) classifyLineMutant(ctx context.Context, t *tree, id string, m lineMutant, ts []*target, res runResult) (lineMutResult, int, error) {
+	again, cand, err := r.mutantRuns(ctx, t, variant{name: id, files: map[string][]byte{m.File: m.Content}, revert: false}, ts, res, r.lineMutKind)
+	if err != nil && ctx.Err() == nil {
+		return lineMutInconclusive, 0, err
+	}
+	return r.judgeLineMutant(ts, res, cand, again, err != nil)
+}
+
+// judgeLineMutant is classifyLineMutant's decision over a mutant run res, its
+// candidates cand and their confirm run again (cancelled: the confirmation
+// was interrupted).
+func (r *runner) judgeLineMutant(ts []*target, res runResult, cand []*target, again runResult, cancelled bool) (lineMutResult, int, error) {
+	if cancelled || res.Deadline || again.Deadline {
+		return lineMutInconclusive, 0, nil
+	}
+	built := 0
+	for _, tg := range ts {
+		switch r.lineMutKind(tg, res) {
+		case oPass, oSkip, oFail:
+			built++
+		default:
+			if !res.BuildFail[tg.unit] {
+				return lineMutInconclusive, 0, nil
+			}
+		}
+	}
+	if built == 0 {
+		return lineMutNotBuilt, 0, nil
+	}
+	killed, incomplete := false, false
 	for _, tg := range cand {
-		if r.mutantFailKind(tg, again.get(tg.key, tg.unit)) == oFail {
-			return lineMutKilled, 0, nil
+		switch r.lineMutKind(tg, again) {
+		case oFail:
+			killed = true
+		case oPass, oSkip:
+		default:
+			incomplete = true
 		}
 	}
 	switch {
-	case res.Deadline || again.Deadline:
-		return lineMutInconclusive, 0, nil
-	case len(cand) > 0:
-		return lineMutSurvived, len(cand), nil
-	case !ran && allBuildFailed(ts, res):
-		return lineMutNotBuilt, 0, nil
-	case !ran:
+	case killed:
+		return lineMutKilled, 0, nil
+	case incomplete:
 		return lineMutInconclusive, 0, nil
 	}
-	return lineMutSurvived, 0, nil
-}
-
-// allBuildFailed: every target's package failed to compile.
-func allBuildFailed(ts []*target, res runResult) bool {
-	for _, tg := range ts {
-		if !strings.HasPrefix(res.get(tg.key, tg.unit).Msg, goBuildFailMark) {
-			return false
-		}
-	}
-	return len(ts) > 0
+	return lineMutSurvived, len(cand), nil
 }
 
 // lineMutVariant names the variant of one mutant run (the #confirm run of

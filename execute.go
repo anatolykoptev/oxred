@@ -100,9 +100,7 @@ func (r *runner) runVariant(ctx context.Context, t *tree, v variant, units map[a
 				if err != nil {
 					return res, err
 				}
-				if tr, ok := one.Tests[k]; ok {
-					res.Tests[k] = tr
-				}
+				adoptRetry(&res, k, one)
 			}
 		}
 	}
@@ -130,7 +128,17 @@ func merge(dst *runResult, src runResult) {
 	for k, v := range src.UnitErr {
 		dst.UnitErr[k] = v
 	}
-	dst.Deadline = dst.Deadline || src.Deadline
+	dst.mergeEvidence(src)
+}
+
+// adoptRetry takes the isolated retry of the missing target k into res: its
+// verdict, and its typed evidence (a retry that hit oxred's deadline keeps the
+// whole run's Deadline).
+func adoptRetry(res *runResult, k string, one runResult) {
+	if tr, ok := one.Tests[k]; ok {
+		res.Tests[k] = tr
+	}
+	res.mergeEvidence(one)
 }
 
 func uniq(s []string) []string {
@@ -736,47 +744,30 @@ func keysSorted(m map[string][]byte) []string {
 	return ks
 }
 
-// mutantFailKind is failKind for a mutant run: a go target whose run ended
-// at go's own -timeout (the package killed after its tests started) is a test
-// failure — a candidate kill — not a build error. The timeout panic names the
-// running test but carries no verdict, so the run lands as the goTimeoutMark
-// unit error (adapter_go.go); docs/limits.md already claims the kill.
-func (r *runner) mutantFailKind(tg *target, tr tres) outcome {
-	k := r.failKind(tg, tr)
-	if k == oError && tg.ad.name() == "go" && strings.Contains(tr.Msg, goTimeoutMark) {
-		return oFail
-	}
-	return k
+// resultKind is failKind over a target's result in res.
+func (r *runner) resultKind(tg *target, res runResult) outcome {
+	return r.failKind(tg, res.get(tg.key, tg.unit))
 }
 
-// mutantRuns is the candidate/confirm classification of one mutant run that
-// the single-unit mutants (mutantPass) and the line mutant pass share: a
-// target whose outcome under kind is a failure is a candidate kill; a target
-// that passed or skipped built. kind is failKind for mutantPass (a go package
-// timeout is a unit error: the tests the binary never started did not fail)
-// and mutantFailKind for the line mutant pass only (a hang is its kill). The
-// candidate kills are confirmed by one more run of the same variant (the
-// #confirm run). Returns that run's
-// result, the candidates and whether any target could run at all; a runner
-// error of the confirm run belongs to the caller (mutantPass returns it, the
-// line mutant pass reads a cancellation as a failure that did not repeat).
-func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*target, res runResult, kind func(*target, tres) outcome) (runResult, []*target, bool, error) {
+// mutantRuns is the candidate/confirm step of one mutant run that the
+// single-unit mutants (mutantPass) and the line mutant pass share: a target
+// whose outcome under kind is a failure is a candidate kill, confirmed by one
+// more run of the same variant (the #confirm run). kind is resultKind for
+// mutantPass and lineMutKind for the line mutant pass only (a hang ended by
+// go's own -timeout is its kill). Returns the confirm run's result and the
+// candidates; a runner error of the confirm run belongs to the caller.
+func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*target, res runResult, kind func(*target, runResult) outcome) (runResult, []*target, error) {
 	var cand []*target
-	ran := false
 	for _, tg := range ts {
-		switch kind(tg, res.get(tg.key, tg.unit)) {
-		case oFail:
+		if kind(tg, res) == oFail {
 			cand = append(cand, tg)
-			ran = true
-		case oPass, oSkip:
-			ran = true
 		}
 	}
 	if len(cand) == 0 {
-		return runResult{}, nil, ran, nil
+		return runResult{}, nil, nil
 	}
 	again, err := r.runVariant(ctx, t, variant{name: v.name + "#confirm", files: v.files, revert: v.revert}, r.unitsOf(cand), keysOf(cand))
-	return again, cand, ran, err
+	return again, cand, err
 }
 
 // mutantPass is the last rung. stubbed: the mutants stub the change's own new
@@ -797,7 +788,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			return err
 		}
 		mr := mutantReport{ID: m.id, File: m.file}
-		again, cand, _, err := r.mutantRuns(ctx, t, v, ts, res, r.failKind)
+		again, cand, err := r.mutantRuns(ctx, t, v, ts, res, r.resultKind)
 		if err != nil {
 			return err
 		}
