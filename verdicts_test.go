@@ -557,6 +557,36 @@ func TestParseGoEventsBuildVariantsSeparate(t *testing.T) {
 	}
 }
 
+// Mutation: replacing firstLines(relRunPaths(b.String(), runDir), 20) with b.String() in parseGoEvents makes this fail by assertion.
+func TestParseGoEventsBuildDetailIsClippedAndRunRelative(t *testing.T) {
+	runDir := filepath.Join(string(os.PathSeparator), "tmp", "oxred-run-fixture")
+	var events strings.Builder
+	for i := 0; i < 26; i++ {
+		fmt.Fprintf(&events, `{"ImportPath":"fx/dep","Action":"build-output","Output":"%s/wt/dep/dep.go:%d:1: error\n"}`+"\n", runDir, i)
+	}
+	events.WriteString(`{"ImportPath":"fx/dep","Action":"build-fail"}` + "\n")
+	events.WriteString(`{"Action":"fail","Package":"fx","FailedBuild":"fx/dep"}` + "\n")
+	pr := procResult{Stdout: []byte(events.String())}
+	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
+	parseGoEvents(pr, map[string]string{"fx": "."}, &res, runDir)
+	msg := res.UnitErr["."]
+	if strings.Contains(msg, runDir) {
+		t.Errorf("run dir left in compiler detail: %q", msg)
+	}
+	if lines := strings.Split(msg, "\n"); len(lines) > 21 {
+		t.Errorf("build detail has %d lines, want at most 21: %q", len(lines), msg)
+	}
+	if !strings.Contains(msg, "wt/dep/dep.go:0:1: error") {
+		t.Errorf("first compiler line missing: %q", msg)
+	}
+	if !strings.Contains(msg, "wt/dep/dep.go:19:1: error") {
+		t.Errorf("twentieth compiler line missing: %q", msg)
+	}
+	if strings.Contains(msg, "dep.go:20:1") {
+		t.Errorf("compiler detail runs past 20 lines: %q", msg)
+	}
+}
+
 func TestBuildDetailFirstLinesAndRunPaths(t *testing.T) {
 	run := filepath.Join(string(os.PathSeparator), "tmp", "oxred-run-fixture")
 	var b strings.Builder
