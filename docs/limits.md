@@ -95,4 +95,10 @@
   a changed continuation line of one statement falls outside the measurement.
 - A line mutant that makes a loop never end is killed by Go's own `-timeout`,
   not by an assertion: the run is a kill, but the evidence says only "this
-  change made the test hang".
+  change made the test hang". Each mutant run (and its confirmation run)
+  carries its own `go test -timeout` instead of the `--timeout`-derived one:
+  `max(10 s, 4 x the head run's measured wall time)`, capped at `--timeout`
+  minus the 20 s process-kill grace, so a hung mutant ends at go's timeout in
+  seconds and never burns the whole budget. The head run's wall time is the
+  slower of the two head runs; the constants are `lineMutTimeoutFloor` and
+  `lineMutTimeoutFactor` in linemutants.go.

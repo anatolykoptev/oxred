@@ -37,6 +37,10 @@ type runCtx struct {
 	head, base, mb string
 	bl             *blobs
 	iso            *isolation
+	// mutTimeout: the go test -timeout of the line mutant pass's mutant runs,
+	// scaled from the measured head run (runLineMutants); 0 = the --timeout
+	// default. The process-group kill of those runs gets runGrace on top.
+	mutTimeout time.Duration
 }
 
 func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }
@@ -57,12 +61,25 @@ func (rc *runCtx) python() string {
 	}
 	return "python3"
 }
-func (rc *runCtx) goTimeout() string {
-	t := rc.opt.timeout - 20*time.Second
-	if t < 10*time.Second {
+
+// runGrace is the headroom between a go test -timeout and the process-group
+// kill of the same command: go's own timeout fires first, so a hung run ends
+// on its panic text (which the adapter turns into a kill for mutants) instead
+// of on the kill.
+const runGrace = 20 * time.Second
+
+// goTimeoutMin is the smallest --timeout-derived go test -timeout.
+const goTimeoutMin = 10 * time.Second
+
+func (rc *runCtx) goTimeout() time.Duration {
+	if rc.mutTimeout > 0 {
+		return rc.mutTimeout
+	}
+	t := rc.opt.timeout - runGrace
+	if t < goTimeoutMin {
 		t = rc.opt.timeout
 	}
-	return t.String()
+	return t
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -230,6 +247,9 @@ type runner struct {
 	hoKeys  map[adapter][]string
 	shape   shapeOracle       // what the change introduced, for API-shape failures
 	baseCfg map[string][]byte // runner config at the merge-base, for revert variants
+	// headRun: the measured wall time of the head runs, the scale of the line
+	// mutant pass's per-mutant-run timeout (docs/limits.md).
+	headRun time.Duration
 	// unidentified: tests the runner reports that the diff parse did not find;
 	// unsupportedTests: changed test files in languages without an adapter.
 	unidentified, unsupportedTests []string

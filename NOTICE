@@ -2,9 +2,9 @@ oxred
 
 Copyright (c) 2026 oxred contributors
 
-Portions derived from go-mutants, MIT OR Apache-2.0, Copyright (c) 2026 go-mutants
-contributors, commit e7e4105e82f9: the comparison, condition-negation,
+Portions of the line mutant pass are ported from go-mutants, Copyright (c)
+2026 go-mutants contributors, commit e7e4105e82f9, and that code is used
+under the Apache License 2.0: the comparison, condition-negation,
 return-replacement and statement-deletion operator tables and their emit rules
-ported into linemutants.go for the review-only line mutant pass, and see
-docs/limits.md for what is deliberately left out of that port. oxred itself is
-licensed under Apache-2.0; see LICENSE.
+in linemutants.go, and see docs/limits.md for what is deliberately left out of
+that port. oxred itself is licensed under Apache-2.0; see LICENSE.

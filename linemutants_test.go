@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // lineMutSrc with 1-based line numbers:
@@ -367,5 +368,107 @@ func TestLineMutantsOff(t *testing.T) {
 		if fi.Detector == "surviving_mutant" {
 			t.Errorf("unexpected surviving_mutant under --no-line-mutants: %+v", fi)
 		}
+	}
+}
+
+// sumBase/sumHead: the changed lines are the counted loop and its counter —
+// the delete-incdec mutant turns the loop into a hang (docs/limits.md).
+const sumBase = "package fx\n\nfunc Sum(n int) int {\n\ttotal := 0\n\tfor idx := 0; idx <= n; idx++ {\n\t\ttotal += idx\n\t}\n\treturn total\n}\n"
+
+const sumHead = "package fx\n\nfunc Sum(n int) int {\n\ts := 0\n\tfor i := 0; i < n; i++ {\n\t\ts += i\n\t}\n\treturn s\n}\n"
+
+// The delete-incdec mutant of a counted loop hangs: go's own -timeout ends
+// the mutant run and the timeout is a kill, not a build error; the run's own
+// scaled timeout (lineMutRunTimeout) keeps the whole run far below --timeout
+// instead of burning it. Mutation: classify the timeout as not built again,
+// or drop the mutant-run timeout, and this fails by assertion.
+func TestLineMutantsHangKilled(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   sumBase,
+	}, map[string]string{
+		"m.go":      sumHead,
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestSum(t *testing.T) {\n\tif Sum(4) != 6 { t.Fatal(\"bad sum\") }\n}\n",
+	})
+	start := time.Now()
+	r := f.run("--timeout", "90s")
+	elapsed := time.Since(start)
+	expect(t, r, "RED", map[string]string{"TestSum": vRed})
+	if r.LineMutants == nil {
+		t.Fatal("no line_mutants report")
+	}
+	// 4 mutants: negate-loop-condition, lt-to-le, delete-incdec on the loop
+	// line, return-zero-numeric on the return. The three assertion kills are
+	// fast; the hang costs its mutant timeout twice (run + confirm), never
+	// the --timeout, and is killed: not one mutant is not_built or survived.
+	lm := *r.LineMutants
+	if lm.Generated != 4 || lm.Tried != 4 || lm.Killed != 4 || lm.Survived != 0 || lm.NotBuilt != 0 {
+		t.Errorf("line mutants %+v, want generated 4, tried 4, killed 4, survived 0, not_built 0", lm)
+	}
+	var sawTimeout bool
+	for _, run := range r.Runs {
+		for _, e := range run.UnitErrs {
+			if strings.Contains(e, goTimeoutMark) {
+				sawTimeout = true
+			}
+		}
+	}
+	if !sawTimeout {
+		t.Errorf("no mutant run ended on the go test timeout: %+v", r.Runs)
+	}
+	if elapsed >= 45*time.Second {
+		t.Errorf("run took %v, want far below the 90s --timeout", elapsed)
+	}
+}
+
+// The line mutant pass runs only go targets: vitest/pytest targets would run
+// unchanged (the operators edit Go source) and vouch for nothing.
+// Mutation: keep every head-passing target in lineMutants and this fails by
+// assertion.
+func TestLineMutantsGoOnlyTargets(t *testing.T) {
+	ts := []*target{
+		{ad: goAdapter{}, key: "pkg:TestA"},
+		{ad: vitestAdapter{}, key: "pkg:spec"},
+		{ad: pytestAdapter{}, key: "pkg:test_c"},
+		{ad: goAdapter{}, key: "pkg:TestB"},
+	}
+	got := goTestTargets(ts)
+	if len(got) != 2 || got[0].key != "pkg:TestA" || got[1].key != "pkg:TestB" {
+		t.Errorf("goTestTargets kept %+v, want only the two go targets", got)
+	}
+}
+
+// A changed Go file in a second package that does not parse at head has no
+// mutation site: the pass still runs for the parseable package and the
+// tried note counts the skipped file.
+// Mutation: drop the unreadable count from the note and this fails by
+// assertion.
+func TestLineMutantsUnreadableNote(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":   goMod,
+		"fx/m.go":  isBigBase,
+		"bad/b.go": "package bad\n\nfunc B(x int) bool { return x > 10 }\n",
+	}, map[string]string{
+		"fx/m.go":      isBigHead,
+		"fx/m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestIsBigAbove(t *testing.T) {\n\tif !IsBig(20) { t.Fatal(\"big\") }\n}\n",
+		"bad/b.go":     "package bad\n\nfunc B(x int) bool { return x > \n",
+	})
+	r := f.run()
+	expect(t, r, "RED", map[string]string{"TestIsBigAbove": vRed})
+	if r.LineMutants == nil {
+		t.Fatal("no line_mutants report")
+	}
+	lm := *r.LineMutants
+	if lm.Generated != 3 || lm.Tried != 3 || lm.Killed != 1 || lm.Survived != 2 || lm.NotBuilt != 0 {
+		t.Errorf("line mutants %+v, want generated 3, tried 3, killed 1, survived 2, not_built 0", lm)
+	}
+	var noted string
+	for _, tr := range r.Tried {
+		if tr.Variant == "line_mutants" {
+			noted = tr.Result
+		}
+	}
+	if !strings.Contains(noted, "1 changed Go files skipped: unreadable/unparsable") {
+		t.Errorf("line_mutants note lacks the unreadable count: %q", noted)
 	}
 }

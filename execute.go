@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Per-test verdicts.
@@ -482,7 +483,9 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 	for p, c := range r.holdout {
 		hov.files[p] = c
 	}
+	hA := time.Now()
 	headA, err := r.runVariant(ctx, t, hov, units, nil)
+	r.headRun = max(r.headRun, time.Since(hA))
 	if err != nil {
 		return err
 	}
@@ -520,7 +523,9 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 			onlyB[a] = append(onlyB[a], k)
 		}
 	}
+	hB := time.Now()
 	headB, err := r.runVariant(ctx, t, hov, units, onlyB)
+	r.headRun = max(r.headRun, time.Since(hB))
 	if err != nil {
 		return err
 	}
@@ -730,6 +735,46 @@ func keysSorted(m map[string][]byte) []string {
 	return ks
 }
 
+// mutantFailKind is failKind for a mutant run: a go target whose run ended
+// at go's own -timeout (the package killed after its tests started) is a test
+// failure — a candidate kill — not a build error. The timeout panic names the
+// running test but carries no verdict, so the run lands as the goTimeoutMark
+// unit error (adapter_go.go); docs/limits.md already claims the kill.
+func (r *runner) mutantFailKind(tg *target, tr tres) outcome {
+	k := r.failKind(tg, tr)
+	if k == oError && tg.ad.name() == "go" && strings.Contains(tr.Msg, goTimeoutMark) {
+		return oFail
+	}
+	return k
+}
+
+// mutantRuns is the candidate/confirm classification of one mutant run that
+// the single-unit mutants (mutantPass) and the line mutant pass share: a
+// target that failed (or timed out, mutantFailKind) is a candidate kill; a
+// target that passed or skipped built. The candidate kills are confirmed by
+// one more run of the same variant (the #confirm run). Returns that run's
+// result, the candidates and whether any target could run at all; a runner
+// error of the confirm run belongs to the caller (mutantPass returns it, the
+// line mutant pass reads a cancellation as a failure that did not repeat).
+func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*target, res runResult) (runResult, []*target, bool, error) {
+	var cand []*target
+	ran := false
+	for _, tg := range ts {
+		switch r.mutantFailKind(tg, res.get(tg.key, tg.unit)) {
+		case oFail:
+			cand = append(cand, tg)
+			ran = true
+		case oPass, oSkip:
+			ran = true
+		}
+	}
+	if len(cand) == 0 {
+		return runResult{}, nil, ran, nil
+	}
+	again, err := r.runVariant(ctx, t, variant{name: v.name + "#confirm", files: v.files, revert: v.revert}, r.unitsOf(cand), keysOf(cand))
+	return again, cand, ran, err
+}
+
 // mutantPass is the last rung. stubbed: the mutants stub the change's own new
 // functions, so a pass is evidence the test does not check them (NOT_RED);
 // otherwise they are single-unit reverts of changed code that may not be on
@@ -748,12 +793,13 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			return err
 		}
 		mr := mutantReport{ID: m.id, File: m.file}
-		var cand []*target
+		again, cand, _, err := r.mutantRuns(ctx, t, v, ts, res)
+		if err != nil {
+			return err
+		}
 		for _, tg := range ts {
-			g := res.get(tg.key, tg.unit)
-			switch r.failKind(tg, g) {
+			switch r.mutantFailKind(tg, res.get(tg.key, tg.unit)) {
 			case oFail:
-				cand = append(cand, tg)
 				mr.Compiled = true
 			case oPass, oSkip:
 				mr.Compiled = true
@@ -761,16 +807,10 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 				survived[tg.key] = true
 			}
 		}
-		if len(cand) > 0 {
-			again, err := r.runVariant(ctx, t, variant{name: v.name + "#confirm", files: v.files, revert: v.revert}, r.unitsOf(cand), keysOf(cand))
-			if err != nil {
-				return err
-			}
-			for _, tg := range cand {
-				if r.failKind(tg, again.get(tg.key, tg.unit)) == oFail {
-					killed[tg.key] = append(killed[tg.key], m.id)
-					mr.Killed = append(mr.Killed, tg.key)
-				}
+		for _, tg := range cand {
+			if r.mutantFailKind(tg, again.get(tg.key, tg.unit)) == oFail {
+				killed[tg.key] = append(killed[tg.key], m.id)
+				mr.Killed = append(mr.Killed, tg.key)
 			}
 		}
 		r.rep.Mutants = append(r.rep.Mutants, mr)

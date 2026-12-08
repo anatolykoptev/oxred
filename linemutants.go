@@ -10,7 +10,7 @@ package main
 // --fail-on surviving_mutant. It sits beside, not inside, the single-unit
 // mutants rung of the revert ladder (the `mutants` JSON array).
 //
-// Portions derived from go-mutants, MIT OR Apache-2.0, Copyright (c) 2026
+// Portions derived from go-mutants, Apache-2.0, Copyright (c) 2026
 // go-mutants contributors, commit e7e4105e82f9: the comparison,
 // condition-negation, return-replacement and statement-deletion operator
 // tables, their emit rules and the skip regions below (see NOTICE and
@@ -519,13 +519,13 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 		r.lineMutantsNote("off: --no-line-mutants")
 		return nil
 	}
-	ts := r.headPassing()
+	ts := goTestTargets(r.headPassing())
 	if len(ts) == 0 {
-		r.lineMutantsNote("skipped: no diff-derived test passed at head")
+		r.lineMutantsNote("skipped: no diff-derived go test passed at head: the line operators edit Go source")
 		r.lineMutantDynamicNote()
 		return nil
 	}
-	ms, _ := r.lineMutantSites(ctx)
+	ms, unreadable := r.lineMutantSites(ctx)
 	if len(ms) == 0 {
 		r.lineMutantsNote("skipped: no mutation site on the changed Go production lines")
 		r.lineMutantDynamicNote()
@@ -544,6 +544,9 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 	}
 	if tally.unconfirmed > 0 {
 		res += fmt.Sprintf(", %d failures that did not repeat counted as survived", tally.unconfirmed)
+	}
+	if unreadable > 0 {
+		res += fmt.Sprintf(", %d changed Go files skipped: unreadable/unparsable", unreadable)
 	}
 	r.lineMutantsNote(res)
 	r.lineMutantDynamicNote()
@@ -577,11 +580,23 @@ func (r *runner) lineMutantDynamicNote() {
 	}
 }
 
+// goTestTargets keeps the go-adapter targets: the ported line operators edit
+// Go source, so only go tests can kill a line mutant; a vitest/pytest target
+// would run unchanged and vouch for nothing.
+func goTestTargets(ts []*target) []*target {
+	var out []*target
+	for _, tg := range ts {
+		if tg.ad.name() == "go" {
+			out = append(out, tg)
+		}
+	}
+	return out
+}
+
 // lineMutantSites: the mutants of every changed Go production file, in the
-// diff's file order. A file whose diff cannot be read has no trusted line set
-// and is left out; the failures are counted, as coverage.go counts its
-// diffFailures — the tried-note format has no slot for them, so the caller
-// drops the count.
+// diff's file order. A file whose diff cannot be read or whose head source
+// does not parse has no trusted mutation site and is counted as unreadable
+// for the tried note (coverage.go counts its diffFailures the same way).
 func (r *runner) lineMutantSites(ctx context.Context) ([]lineMutant, int) {
 	var out []lineMutant
 	unreadable := 0
@@ -604,6 +619,7 @@ func (r *runner) lineMutantSites(ctx context.Context) ([]lineMutant, int) {
 		}
 		ms, err := goLineMutants(filepath.Join(r.rc.wt, p), src, changed)
 		if err != nil {
+			unreadable++
 			continue
 		}
 		for i := range ms {
@@ -614,10 +630,24 @@ func (r *runner) lineMutantSites(ctx context.Context) ([]lineMutant, int) {
 	return out, unreadable
 }
 
+// runLineMutants runs the mutants against the head-passing go targets: one
+// run per mutant, a confirmation run per candidate kill (classifyLineMutant),
+// counted into the tally. The mutant runs carry their own timeout for the
+// whole pass (set in the body); a budget stop or a cancellation keeps the
+// partial counts.
 func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms []lineMutant) (lineMutTally, error) {
 	var tl lineMutTally
 	tl.generated = len(ms)
 	units, only := r.unitsOf(ts), keysOf(ts)
+	// Every mutant run (and its #confirm run) gets its own go test -timeout,
+	// scaled from the head run's measured wall time, not --timeout: a hung
+	// mutant ends at go's own timeout — a kill — instead of burning the whole
+	// budget (docs/limits.md). The process-group kill waits runGrace behind
+	// it (isolate.go). revert: false: the mutant edits head's source only and
+	// head's runner config is the one the diff-derived tests passed at head
+	// with; the merge-base config is a revert variant's concern.
+	r.rc.mutTimeout = r.lineMutRunTimeout()
+	defer func() { r.rc.mutTimeout = 0 }()
 	start := time.Now()
 	for _, i := range sampleIdx(len(ms), r.rc.opt.maxMutants) {
 		if ctx.Err() != nil {
@@ -629,7 +659,7 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 		}
 		m := ms[i]
 		id := lineMutVariant(m)
-		res, err := r.runVariant(ctx, t, variant{name: id, files: map[string][]byte{m.File: m.Content}, revert: true}, units, only)
+		res, err := r.runVariant(ctx, t, variant{name: id, files: map[string][]byte{m.File: m.Content}, revert: false}, units, only)
 		if err != nil {
 			if ctx.Err() != nil {
 				break // cancelled: keep the partial counts
@@ -663,41 +693,54 @@ const (
 	lineMutNotBuilt
 )
 
-// classifyLineMutant is mutantPass's classification of one mutant run: a
-// target that failed is a candidate kill, confirmed by one more run of the
-// same variant; a mutant no test kills survives; a mutant every target could
-// not run did not build. A Go -timeout failure is a test failure, so a kill.
-// The second result counts the failures of a survived mutant that did not
-// repeat; a cancelled confirmation counts as a failure that did not repeat,
-// any other runner error is an ERROR like anywhere else.
+const (
+	// lineMutTimeoutFloor is the smallest go test -timeout of one mutant run:
+	// below this even a fast head run gets the floor, so a hung mutant is
+	// killed by go's own timeout instead of ending on the process kill.
+	lineMutTimeoutFloor = 10 * time.Second
+	// lineMutTimeoutFactor scales the mutant run's go test -timeout from the
+	// head run's measured wall time, so a legitimately slow test still
+	// finishes under a mutant.
+	lineMutTimeoutFactor = 4
+)
+
+// lineMutRunTimeout is one mutant run's go test -timeout:
+// max(lineMutTimeoutFloor, lineMutTimeoutFactor x the head run's measured
+// wall time), capped at --timeout minus the process-kill grace so --timeout
+// still bounds a single run. docs/limits.md.
+func (r *runner) lineMutRunTimeout() time.Duration {
+	t := max(lineMutTimeoutFloor, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
+	if c := r.rc.opt.timeout - runGrace; c > 0 && c < t {
+		return c
+	}
+	return t
+}
+
+// classifyLineMutant classifies one mutant run through the shared
+// candidate/confirm pass (mutantRuns): a target that failed is a candidate
+// kill, confirmed by one more run of the same variant; a go test timeout is a
+// kill like any failure (mutantFailKind); a mutant no test kills survives; a
+// mutant every target could not run did not build. The runs go with the
+// variant's revert flag (false here: head's config). The second result counts
+// the failures of a survived mutant that did not repeat; a cancelled
+// confirmation counts as a failure that did not repeat, any other runner
+// error is an ERROR like anywhere else.
 func (r *runner) classifyLineMutant(ctx context.Context, t *tree, id string, m lineMutant, ts []*target, res runResult) (lineMutResult, int, error) {
-	var cand []*target
-	built := false
-	for _, tg := range ts {
-		switch r.failKind(tg, res.get(tg.key, tg.unit)) {
-		case oFail:
-			cand = append(cand, tg)
-			built = true
-		case oPass, oSkip:
-			built = true
-		}
-	}
-	if !built {
-		return lineMutNotBuilt, 0, nil
-	}
-	if len(cand) == 0 {
-		return lineMutSurvived, 0, nil
-	}
-	again, err := r.runVariant(ctx, t, variant{name: id + "#confirm", files: map[string][]byte{m.File: m.Content}, revert: true},
-		r.unitsOf(cand), keysOf(cand))
+	again, cand, ran, err := r.mutantRuns(ctx, t, variant{name: id, files: map[string][]byte{m.File: m.Content}, revert: false}, ts, res)
 	if err != nil {
 		if ctx.Err() != nil {
 			return lineMutSurvived, len(cand), nil
 		}
 		return lineMutNotBuilt, 0, err
 	}
+	if !ran {
+		return lineMutNotBuilt, 0, nil
+	}
+	if len(cand) == 0 {
+		return lineMutSurvived, 0, nil
+	}
 	for _, tg := range cand {
-		if r.failKind(tg, again.get(tg.key, tg.unit)) == oFail {
+		if r.mutantFailKind(tg, again.get(tg.key, tg.unit)) == oFail {
 			return lineMutKilled, 0, nil
 		}
 	}

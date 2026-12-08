@@ -318,6 +318,13 @@ func (rc *runCtx) execReport(ctx context.Context, dir string, report bool, name 
 	if b := rc.iso.bins[name]; b != "" {
 		bin = b
 	}
+	// A mutant run of the line mutant pass carries its own timeout (see
+	// runCtx.mutTimeout): the process-group kill waits runGrace behind it so
+	// go's own -timeout ends the run first.
+	timeout := rc.opt.timeout
+	if rc.mutTimeout > 0 {
+		timeout = rc.mutTimeout + runGrace
+	}
 	if rc.iso.profile != "" {
 		rc.iso.mu.Lock()
 		prof, err := rc.iso.profileNow()
@@ -326,9 +333,9 @@ func (rc *runCtx) execReport(ctx context.Context, dir string, report bool, name 
 			return procResult{}, err
 		}
 		full := append(append([]string{"-f", prof}, rc.iso.params...), bin)
-		return runProcReport(ctx, dir, rc.iso.env, rc.opt.timeout, report, "sandbox-exec", append(full, args...)...)
+		return runProcReport(ctx, dir, rc.iso.env, timeout, report, "sandbox-exec", append(full, args...)...)
 	}
-	return runProcReport(ctx, dir, rc.iso.env, rc.opt.timeout, report, bin, args...)
+	return runProcReport(ctx, dir, rc.iso.env, timeout, report, bin, args...)
 }
 
 // goModDownload fetches every module the clone's go.mod files need, outside

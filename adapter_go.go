@@ -179,7 +179,7 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 	var cmds []string
 	for root, us := range byMod {
 		sort.Strings(us)
-		args := []string{"test", "-json", "-count=1", "-vet=off", "-timeout", rc.goTimeout()}
+		args := []string{"test", "-json", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String()}
 		if rc.opt.goTags != "" {
 			args = append(args, "-tags", rc.opt.goTags)
 		}
@@ -288,7 +288,7 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 			continue // no changed production package in this module
 		}
 		sort.Strings(ips)
-		args := []string{"test", "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout(),
+		args := []string{"test", "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String(),
 			"-coverpkg=" + strings.Join(ips, ",")}
 		if rc.opt.goTags != "" {
 			args = append(args, "-tags", rc.opt.goTags)
@@ -361,12 +361,48 @@ func relRunPaths(s, run string) string {
 	return s
 }
 
+// goTimeoutMark marks the unit error of a go test package that go killed at
+// its own -timeout: the panic names the running test but carries no test
+// verdict, so the package failure lands in UnitErr. A mutant run that ends on
+// it is a kill, not a build error (docs/limits.md).
+const goTimeoutMark = "go test timeout"
+
+// goTimeoutUnitErr is the goTimeoutMark unit error.
+const goTimeoutUnitErr = goTimeoutMark + ": test binary killed at its -timeout limit (test timed out)"
+
+// packageFailUnitErr is the unit error of a failed go test package, in the
+// order the causes exclude each other: the -timeout kill first (go killed the
+// binary at its own -timeout and the panic text carried no test verdict, so
+// the marker stands in for the missing one), then a build failure, then a
+// package that failed before any test ran. Empty when the failure needs no
+// unit error (some tests ran and reported).
+func packageFailUnitErr(e goEvent, u string, build, pkgOut map[string]*strings.Builder, timedOut, sawTest map[string]bool, runDir string) string {
+	switch {
+	case timedOut[u]:
+		return goTimeoutUnitErr
+	case e.FailedBuild != "":
+		msg := "build failed"
+		if b := build[e.FailedBuild]; b != nil && b.Len() > 0 {
+			msg += ":\n" + firstLines(relRunPaths(b.String(), runDir), 20)
+		}
+		return msg
+	case !sawTest[u]:
+		msg := "package failed before any test ran (TestMain/init/setup)"
+		if b := pkgOut[u]; b != nil {
+			msg += ": " + tail(b.String(), 20)
+		}
+		return msg
+	}
+	return ""
+}
+
 func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, runDir string) {
 	out := map[string]*strings.Builder{}   // test key -> output
 	build := map[string]*strings.Builder{} // import path -> build output
 	pkgOut := map[string]*strings.Builder{}
 	sawTest := map[string]bool{}
 	pkgDone := map[string]bool{}
+	timedOut := map[string]bool{} // package -> a "test timed out" panic passed through
 	unitOf := func(ip string) string {
 		ip = strings.SplitN(ip, " ", 2)[0]
 		return ipToUnit[ip]
@@ -394,6 +430,9 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 		if u == "" {
 			continue
 		}
+		if strings.Contains(e.Output, "test timed out") {
+			timedOut[u] = true
+		}
 		top := strings.SplitN(e.Test, "/", 2)[0]
 		switch {
 		case e.Test != "" && e.Action == "output":
@@ -412,18 +451,10 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 			res.Tests[key(u, top)] = tres{O: o, Msg: msg}
 		case e.Test == "" && (e.Action == "fail" || e.Action == "pass" || e.Action == "skip"):
 			pkgDone[u] = true
-			if e.Action == "fail" && e.FailedBuild != "" {
-				msg := "build failed"
-				if b := build[e.FailedBuild]; b != nil && b.Len() > 0 {
-					msg += ":\n" + firstLines(relRunPaths(b.String(), runDir), 20)
+			if e.Action == "fail" {
+				if msg := packageFailUnitErr(e, u, build, pkgOut, timedOut, sawTest, runDir); msg != "" {
+					res.UnitErr[u] = msg
 				}
-				res.UnitErr[u] = msg
-			} else if e.Action == "fail" && !sawTest[u] {
-				msg := "package failed before any test ran (TestMain/init/setup)"
-				if b := pkgOut[u]; b != nil {
-					msg += ": " + tail(b.String(), 20)
-				}
-				res.UnitErr[u] = msg
 			}
 		}
 	}
