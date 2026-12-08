@@ -750,17 +750,20 @@ func (r *runner) mutantFailKind(tg *target, tr tres) outcome {
 
 // mutantRuns is the candidate/confirm classification of one mutant run that
 // the single-unit mutants (mutantPass) and the line mutant pass share: a
-// target that failed (or timed out, mutantFailKind) is a candidate kill; a
-// target that passed or skipped built. The candidate kills are confirmed by
-// one more run of the same variant (the #confirm run). Returns that run's
+// target whose outcome under kind is a failure is a candidate kill; a target
+// that passed or skipped built. kind is failKind for mutantPass (a go package
+// timeout is a unit error: the tests the binary never started did not fail)
+// and mutantFailKind for the line mutant pass only (a hang is its kill). The
+// candidate kills are confirmed by one more run of the same variant (the
+// #confirm run). Returns that run's
 // result, the candidates and whether any target could run at all; a runner
 // error of the confirm run belongs to the caller (mutantPass returns it, the
 // line mutant pass reads a cancellation as a failure that did not repeat).
-func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*target, res runResult) (runResult, []*target, bool, error) {
+func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*target, res runResult, kind func(*target, tres) outcome) (runResult, []*target, bool, error) {
 	var cand []*target
 	ran := false
 	for _, tg := range ts {
-		switch r.mutantFailKind(tg, res.get(tg.key, tg.unit)) {
+		switch kind(tg, res.get(tg.key, tg.unit)) {
 		case oFail:
 			cand = append(cand, tg)
 			ran = true
@@ -793,12 +796,12 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			return err
 		}
 		mr := mutantReport{ID: m.id, File: m.file}
-		again, cand, _, err := r.mutantRuns(ctx, t, v, ts, res)
+		again, cand, _, err := r.mutantRuns(ctx, t, v, ts, res, r.failKind)
 		if err != nil {
 			return err
 		}
 		for _, tg := range ts {
-			switch r.mutantFailKind(tg, res.get(tg.key, tg.unit)) {
+			switch r.failKind(tg, res.get(tg.key, tg.unit)) {
 			case oFail:
 				mr.Compiled = true
 			case oPass, oSkip:
@@ -808,7 +811,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			}
 		}
 		for _, tg := range cand {
-			if r.mutantFailKind(tg, again.get(tg.key, tg.unit)) == oFail {
+			if r.failKind(tg, again.get(tg.key, tg.unit)) == oFail {
 				killed[tg.key] = append(killed[tg.key], m.id)
 				mr.Killed = append(mr.Killed, tg.key)
 			}

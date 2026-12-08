@@ -233,6 +233,42 @@ func TestGoStubPureAddition(t *testing.T) {
 	}
 }
 
+// A stubbed new function makes the first test hang, so go kills the test
+// binary at its -timeout before the second test ever starts. For the
+// single-unit mutants a go package timeout is a unit error, not a test
+// failure (the line mutant pass alone takes a hang as a kill): neither test
+// becomes RED off a run in which one of them never ran.
+// Mutation: classify mutantPass's runs with mutantFailKind instead of
+// failKind and this fails by assertion (both tests come out RED).
+func TestGoMutantTimeoutNotKill(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Old() int { return 1 }\n\nfunc Step() int { return 1 }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAStepLoop(t *testing.T) {\n\tn := 0\n\tfor i := 0; i < 3; i += Step() {\n\t\tn++\n\t}\n\tif n != 3 {\n\t\tt.Fatal(\"steps\")\n\t}\n}\n\nfunc TestBStepSign(t *testing.T) {\n\tif Step() < 0 {\n\t\tt.Fatal(\"negative\")\n\t}\n}\n",
+	})
+	// --timeout 31s: go's own -timeout is 11s, the process kill 31s, so the
+	// hung mutant run ends on go's timeout panic.
+	r := f.run("--timeout", "31s", "--no-line-mutants")
+	for _, tr := range r.Tests {
+		if tr.Verdict == vRed {
+			t.Errorf("%s is RED (%s: %s), want no verdict from a go package timeout", tr.Name, tr.Variant, tr.Reason)
+		}
+	}
+	var sawTimeout bool
+	for _, run := range r.Runs {
+		for _, e := range run.UnitErrs {
+			if strings.Contains(e, goTimeoutMark) {
+				sawTimeout = true
+			}
+		}
+	}
+	if !sawTimeout {
+		t.Errorf("no mutant run ended on the go test timeout: %+v", r.Runs)
+	}
+}
+
 func TestUnsupportedSwift(t *testing.T) {
 	f := newFixture(t, map[string]string{
 		"Sources/M/M.swift": "func abs(_ x: Int) -> Int { x }\n",

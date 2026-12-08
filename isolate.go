@@ -320,11 +320,8 @@ func (rc *runCtx) execReport(ctx context.Context, dir string, report bool, name 
 	}
 	// A mutant run of the line mutant pass carries its own timeout (see
 	// runCtx.mutTimeout): the process-group kill waits runGrace behind it so
-	// go's own -timeout ends the run first.
-	timeout := rc.opt.timeout
-	if rc.mutTimeout > 0 {
-		timeout = rc.mutTimeout + runGrace
-	}
+	// go's own -timeout ends the run first, within --timeout (procTimeout).
+	timeout := rc.procTimeout()
 	if rc.iso.profile != "" {
 		rc.iso.mu.Lock()
 		prof, err := rc.iso.profileNow()

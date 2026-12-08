@@ -693,27 +693,20 @@ const (
 	lineMutNotBuilt
 )
 
-const (
-	// lineMutTimeoutFloor is the smallest go test -timeout of one mutant run:
-	// below this even a fast head run gets the floor, so a hung mutant is
-	// killed by go's own timeout instead of ending on the process kill.
-	lineMutTimeoutFloor = 10 * time.Second
-	// lineMutTimeoutFactor scales the mutant run's go test -timeout from the
-	// head run's measured wall time, so a legitimately slow test still
-	// finishes under a mutant.
-	lineMutTimeoutFactor = 4
-)
+// lineMutTimeoutFactor scales the mutant run's go test -timeout from the
+// head run's measured wall time, so a legitimately slow test still finishes
+// under a mutant.
+const lineMutTimeoutFactor = 4
 
 // lineMutRunTimeout is one mutant run's go test -timeout:
-// max(lineMutTimeoutFloor, lineMutTimeoutFactor x the head run's measured
-// wall time), capped at --timeout minus the process-kill grace so --timeout
-// still bounds a single run. docs/limits.md.
+// max(goTimeoutMin, lineMutTimeoutFactor x the head run's measured wall
+// time), capped at goTimeoutCap, the bound every go test -timeout under
+// --timeout has. The cap wins over the floor, so the result is never above
+// --timeout and never zero or negative; the process-group kill of the run is
+// procTimeout, also within --timeout. docs/limits.md.
 func (r *runner) lineMutRunTimeout() time.Duration {
-	t := max(lineMutTimeoutFloor, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
-	if c := r.rc.opt.timeout - runGrace; c > 0 && c < t {
-		return c
-	}
-	return t
+	t := max(goTimeoutMin, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
+	return min(t, r.rc.goTimeoutCap())
 }
 
 // classifyLineMutant classifies one mutant run through the shared
@@ -726,7 +719,7 @@ func (r *runner) lineMutRunTimeout() time.Duration {
 // confirmation counts as a failure that did not repeat, any other runner
 // error is an ERROR like anywhere else.
 func (r *runner) classifyLineMutant(ctx context.Context, t *tree, id string, m lineMutant, ts []*target, res runResult) (lineMutResult, int, error) {
-	again, cand, ran, err := r.mutantRuns(ctx, t, variant{name: id, files: map[string][]byte{m.File: m.Content}, revert: false}, ts, res)
+	again, cand, ran, err := r.mutantRuns(ctx, t, variant{name: id, files: map[string][]byte{m.File: m.Content}, revert: false}, ts, res, r.mutantFailKind)
 	if err != nil {
 		if ctx.Err() != nil {
 			return lineMutSurvived, len(cand), nil

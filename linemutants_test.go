@@ -8,6 +8,7 @@ package main
 // the four ported families) measured on the same sources.
 
 import (
+	"context"
 	"go/parser"
 	"go/token"
 	"slices"
@@ -422,19 +423,36 @@ func TestLineMutantsHangKilled(t *testing.T) {
 }
 
 // The line mutant pass runs only go targets: vitest/pytest targets would run
-// unchanged (the operators edit Go source) and vouch for nothing.
-// Mutation: keep every head-passing target in lineMutants and this fails by
-// assertion.
+// unchanged (the operators edit Go source) and vouch for nothing. Only a
+// vitest and a pytest target passed at head (the go target failed there), so
+// the pass must skip for want of a go test instead of looking for mutation
+// sites. Mutation: replace goTestTargets(r.headPassing()) with
+// r.headPassing() in lineMutants and this fails by assertion.
 func TestLineMutantsGoOnlyTargets(t *testing.T) {
-	ts := []*target{
-		{ad: goAdapter{}, key: "pkg:TestA"},
-		{ad: vitestAdapter{}, key: "pkg:spec"},
-		{ad: pytestAdapter{}, key: "pkg:test_c"},
-		{ad: goAdapter{}, key: "pkg:TestB"},
+	passed := func() *testReport {
+		return &testReport{Head: []tres{{O: oPass}, {O: oPass}}}
 	}
-	got := goTestTargets(ts)
-	if len(got) != 2 || got[0].key != "pkg:TestA" || got[1].key != "pkg:TestB" {
-		t.Errorf("goTestTargets kept %+v, want only the two go targets", got)
+	failed := &testReport{Head: []tres{{O: oFail}, {O: oFail}}}
+	r := &runner{
+		rc:  &runCtx{opt: &options{maxMutants: 8, timeout: time.Minute}},
+		rep: &report{},
+		targets: []*target{
+			{ad: goAdapter{}, key: "pkg:TestA", tr: failed},
+			{ad: vitestAdapter{}, key: "pkg:spec", tr: passed()},
+			{ad: pytestAdapter{}, key: "pkg:test_c", tr: passed()},
+		},
+	}
+	if err := r.lineMutants(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+	var notes []string
+	for _, tr := range r.rep.Tried {
+		if tr.Variant == "line_mutants" {
+			notes = append(notes, tr.Result)
+		}
+	}
+	if len(notes) != 1 || !strings.Contains(notes[0], "no diff-derived go test passed at head") {
+		t.Errorf("line_mutants notes %q, want one skip for want of a passing go test", notes)
 	}
 }
 
@@ -470,5 +488,36 @@ func TestLineMutantsUnreadableNote(t *testing.T) {
 	}
 	if !strings.Contains(noted, "1 changed Go files skipped: unreadable/unparsable") {
 		t.Errorf("line_mutants note lacks the unreadable count: %q", noted)
+	}
+}
+
+// The mutant run's go test -timeout and its process-group kill stay within
+// --timeout for every budget, a small one included, and are never zero or
+// negative. Mutation: drop the goTimeoutCap cap from lineMutRunTimeout, or
+// the --timeout cap from procTimeout, and this fails by assertion.
+func TestLineMutRunTimeoutCap(t *testing.T) {
+	for _, c := range []struct {
+		timeout, head time.Duration
+		want          time.Duration
+	}{
+		{5 * time.Second, 0, 5 * time.Second},
+		{5 * time.Second, time.Minute, 5 * time.Second},
+		{25 * time.Second, 0, goTimeoutMin},
+		{25 * time.Second, time.Minute, 25 * time.Second},
+		{31 * time.Second, time.Minute, 11 * time.Second},
+		{90 * time.Second, 0, goTimeoutMin},
+		{90 * time.Second, 5 * time.Second, 20 * time.Second},
+		{90 * time.Second, time.Minute, 70 * time.Second},
+		{10 * time.Minute, time.Minute, 4 * time.Minute},
+	} {
+		r := &runner{rc: &runCtx{opt: &options{timeout: c.timeout}}, headRun: c.head}
+		got := r.lineMutRunTimeout()
+		if got != c.want || got <= 0 || got > c.timeout {
+			t.Errorf("--timeout %v, head %v: go timeout %v, want %v (in (0, --timeout])", c.timeout, c.head, got, c.want)
+		}
+		r.rc.mutTimeout = got
+		if k := r.rc.procTimeout(); k <= 0 || k > c.timeout || k < got {
+			t.Errorf("--timeout %v, head %v: kill at %v, want within [go timeout %v, --timeout]", c.timeout, c.head, k, got)
+		}
 	}
 }

@@ -98,7 +98,12 @@
   change made the test hang". Each mutant run (and its confirmation run)
   carries its own `go test -timeout` instead of the `--timeout`-derived one:
   `max(10 s, 4 x the head run's measured wall time)`, capped at `--timeout`
-  minus the 20 s process-kill grace, so a hung mutant ends at go's timeout in
-  seconds and never burns the whole budget. The head run's wall time is the
-  slower of the two head runs; the constants are `lineMutTimeoutFloor` and
-  `lineMutTimeoutFactor` in linemutants.go.
+  minus the 20 s process-kill grace (or at `--timeout` itself when that leaves
+  less than 10 s), so a hung mutant ends at go's timeout in seconds and never
+  burns the whole budget. The cap wins over the 10 s floor, and the run's
+  process-group kill (its go timeout plus the 20 s grace) is also capped at
+  `--timeout`: no mutant run outlasts `--timeout`. The head run's wall time is
+  the slower of the two head runs; the constants are `goTimeoutMin` (core.go)
+  and `lineMutTimeoutFactor` (linemutants.go). Under a `--timeout` below 30 s
+  the go timeout and the kill can coincide, so a hung mutant may end on the
+  kill and count as not built.
