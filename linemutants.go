@@ -499,13 +499,13 @@ func sampleIdx(n, cap int) []int {
 // ---- the pass ------------------------------------------------------------------
 
 // lineMutTally is the outcome of the pass. Generated is before the cap;
-// Tried is killed + survived + notBuilt; unconfirmed counts the failures that
+// Tried is killed + survived + notBuilt + inconclusive; unconfirmed counts the failures that
 // did not repeat and so counted as survived; stopped says the time budget
 // ended the pass early.
 type lineMutTally struct {
-	generated, tried, killed, survived, notBuilt, unconfirmed int
-	stopped                                                   bool
-	survivors                                                 []lineMutant
+	generated, tried, killed, survived, notBuilt, inconclusive, unconfirmed int
+	stopped                                                                 bool
+	survivors                                                               []lineMutant
 }
 
 // lineMutants runs the review-only pass. --max-mutants caps it separately from
@@ -525,6 +525,16 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 		r.lineMutantDynamicNote()
 		return nil
 	}
+	// --timeout is only the outer budget: it never shortens a mutant's go
+	// timer (a timeout shorter than the head-derived one would read a slow
+	// but correct test as a kill). A budget that cannot hold one mutant run
+	// skips the pass instead.
+	if timer := r.lineMutRunTimeout(); timer+runGrace > r.rc.opt.timeout {
+		r.lineMutantsNote(fmt.Sprintf("skipped, inconclusive: a mutant run needs --timeout >= %s (go timeout %s for a head run of %s, plus %s grace); --timeout is %s",
+			timer+runGrace, timer, r.headRun.Round(time.Millisecond), runGrace, r.rc.opt.timeout))
+		r.lineMutantDynamicNote()
+		return nil
+	}
 	ms, unreadable := r.lineMutantSites(ctx)
 	if len(ms) == 0 {
 		r.lineMutantsNote("skipped: no mutation site on the changed Go production lines" + unreadableNote(unreadable))
@@ -536,9 +546,9 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 		return err
 	}
 	r.rep.LineMutants = &lineMutantReport{Generated: tally.generated, Tried: tally.tried,
-		Killed: tally.killed, Survived: tally.survived, NotBuilt: tally.notBuilt}
-	res := fmt.Sprintf("%d generated, %d run (cap --max-mutants %d), %d killed, %d survived, %d did not build",
-		tally.generated, tally.tried, r.rc.opt.maxMutants, tally.killed, tally.survived, tally.notBuilt)
+		Killed: tally.killed, Survived: tally.survived, NotBuilt: tally.notBuilt, Inconclusive: tally.inconclusive}
+	res := fmt.Sprintf("%d generated, %d run (cap --max-mutants %d), %d killed, %d survived, %d did not build, %d inconclusive",
+		tally.generated, tally.tried, r.rc.opt.maxMutants, tally.killed, tally.survived, tally.notBuilt, tally.inconclusive)
 	if tally.stopped {
 		res += fmt.Sprintf(", stopped at the time budget after %d", tally.tried)
 	}
@@ -684,6 +694,8 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 			tl.killed++
 		case lineMutNotBuilt:
 			tl.notBuilt++
+		case lineMutInconclusive:
+			tl.inconclusive++
 		default:
 			tl.survived++
 			tl.survivors = append(tl.survivors, m)
@@ -698,6 +710,7 @@ const (
 	lineMutSurvived lineMutResult = iota
 	lineMutKilled
 	lineMutNotBuilt
+	lineMutInconclusive
 )
 
 // lineMutTimeoutFactor scales the mutant run's go test -timeout from the
@@ -707,30 +720,27 @@ const lineMutTimeoutFactor = 4
 
 // lineMutRunTimeout is one mutant run's go test -timeout:
 // max(goTimeoutMin, lineMutTimeoutFactor x the head run's measured wall
-// time), capped so go's timer fires before the run's termination deadline
-// (procTimeout), which starts earlier (before the test binary is built) and
-// never passes --timeout. The cap is --timeout minus runGrace, so the
-// deadline sits a full runGrace behind go's timer; when --timeout leaves no
-// room for runGrace it is half of --timeout. The cap wins over the floor:
-// the result is always positive and below --timeout. docs/limits.md.
+// time), derived from the head run only, like the baseline-scaled timeouts
+// of Stryker (timeoutFactor) and PIT (timeoutFactor + timeoutConstant).
+// --timeout never caps it: lineMutants skips the pass when the run's
+// termination deadline (procTimeout, this plus runGrace) does not fit in
+// --timeout. docs/limits.md.
 func (r *runner) lineMutRunTimeout() time.Duration {
-	t := max(goTimeoutMin, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
-	c := r.rc.opt.timeout - runGrace
-	if c <= 0 {
-		c = r.rc.opt.timeout / 2
-	}
-	return min(t, c)
+	return max(goTimeoutMin, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
 }
 
 // classifyLineMutant classifies one mutant run through the shared
 // candidate/confirm pass (mutantRuns): a target that failed is a candidate
-// kill, confirmed by one more run of the same variant; a go test timeout is a
-// kill like any failure (mutantFailKind); a mutant no test kills survives; a
-// mutant every target could not run did not build. The runs go with the
-// variant's revert flag (false here: head's config). The second result counts
-// the failures of a survived mutant that did not repeat; a cancelled
-// confirmation counts as a failure that did not repeat, any other runner
-// error is an ERROR like anywhere else.
+// kill, confirmed by one more run of the same variant; go's own -timeout is a
+// kill like any failure (mutantFailKind), since the go timer is never shorter
+// than the head-derived one. A run that hit oxred's termination deadline
+// (runResult.Deadline) and was not a confirmed kill is inconclusive, never a
+// kill and never not built. A mutant is not built only when every target's
+// package failed to compile (goBuildFailMark); targets that could not run
+// for another reason make it inconclusive. A mutant no test kills survives.
+// The second result counts the failures of a survived mutant that did not
+// repeat; a cancelled confirmation counts as a failure that did not repeat,
+// any other runner error is an ERROR like anywhere else.
 func (r *runner) classifyLineMutant(ctx context.Context, t *tree, id string, m lineMutant, ts []*target, res runResult) (lineMutResult, int, error) {
 	again, cand, ran, err := r.mutantRuns(ctx, t, variant{name: id, files: map[string][]byte{m.File: m.Content}, revert: false}, ts, res, r.mutantFailKind)
 	if err != nil {
@@ -739,18 +749,32 @@ func (r *runner) classifyLineMutant(ctx context.Context, t *tree, id string, m l
 		}
 		return lineMutNotBuilt, 0, err
 	}
-	if !ran {
-		return lineMutNotBuilt, 0, nil
-	}
-	if len(cand) == 0 {
-		return lineMutSurvived, 0, nil
-	}
 	for _, tg := range cand {
 		if r.mutantFailKind(tg, again.get(tg.key, tg.unit)) == oFail {
 			return lineMutKilled, 0, nil
 		}
 	}
-	return lineMutSurvived, len(cand), nil
+	switch {
+	case res.Deadline || again.Deadline:
+		return lineMutInconclusive, 0, nil
+	case len(cand) > 0:
+		return lineMutSurvived, len(cand), nil
+	case !ran && allBuildFailed(ts, res):
+		return lineMutNotBuilt, 0, nil
+	case !ran:
+		return lineMutInconclusive, 0, nil
+	}
+	return lineMutSurvived, 0, nil
+}
+
+// allBuildFailed: every target's package failed to compile.
+func allBuildFailed(ts []*target, res runResult) bool {
+	for _, tg := range ts {
+		if !strings.HasPrefix(res.get(tg.key, tg.unit).Msg, goBuildFailMark) {
+			return false
+		}
+	}
+	return len(ts) > 0
 }
 
 // lineMutVariant names the variant of one mutant run (the #confirm run of

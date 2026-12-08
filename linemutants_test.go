@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"slices"
@@ -491,41 +492,93 @@ func TestLineMutantsUnreadableNote(t *testing.T) {
 	}
 }
 
-// Across the --timeout band the mutant run's go test -timeout is positive
-// and fires before the run's termination deadline, which never passes
-// --timeout; when --timeout leaves room for runGrace the deadline sits a full
-// runGrace behind go's timer (the deadline's clock starts before the test
-// binary is built). Mutation: cap lineMutRunTimeout at goTimeoutCap-style
-// --timeout (go timer == deadline at --timeout 25s), drop its cap, or drop
-// the --timeout cap from procTimeout, and this fails by assertion.
-func TestLineMutRunTimeoutCap(t *testing.T) {
+// --timeout is only the outer budget. For every (--timeout, head run) pair
+// the pass either skips as inconclusive, naming the budget one mutant run
+// needs, or runs with a go timer of max(goTimeoutMin, 4 x head) whose
+// termination deadline (timer + runGrace) fits in --timeout.
+// Mutation: cap lineMutRunTimeout by --timeout again, or drop the budget
+// skip in lineMutants, and this fails by assertion.
+func TestLineMutantsTimerBudget(t *testing.T) {
+	const s = time.Second
 	for _, c := range []struct {
 		timeout, head time.Duration
-		want          time.Duration
+		skip          bool
 	}{
-		{5 * time.Second, 0, 2500 * time.Millisecond},
-		{5 * time.Second, time.Minute, 2500 * time.Millisecond},
-		{20 * time.Second, time.Minute, goTimeoutMin},
-		{25 * time.Second, 0, 5 * time.Second},
-		{25 * time.Second, 7 * time.Second, 5 * time.Second},
-		{31 * time.Second, 0, goTimeoutMin},
-		{60 * time.Second, 0, goTimeoutMin},
-		{60 * time.Second, 7 * time.Second, 28 * time.Second},
-		{60 * time.Second, time.Minute, 40 * time.Second},
-		{10 * time.Minute, time.Minute, 4 * time.Minute},
+		{5 * s, 0, true},
+		{10 * s, 6 * s, true},
+		{25 * s, 6250 * time.Millisecond, true},
+		{30 * s, 0, false},
+		{30 * s, 2500 * time.Millisecond, false},
+		{30 * s, 3 * s, true},
+		{60 * s, 6 * s, false},
+		{60 * s, 10 * s, false},
+		{60 * s, 10100 * time.Millisecond, true},
+		{10 * time.Minute, time.Minute, false},
 	} {
-		r := &runner{rc: &runCtx{opt: &options{timeout: c.timeout}}, headRun: c.head}
-		got := r.lineMutRunTimeout()
-		if got != c.want || got <= 0 {
-			t.Errorf("--timeout %v, head %v: go timeout %v, want %v", c.timeout, c.head, got, c.want)
+		passed := &testReport{Head: []tres{{O: oPass}, {O: oPass}}}
+		r := &runner{
+			rc:      &runCtx{opt: &options{maxMutants: 8, timeout: c.timeout}},
+			rep:     &report{},
+			targets: []*target{{ad: goAdapter{}, key: "pkg:TestA", tr: passed}},
+			headRun: c.head,
 		}
-		r.rc.mutTimeout = got
-		k := r.rc.procTimeout()
-		if k > c.timeout || k <= got {
-			t.Errorf("--timeout %v, head %v: deadline %v, want after go timeout %v and within --timeout", c.timeout, c.head, k, got)
+		if err := r.lineMutants(context.Background(), nil); err != nil {
+			t.Fatal(err)
 		}
-		if c.timeout > runGrace && k-got != runGrace {
-			t.Errorf("--timeout %v, head %v: deadline %v is %v behind go timeout %v, want runGrace %v", c.timeout, c.head, k, k-got, got, runGrace)
+		note := ""
+		for _, tr := range r.rep.Tried {
+			if tr.Variant == "line_mutants" {
+				note = tr.Result
+			}
+		}
+		timer := r.lineMutRunTimeout()
+		want := max(goTimeoutMin, 4*c.head)
+		if timer != want {
+			t.Errorf("--timeout %v, head %v: go timer %v, want %v (never shortened by --timeout)", c.timeout, c.head, timer, want)
+		}
+		if c.skip {
+			need := fmt.Sprintf("needs --timeout >= %s", want+runGrace)
+			if !strings.HasPrefix(note, "skipped, inconclusive") || !strings.Contains(note, need) {
+				t.Errorf("--timeout %v, head %v: note %q, want an inconclusive skip that %s", c.timeout, c.head, note, need)
+			}
+			continue
+		}
+		// no prod file: a pass that went on stops at the mutation sites
+		if !strings.HasPrefix(note, "skipped: no mutation site") {
+			t.Errorf("--timeout %v, head %v: note %q, want the pass to run", c.timeout, c.head, note)
+		}
+		r.rc.mutTimeout = timer
+		if k := r.rc.procTimeout(); k != timer+runGrace || k > c.timeout {
+			t.Errorf("--timeout %v, head %v: deadline %v, want go timer %v + %v within --timeout", c.timeout, c.head, k, timer, runGrace)
+		}
+	}
+}
+
+// A mutant run that hit oxred's termination deadline is inconclusive even
+// when another target passed in it, and a mutant is not built only when every
+// target's package failed to compile.
+// Mutation: drop the Deadline case from classifyLineMutant (the passing
+// target makes it survive), or count any run where no target could run as
+// not built, and this fails by assertion.
+func TestClassifyLineMutantOutcomes(t *testing.T) {
+	ta := &target{ad: goAdapter{}, key: "pkg:TestA", unit: "pkg"}
+	tb := &target{ad: goAdapter{}, key: "pkg2:TestB", unit: "pkg2"}
+	ts := []*target{ta, tb}
+	for _, c := range []struct {
+		name string
+		res  runResult
+		want lineMutResult
+	}{
+		{"deadline with a pass", runResult{Deadline: true, Tests: map[string]tres{"pkg:TestA": {O: oPass}}}, lineMutInconclusive},
+		{"deadline, nothing reported", runResult{Deadline: true}, lineMutInconclusive},
+		{"all compile errors", runResult{UnitErr: map[string]string{"pkg": goBuildFailMark + ":\nx.go:1: bad", "pkg2": goBuildFailMark}}, lineMutNotBuilt},
+		{"setup failure", runResult{UnitErr: map[string]string{"pkg": goBuildFailMark, "pkg2": "package failed before any test ran (TestMain/init/setup)"}}, lineMutInconclusive},
+		{"all pass", runResult{Tests: map[string]tres{"pkg:TestA": {O: oPass}, "pkg2:TestB": {O: oPass}}}, lineMutSurvived},
+	} {
+		r := &runner{rc: &runCtx{opt: &options{}}, rep: &report{}}
+		got, _, err := r.classifyLineMutant(context.Background(), nil, "m", lineMutant{}, ts, c.res)
+		if err != nil || got != c.want {
+			t.Errorf("%s: %v (err %v), want %v", c.name, got, err, c.want)
 		}
 	}
 }
@@ -552,5 +605,34 @@ func TestLineMutantsAllUnreadableNote(t *testing.T) {
 	}
 	if !strings.HasPrefix(noted, "skipped: no mutation site") || !strings.Contains(noted, "1 changed Go files skipped: unreadable/unparsable") {
 		t.Errorf("line_mutants note %q, want the no-site skip with the unreadable count", noted)
+	}
+}
+
+// The delete-incdec mutant of Sum hangs; after 2 s the test binary stops
+// itself (SIGSTOP), so go's own -timeout cannot fire and oxred's termination
+// deadline ends the run. TestSumZero passed earlier in that run, so the
+// mutant would read as survived without the deadline: it is inconclusive, not
+// a kill, not "did not build". The other three mutants fail fast; at head the
+// tests end in milliseconds and the stop never fires.
+// Mutation: drop runResult.Deadline in parseGoEvents or its case in
+// classifyLineMutant and this fails by assertion.
+func TestLineMutantsDeadlineInconclusive(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   sumBase,
+	}, map[string]string{
+		"m.go": sumHead,
+		"m_test.go": "package fx\n\nimport (\n\t\"os\"\n\t\"syscall\"\n\t\"testing\"\n\t\"time\"\n)\n\n" +
+			"func TestSumZero(t *testing.T) {\n\tif Sum(0) != 0 { t.Fatal(\"zero\") }\n}\n\n" +
+			"func TestSum(t *testing.T) {\n\ttm := time.AfterFunc(2*time.Second, func() { _ = syscall.Kill(os.Getpid(), syscall.SIGSTOP) })\n\tdefer tm.Stop()\n\tif Sum(4) != 6 { t.Fatal(\"bad sum\") }\n}\n",
+	})
+	// --timeout 120s: a 10 s go timer, a 30 s deadline, room for the pass.
+	r := f.run("--timeout", "120s")
+	if r.LineMutants == nil {
+		t.Fatalf("no line_mutants report: %+v", r.Tried)
+	}
+	lm := *r.LineMutants
+	if lm.Generated != 4 || lm.Tried != 4 || lm.Killed != 3 || lm.Inconclusive != 1 || lm.NotBuilt != 0 || lm.Survived != 0 {
+		t.Errorf("line mutants %+v, want generated 4, tried 4, killed 3, inconclusive 1, not_built 0, survived 0", lm)
 	}
 }

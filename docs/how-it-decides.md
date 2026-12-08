@@ -113,8 +113,11 @@ mutants and keeps what it measured.
 
 A target that fails on a mutant is a candidate kill, confirmed by one more run
 of the same variant before the mutant counts as killed — a mutant that no
-confirmed run kills survives, one no target could even run is `not_built`, and
-a failure that does not repeat counts as survived. Each survivor becomes one
+confirmed run kills survives, one whose every target failed to compile is
+`not_built`, one that hit oxred's termination deadline (or whose targets could
+not run for another reason) is `inconclusive`, and a failure that does not
+repeat counts as survived. Go's own `-timeout` on a mutant is a kill: that
+timer is never shorter than the head-derived one (docs/limits.md). Each survivor becomes one
 review-only `surviving_mutant` finding naming the operator, the original text
 and the replacement. An equivalent mutant survives by construction, so a
 survivor is a question for the reviewer, not a defect.

@@ -24,8 +24,9 @@
   single-unit mutants still stand in for the gate's narrower question.
 - A surviving line mutant is not proof of a weak test: an equivalent mutant
   (a boundary the change never reaches, a rewrite the runner cannot observe)
-  survives by construction, and a mutant that does not build is counted as
-  `not_built`, never as a kill.
+  survives by construction, a mutant that does not compile is counted as
+  `not_built`, and one whose run hit oxred's deadline, or whose tests could
+  not run for another reason, as `inconclusive`; neither is a kill.
 - Go is addressed per top-level test function (`-run ^(TestA|TestB)$`): a
   changed subtest makes its whole parent test the target. pytest parameters
   and Go subtests fold onto their declaration.
@@ -97,15 +98,17 @@
   not by an assertion: the run is a kill, but the evidence says only "this
   change made the test hang". Each mutant run (and its confirmation run)
   carries its own `go test -timeout` instead of the `--timeout`-derived one:
-  `max(10 s, 4 x the head run's measured wall time)`, capped at `--timeout`
-  minus the 20 s grace (at half of `--timeout` when `--timeout` is 20 s or
-  less), so a hung mutant ends at go's timeout in seconds and never burns the
-  whole budget. The cap wins over the 10 s floor. The run's termination
-  deadline (SIGTERM to the process group; SIGKILL follows up to 30 s later if
-  it is still alive) is its go timeout plus the 20 s grace, never past
-  `--timeout`, so go's timer always fires first. The deadline's clock starts
-  before the test binary is built: under a `--timeout` of 20 s or less, a
-  build slower than half of `--timeout` can still reach the deadline first,
-  and that mutant counts as not built. The head run's wall time is the slower
+  `max(10 s, 4 x the head run's measured wall time)`, derived from the head
+  run only, as Stryker (`timeoutFactor`) and PIT (`timeoutFactor`,
+  `timeoutConstant`) derive theirs from the baseline run. `--timeout` never
+  shortens it: a go timer below the head-derived one could read a slow but
+  correct test as a kill. `--timeout` is only the outer budget. A mutant
+  run's termination deadline (SIGTERM to the process group; SIGKILL follows
+  up to 30 s later if it is still alive) is its go timeout plus the 20 s
+  grace, and when that does not fit in `--timeout` the pass is skipped as
+  inconclusive with a note naming the `--timeout` it needs. A run ended by
+  that deadline rather than by go's timer (a build and startup slower than
+  the grace, a test binary that cannot be timed out) is `inconclusive`:
+  never a kill and never `not_built`. The head run's wall time is the slower
   of the two head runs; the constants are `goTimeoutMin` and `runGrace`
   (core.go) and `lineMutTimeoutFactor` (linemutants.go).

@@ -130,6 +130,7 @@ func merge(dst *runResult, src runResult) {
 	for k, v := range src.UnitErr {
 		dst.UnitErr[k] = v
 	}
+	dst.Deadline = dst.Deadline || src.Deadline
 }
 
 func uniq(s []string) []string {

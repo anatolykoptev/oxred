@@ -263,8 +263,8 @@ func writeHuman(out io.Writer, r *report) {
 		fmt.Fprintf(w, "  tried %s: %s\n", t.Variant, t.Result)
 	}
 	if r.LineMutants != nil {
-		fmt.Fprintf(w, "  line mutants: %d survived, %d killed, %d did not build (%d run)\n",
-			r.LineMutants.Survived, r.LineMutants.Killed, r.LineMutants.NotBuilt, r.LineMutants.Tried)
+		fmt.Fprintf(w, "  line mutants: %d survived, %d killed, %d did not build, %d inconclusive (%d run)\n",
+			r.LineMutants.Survived, r.LineMutants.Killed, r.LineMutants.NotBuilt, r.LineMutants.Inconclusive, r.LineMutants.Tried)
 	}
 	if r.Coverage != nil {
 		if r.Coverage.Supported {

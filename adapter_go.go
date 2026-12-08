@@ -367,6 +367,10 @@ func relRunPaths(s, run string) string {
 // it is a kill, not a build error (docs/limits.md).
 const goTimeoutMark = "go test timeout"
 
+// goBuildFailMark starts the unit error of a go test package that did not
+// compile: the line mutant pass counts a mutant as not built only on it.
+const goBuildFailMark = "build failed"
+
 // goTimeoutUnitErr is the goTimeoutMark unit error.
 const goTimeoutUnitErr = goTimeoutMark + ": test binary killed at its -timeout limit (test timed out)"
 
@@ -381,7 +385,7 @@ func packageFailUnitErr(e goEvent, u string, build, pkgOut map[string]*strings.B
 	case timedOut[u]:
 		return goTimeoutUnitErr
 	case e.FailedBuild != "":
-		msg := "build failed"
+		msg := goBuildFailMark
 		if b := build[e.FailedBuild]; b != nil && b.Len() > 0 {
 			msg += ":\n" + firstLines(relRunPaths(b.String(), runDir), 20)
 		}
@@ -414,6 +418,9 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 		if m[k].Len() < 64<<10 {
 			m[k].WriteString(s)
 		}
+	}
+	if pr.TimedOut {
+		res.Deadline = true
 	}
 	sc := bufio.NewScanner(bytes.NewReader(pr.Stdout))
 	sc.Buffer(make([]byte, 1<<20), 16<<20)

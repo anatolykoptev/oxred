@@ -35,6 +35,10 @@ type runResult struct {
 	Tests   map[string]tres
 	UnitErr map[string]string // unit -> build/collection/setup error
 	Cmd     string
+	// Deadline: a command of the run was ended by oxred's own termination
+	// deadline (procResult.TimedOut), not by the runner: what it did not
+	// report is unknown, neither a failure nor a build error.
+	Deadline bool
 }
 
 func (r runResult) get(key, unit string) tres {

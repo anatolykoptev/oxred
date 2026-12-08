@@ -84,11 +84,11 @@ func (rc *runCtx) goTimeout() time.Duration {
 
 // procTimeout is the termination deadline (SIGTERM to the process group,
 // SIGKILL up to killGrace later) of one test command: --timeout, or for a
-// line mutant run its own go test -timeout plus runGrace, never more than
-// --timeout. lineMutRunTimeout keeps that go timeout below this deadline.
+// line mutant run its own go test -timeout plus runGrace. The line mutant
+// pass runs only when that fits in --timeout (lineMutants).
 func (rc *runCtx) procTimeout() time.Duration {
 	if rc.mutTimeout > 0 {
-		return min(rc.mutTimeout+runGrace, rc.opt.timeout)
+		return rc.mutTimeout + runGrace
 	}
 	return rc.opt.timeout
 }
@@ -170,6 +170,9 @@ type lineMutantReport struct {
 	Killed    int `json:"killed"`
 	Survived  int `json:"survived"`
 	NotBuilt  int `json:"not_built"`
+	// Inconclusive: mutant runs that hit oxred's termination deadline, or
+	// whose targets could not run for a reason other than a compile error.
+	Inconclusive int `json:"inconclusive"`
 }
 
 // coverageReport is the review-only coverage step: Supported when at least
