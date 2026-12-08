@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Per-test verdicts.
@@ -99,9 +100,7 @@ func (r *runner) runVariant(ctx context.Context, t *tree, v variant, units map[a
 				if err != nil {
 					return res, err
 				}
-				if tr, ok := one.Tests[k]; ok {
-					res.Tests[k] = tr
-				}
+				adoptRetry(&res, k, one)
 			}
 		}
 	}
@@ -129,6 +128,17 @@ func merge(dst *runResult, src runResult) {
 	for k, v := range src.UnitErr {
 		dst.UnitErr[k] = v
 	}
+	dst.mergeEvidence(src)
+}
+
+// adoptRetry takes the isolated retry of the missing target k into res: its
+// verdict, and its typed evidence (a retry that hit oxred's deadline keeps the
+// whole run's Deadline).
+func adoptRetry(res *runResult, k string, one runResult) {
+	if tr, ok := one.Tests[k]; ok {
+		res.Tests[k] = tr
+	}
+	res.mergeEvidence(one)
 }
 
 func uniq(s []string) []string {
@@ -482,7 +492,9 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 	for p, c := range r.holdout {
 		hov.files[p] = c
 	}
+	hA := time.Now()
 	headA, err := r.runVariant(ctx, t, hov, units, nil)
+	r.headRun = max(r.headRun, time.Since(hA))
 	if err != nil {
 		return err
 	}
@@ -520,7 +532,9 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 			onlyB[a] = append(onlyB[a], k)
 		}
 	}
+	hB := time.Now()
 	headB, err := r.runVariant(ctx, t, hov, units, onlyB)
+	r.headRun = max(r.headRun, time.Since(hB))
 	if err != nil {
 		return err
 	}
@@ -730,6 +744,32 @@ func keysSorted(m map[string][]byte) []string {
 	return ks
 }
 
+// resultKind is failKind over a target's result in res.
+func (r *runner) resultKind(tg *target, res runResult) outcome {
+	return r.failKind(tg, res.get(tg.key, tg.unit))
+}
+
+// mutantRuns is the candidate/confirm step of one mutant run that the
+// single-unit mutants (mutantPass) and the line mutant pass share: a target
+// whose outcome under kind is a failure is a candidate kill, confirmed by one
+// more run of the same variant (the #confirm run). kind is resultKind for
+// mutantPass and lineMutKind for the line mutant pass only (a hang ended by
+// go's own -timeout is its kill). Returns the confirm run's result and the
+// candidates; a runner error of the confirm run belongs to the caller.
+func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*target, res runResult, kind func(*target, runResult) outcome) (runResult, []*target, error) {
+	var cand []*target
+	for _, tg := range ts {
+		if kind(tg, res) == oFail {
+			cand = append(cand, tg)
+		}
+	}
+	if len(cand) == 0 {
+		return runResult{}, nil, nil
+	}
+	again, err := r.runVariant(ctx, t, variant{name: v.name + "#confirm", files: v.files, revert: v.revert}, r.unitsOf(cand), keysOf(cand))
+	return again, cand, err
+}
+
 // mutantPass is the last rung. stubbed: the mutants stub the change's own new
 // functions, so a pass is evidence the test does not check them (NOT_RED);
 // otherwise they are single-unit reverts of changed code that may not be on
@@ -748,12 +788,13 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			return err
 		}
 		mr := mutantReport{ID: m.id, File: m.file}
-		var cand []*target
+		again, cand, err := r.mutantRuns(ctx, t, v, ts, res, r.resultKind)
+		if err != nil {
+			return err
+		}
 		for _, tg := range ts {
-			g := res.get(tg.key, tg.unit)
-			switch r.failKind(tg, g) {
+			switch r.failKind(tg, res.get(tg.key, tg.unit)) {
 			case oFail:
-				cand = append(cand, tg)
 				mr.Compiled = true
 			case oPass, oSkip:
 				mr.Compiled = true
@@ -761,16 +802,10 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 				survived[tg.key] = true
 			}
 		}
-		if len(cand) > 0 {
-			again, err := r.runVariant(ctx, t, variant{name: v.name + "#confirm", files: v.files, revert: v.revert}, r.unitsOf(cand), keysOf(cand))
-			if err != nil {
-				return err
-			}
-			for _, tg := range cand {
-				if r.failKind(tg, again.get(tg.key, tg.unit)) == oFail {
-					killed[tg.key] = append(killed[tg.key], m.id)
-					mr.Killed = append(mr.Killed, tg.key)
-				}
+		for _, tg := range cand {
+			if r.failKind(tg, again.get(tg.key, tg.unit)) == oFail {
+				killed[tg.key] = append(killed[tg.key], m.id)
+				mr.Killed = append(mr.Killed, tg.key)
 			}
 		}
 		r.rep.Mutants = append(r.rep.Mutants, mr)

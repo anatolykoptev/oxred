@@ -25,6 +25,7 @@ type options struct {
 	jsonOut                   string
 	noP2P, keep, noSandbox    bool
 	noCoverage                bool
+	noLineMutants             bool
 	loopbackPorts             []int
 	failOn                    map[string]bool
 }
@@ -36,6 +37,10 @@ type runCtx struct {
 	head, base, mb string
 	bl             *blobs
 	iso            *isolation
+	// mutTimeout: the go test -timeout of the line mutant pass's mutant runs,
+	// scaled from the measured head run (runLineMutants); 0 = the --timeout
+	// default. The process-group kill of those runs gets runGrace on top.
+	mutTimeout time.Duration
 }
 
 func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }
@@ -56,12 +61,36 @@ func (rc *runCtx) python() string {
 	}
 	return "python3"
 }
-func (rc *runCtx) goTimeout() string {
-	t := rc.opt.timeout - 20*time.Second
-	if t < 10*time.Second {
+
+// runGrace is the headroom between a go test -timeout and the process-group
+// kill of the same command: go's own timeout fires first, so a hung run ends
+// on its panic text (which the adapter turns into a kill for mutants) instead
+// of on the kill.
+const runGrace = 20 * time.Second
+
+// goTimeoutMin is the smallest --timeout-derived go test -timeout.
+const goTimeoutMin = 10 * time.Second
+
+func (rc *runCtx) goTimeout() time.Duration {
+	if rc.mutTimeout > 0 {
+		return rc.mutTimeout
+	}
+	t := rc.opt.timeout - runGrace
+	if t < goTimeoutMin {
 		t = rc.opt.timeout
 	}
-	return t.String()
+	return t
+}
+
+// procTimeout is the termination deadline (SIGTERM to the process group,
+// SIGKILL up to killGrace later) of one test command: --timeout, or for a
+// line mutant run its own go test -timeout plus runGrace. The line mutant
+// pass runs only when that fits in --timeout (lineMutants).
+func (rc *runCtx) procTimeout() time.Duration {
+	if rc.mutTimeout > 0 {
+		return rc.mutTimeout + runGrace
+	}
+	return rc.opt.timeout
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -131,6 +160,21 @@ type mutantReport struct {
 	Survived []string `json:"survived,omitempty"`
 }
 
+// lineMutantReport counts the review-only line mutation pass: Generated is
+// before the cap, Tried the mutants actually run (killed + survived +
+// not_built). Separate from the single-unit `mutants` array; omitted when
+// the pass did not run.
+type lineMutantReport struct {
+	Generated int `json:"generated"`
+	Tried     int `json:"tried"`
+	Killed    int `json:"killed"`
+	Survived  int `json:"survived"`
+	NotBuilt  int `json:"not_built"`
+	// Inconclusive: mutant runs that hit oxred's termination deadline, or
+	// whose targets could not run for a reason other than a compile error.
+	Inconclusive int `json:"inconclusive"`
+}
+
 // coverageReport is the review-only coverage step: Supported when at least
 // one adapter was measured, Covered of Total changed production lines the
 // diff-derived tests execute, Reason naming what was not measured.
@@ -148,38 +192,39 @@ type uncoveredFile struct {
 }
 
 type report struct {
-	Tool        string          `json:"tool"`
-	Repo        string          `json:"repo"`
-	BaseRef     string          `json:"base_ref"`
-	Head        string          `json:"head"`
-	MergeBase   string          `json:"merge_base"`
-	Verdict     string          `json:"verdict"`
-	ExitCode    int             `json:"exit_code"`
-	Reason      string          `json:"reason,omitempty"`
-	Adapters    []string        `json:"adapters"`
-	ProdFiles   []string        `json:"prod_files"`
-	TestFiles   []string        `json:"test_files"`
-	KeptFiles   []string        `json:"kept_files_not_reverted"`
-	NarrowedBy  []string        `json:"prod_narrowed_by,omitempty"`
-	Tests       []*testReport   `json:"tests"`
-	NotGuarding []string        `json:"not_guarding"`
-	Deleted     []string        `json:"deleted_tests,omitempty"`
-	Moved       []string        `json:"moved_tests,omitempty"`
-	Tried       []tried         `json:"tried"`
-	Mutants     []mutantReport  `json:"mutants,omitempty"`
-	Coverage    *coverageReport `json:"coverage,omitempty"`
-	Uncovered   []uncoveredFile `json:"uncovered,omitempty"`
-	Findings    []finding       `json:"findings"`
-	Holdout     *holdoutReport  `json:"holdout,omitempty"`
-	Exempt      []string        `json:"exempt,omitempty"`
-	Commands    []string        `json:"commands"`
-	Runs        []runSummary    `json:"runs"`
-	DurationS   float64         `json:"duration_s"`
-	Error       string          `json:"error,omitempty"`
-	Sandbox     string          `json:"sandbox"`
-	Gates       string          `json:"gates"` // "on", or "off: ..." under --no-p2p
-	Setup       []string        `json:"setup,omitempty"`
-	RunDir      string          `json:"run_dir,omitempty"`
+	Tool        string            `json:"tool"`
+	Repo        string            `json:"repo"`
+	BaseRef     string            `json:"base_ref"`
+	Head        string            `json:"head"`
+	MergeBase   string            `json:"merge_base"`
+	Verdict     string            `json:"verdict"`
+	ExitCode    int               `json:"exit_code"`
+	Reason      string            `json:"reason,omitempty"`
+	Adapters    []string          `json:"adapters"`
+	ProdFiles   []string          `json:"prod_files"`
+	TestFiles   []string          `json:"test_files"`
+	KeptFiles   []string          `json:"kept_files_not_reverted"`
+	NarrowedBy  []string          `json:"prod_narrowed_by,omitempty"`
+	Tests       []*testReport     `json:"tests"`
+	NotGuarding []string          `json:"not_guarding"`
+	Deleted     []string          `json:"deleted_tests,omitempty"`
+	Moved       []string          `json:"moved_tests,omitempty"`
+	Tried       []tried           `json:"tried"`
+	Mutants     []mutantReport    `json:"mutants,omitempty"`
+	LineMutants *lineMutantReport `json:"line_mutants,omitempty"`
+	Coverage    *coverageReport   `json:"coverage,omitempty"`
+	Uncovered   []uncoveredFile   `json:"uncovered,omitempty"`
+	Findings    []finding         `json:"findings"`
+	Holdout     *holdoutReport    `json:"holdout,omitempty"`
+	Exempt      []string          `json:"exempt,omitempty"`
+	Commands    []string          `json:"commands"`
+	Runs        []runSummary      `json:"runs"`
+	DurationS   float64           `json:"duration_s"`
+	Error       string            `json:"error,omitempty"`
+	Sandbox     string            `json:"sandbox"`
+	Gates       string            `json:"gates"` // "on", or "off: ..." under --no-p2p
+	Setup       []string          `json:"setup,omitempty"`
+	RunDir      string            `json:"run_dir,omitempty"`
 }
 
 type runSummary struct {
@@ -216,6 +261,9 @@ type runner struct {
 	hoKeys  map[adapter][]string
 	shape   shapeOracle       // what the change introduced, for API-shape failures
 	baseCfg map[string][]byte // runner config at the merge-base, for revert variants
+	// headRun: the measured wall time of the head runs, the scale of the line
+	// mutant pass's per-mutant-run timeout (docs/limits.md).
+	headRun time.Duration
 	// unidentified: tests the runner reports that the diff parse did not find;
 	// unsupportedTests: changed test files in languages without an adapter.
 	unidentified, unsupportedTests []string
@@ -382,6 +430,13 @@ func run(ctx context.Context, o *options) (*report, error) {
 	// findings must exist before overall(): a --fail-on uncovered_change gates
 	// the verdict like every other detector
 	if err := r.coverage(ctx, t); err != nil {
+		return rep, err
+	}
+	// The line mutants run after the coverage pass and before overall(): they
+	// never change the verdict already decided, their surviving_mutant findings
+	// gate only through an explicit --fail-on, and a runner error here is an
+	// ERROR like any other.
+	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}
 	return r.finish(r.overall()), nil

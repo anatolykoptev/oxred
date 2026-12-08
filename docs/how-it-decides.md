@@ -83,6 +83,51 @@ git in the clone (see [Safety and isolation](safety.md)).
    off the test's path). Passing every stub of the change's own new functions
    is `NOT_RED`.
 
+## Line mutants
+
+After the coverage step, oxred mutates the changed lines themselves. It is a
+review-only pass beside the ladder, never a rung of it: it never changes the
+verdict or the exit code, and its findings gate only through an explicit
+`--fail-on surviving_mutant`.
+
+Every mutation site is a node of a changed Go production file whose range
+starts on a changed line; four operator families are ported from go-mutants
+(see [prior art](prior-art.md) and [Known limits](limits.md) for what the port
+leaves out):
+
+| Family | Rules | Example |
+|---|---|---|
+| `comparison` | `lt-to-le`, `le-to-lt`, `gt-to-ge`, `ge-to-gt`, `eq-to-neq`, `neq-to-eq` | `if x > 10` becomes `if x >= 10` |
+| `condition-negation` | `negate-condition`, `negate-loop-condition`, `remove-negation` | `for n > 0` becomes `for !(n > 0)` |
+| `return-replacement` | `return-zero-numeric`, `return-empty-string`, `return-true`, `return-false`, `return-nil` | `return x > 10` becomes `return true` |
+| `statement-deletion` | `delete-call-statement`, `delete-assignment`, `delete-incdec` | `n--` becomes nothing |
+
+One mutant at a time is written over the clone and run against only the
+diff-derived tests that passed at head: a pre-existing test is not a target
+here, so it cannot mask a boundary the new tests never check. Imports are fixed
+after each edit, so a mutation that makes an import unused does not read as a
+build failure. `--max-mutants` caps this pass separately from the single-unit
+reverts (an even deterministic sample of the generated mutants), and one
+`--timeout` bounds the whole pass: when it expires oxred stops starting
+mutants and keeps what it measured.
+
+A target that fails on a mutant is a candidate kill, confirmed by one more run
+of the same variant before the mutant counts as killed — a mutant that no
+confirmed run kills survives, one whose every target failed to compile is
+`not_built`, one that hit oxred's termination deadline (or whose targets could
+not run for another reason) is `inconclusive`, and a failure that does not
+repeat counts as survived. Incomplete evidence is always `inconclusive`: a
+package-load error (`[setup failed]`) rather than a compile error (`[build
+failed]`), a target with no result beside others that passed, or a candidate
+whose confirmation was interrupted, hit the deadline or gave no verdict. Go's
+own `-timeout` on a mutant is a kill: that timer is never shorter than the
+head-derived one (docs/limits.md). That reading belongs to the line mutant
+pass only; for the single-unit mutants a go timeout is no failure, and the
+targets it left without a result are retried one by one. Each survivor becomes one
+review-only `surviving_mutant` finding naming the operator, the original text
+and the replacement. An equivalent mutant survives by construction, so a
+survivor is a question for the reviewer, not a defect.
+
 ## Coverage of the change
 
 After the ladder, oxred reruns the diff-derived tests that passed at head, once more at head with coverage on, and maps the coverage data onto the added or modified lines of the changed production files (`--no-coverage` skips the step). The result is review-only: it never changes the verdict or the exit code, and one `uncovered_change` finding per contiguous range of uncovered lines fires only through an explicit `--fail-on uncovered_change`.

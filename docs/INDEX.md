@@ -23,4 +23,5 @@
 | [Code of conduct](../CODE_OF_CONDUCT.md) | Contributor Covenant 3.0 |
 | [Changelog](../CHANGELOG.md) | Release history |
 | [License](../LICENSE) | Apache-2.0 license text |
+| [NOTICE](../NOTICE) | Third-party attribution for the ported mutation operators |
 | [Agent notes](../CLAUDE.md) | Repository-specific instructions for coding agents |

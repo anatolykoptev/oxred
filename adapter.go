@@ -35,6 +35,33 @@ type runResult struct {
 	Tests   map[string]tres
 	UnitErr map[string]string // unit -> build/collection/setup error
 	Cmd     string
+	// Typed evidence read by the line mutant pass only (classifyLineMutant);
+	// every other rung reads Tests and UnitErr. Deadline: a command of the
+	// run was ended by oxred's own termination deadline (procResult.TimedOut):
+	// what it did not report is unknown. GoTimeout: unit -> go's own -timeout
+	// alarm ended the package. BuildFail: unit -> the package did not compile
+	// (its "[build failed]" frame, not a "[setup failed]" load error).
+	Deadline  bool
+	GoTimeout map[string]bool
+	BuildFail map[string]bool
+}
+
+func (r *runResult) mark(m *map[string]bool, u string) {
+	if *m == nil {
+		*m = map[string]bool{}
+	}
+	(*m)[u] = true
+}
+
+// mergeEvidence adds src's typed evidence to r.
+func (r *runResult) mergeEvidence(src runResult) {
+	r.Deadline = r.Deadline || src.Deadline
+	for u := range src.GoTimeout {
+		r.mark(&r.GoTimeout, u)
+	}
+	for u := range src.BuildFail {
+		r.mark(&r.BuildFail, u)
+	}
 }
 
 func (r runResult) get(key, unit string) tres {

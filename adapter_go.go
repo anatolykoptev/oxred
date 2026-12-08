@@ -179,7 +179,7 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 	var cmds []string
 	for root, us := range byMod {
 		sort.Strings(us)
-		args := []string{"test", "-json", "-count=1", "-vet=off", "-timeout", rc.goTimeout()}
+		args := []string{"test", "-json", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String()}
 		if rc.opt.goTags != "" {
 			args = append(args, "-tags", rc.opt.goTags)
 		}
@@ -288,7 +288,7 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 			continue // no changed production package in this module
 		}
 		sort.Strings(ips)
-		args := []string{"test", "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout(),
+		args := []string{"test", "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String(),
 			"-coverpkg=" + strings.Join(ips, ",")}
 		if rc.opt.goTags != "" {
 			args = append(args, "-tags", rc.opt.goTags)
@@ -361,12 +361,23 @@ func relRunPaths(s, run string) string {
 	return s
 }
 
+// goTimeoutOut is the text of go's testing alarm (the panic when a test
+// binary reaches its -timeout).
+const goTimeoutOut = "test timed out"
+
+// goBuildFailedOut is the terminal frame of a go test package that did not
+// compile; a package-load error ends on "[setup failed]" instead, though both
+// carry FailedBuild.
+const goBuildFailedOut = " [build failed]"
+
 func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, runDir string) {
 	out := map[string]*strings.Builder{}   // test key -> output
 	build := map[string]*strings.Builder{} // import path -> build output
 	pkgOut := map[string]*strings.Builder{}
 	sawTest := map[string]bool{}
 	pkgDone := map[string]bool{}
+	timedOut := map[string]bool{}    // package -> go's testing alarm passed through
+	buildFailed := map[string]bool{} // package -> its "[build failed]" frame passed through
 	unitOf := func(ip string) string {
 		ip = strings.SplitN(ip, " ", 2)[0]
 		return ipToUnit[ip]
@@ -378,6 +389,9 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 		if m[k].Len() < 64<<10 {
 			m[k].WriteString(s)
 		}
+	}
+	if pr.TimedOut {
+		res.Deadline = true
 	}
 	sc := bufio.NewScanner(bytes.NewReader(pr.Stdout))
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
@@ -393,6 +407,12 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 		u := unitOf(e.Package)
 		if u == "" {
 			continue
+		}
+		if strings.Contains(e.Output, goTimeoutOut) {
+			timedOut[u] = true
+		}
+		if e.Test == "" && strings.HasSuffix(strings.TrimRight(e.Output, "\n"), goBuildFailedOut) {
+			buildFailed[u] = true
 		}
 		top := strings.SplitN(e.Test, "/", 2)[0]
 		switch {
@@ -424,6 +444,14 @@ func parseGoEvents(pr procResult, ipToUnit map[string]string, res *runResult, ru
 					msg += ": " + tail(b.String(), 20)
 				}
 				res.UnitErr[u] = msg
+			}
+			// Typed evidence for the line mutant pass only; UnitErr above is
+			// what every other rung reads and stays as it was.
+			if e.Action == "fail" && timedOut[u] {
+				res.mark(&res.GoTimeout, u)
+			}
+			if e.Action == "fail" && e.FailedBuild != "" && buildFailed[u] {
+				res.mark(&res.BuildFail, u)
 			}
 		}
 	}

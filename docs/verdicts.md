@@ -92,6 +92,14 @@ runner never ran it: a build tag, a runner config that excludes it),
     "killed_by": ["pkg::TestX"],
     "survived": ["pkg::TestY"]
   }],
+  "line_mutants": {
+    "generated": 3,
+    "tried": 3,
+    "killed": 1,
+    "survived": 2,
+    "not_built": 0,
+    "inconclusive": 0
+  },
   "coverage": {
     "supported": true,
     "covered": 2,
@@ -133,6 +141,6 @@ runner never ran it: a build tag, a runner config that excludes it),
 }
 ```
 
-Optional fields are omitted when empty. `coverage` and `uncovered` are omitted when no coverage step ran; `--no-coverage` runs nothing and reports `coverage.supported: false` with the reason instead. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
+Optional fields are omitted when empty. `coverage` and `uncovered` are omitted when no coverage step ran; `--no-coverage` runs nothing and reports `coverage.supported: false` with the reason instead. `line_mutants` is the review-only line mutation pass, separate from the single-unit `mutants` array and never changing the verdict or the exit code: omitted when the pass did not run (`--no-line-mutants`, no diff-derived go test passing at head, a `--timeout` too small for one mutant run, or no mutation site on the changed Go lines). `generated` is before the cap; `tried` is killed + survived + not_built + inconclusive; `inconclusive` counts mutant runs that hit oxred's termination deadline or whose targets could not run for a reason other than a compile error. When one mutant run cannot fit in `--timeout` the pass is skipped and `line_mutants` is omitted, with a tried note naming the `--timeout` it needs. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
 
 For a Go build failure, `msg` starts with `build failed:` and carries the first 20 lines of compiler output, including failures in dependency packages. Paths inside the run directory are relative to it. The human report prints the same error detail under the affected test.
