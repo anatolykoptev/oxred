@@ -64,6 +64,20 @@ func missingPyModule(msg string) string {
 	return ""
 }
 
+// headHasPyModule reports whether top is a project module: the head tree
+// has a path <top>.py, or any path under <top>/, at the repository root.
+// Whole names only: pkg does not match pkg_extras. src/ and other roots
+// are out of scope.
+func headHasPyModule(index map[string]idxEntry, top string) bool {
+	file, dir := top+".py", top+"/"
+	for p := range index {
+		if p == file || strings.HasPrefix(p, dir) {
+			return true
+		}
+	}
+	return false
+}
+
 // pytestImportReason is the fixed reason for a head failure where pytest
 // cannot import the environment: it names the interpreter used and the
 // missing module, and nothing else from the runner output.
