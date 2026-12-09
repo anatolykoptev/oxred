@@ -206,6 +206,9 @@ func (r *runner) goPkgNames(ctx context.Context, file string) map[string]bool {
 type mutant struct {
 	id, file string
 	content  []byte
+	// newFile: a stub of a function in a file the change adds (not of a new
+	// function inside a changed file).
+	newFile bool
 }
 
 // fineRevert: Go files get a declaration-level revert (changed function bodies
@@ -233,7 +236,7 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 			for _, d := range ds {
 				if d.kind == "func" {
 					if out, ap, err := goRevert(filepath.Join(r.rc.wt, p), nil, headSrc, goRevertSpec{stub: map[string]bool{d.key: true}}); err == nil && len(ap) > 0 {
-						stubs = append(stubs, mutant{id: "stub " + d.key, file: p, content: out})
+						stubs = append(stubs, mutant{id: "stub " + d.key, file: p, content: out, newFile: true})
 					}
 				}
 			}
@@ -637,8 +640,37 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 		return nil
 	}
 	if len(fine.files) > 0 {
-		if pending, err = r.step(ctx, t, fine, pending); err != nil || len(pending) == 0 {
+		before := pending
+		if pending, err = r.step(ctx, t, fine, pending); err != nil {
 			return err
+		}
+		// The fine rung keeps a new file whole, so a Go test whose subject is
+		// a function of that file passes it whatever the code does. Its pass
+		// is not NOT_RED yet: stub the new file's functions to zero results
+		// and let that decide. (A new helper inside a changed file stays
+		// NOT_RED: see TestGoHelperOnlyNotRed.)
+		// Mutation: drop this block and TestGoMixedDiffNewFileStubbed fails
+		// by assertion (NOT_RED instead of RED).
+		var newStubs []mutant
+		for _, m := range stubs {
+			if m.newFile {
+				newStubs = append(newStubs, m)
+			}
+		}
+		var passed []*target
+		for _, tg := range before {
+			if len(newStubs) > 0 && tg.ad.name() == "go" && tg.tr.Verdict == vNotRed && tg.tr.Variant == "fine_revert" {
+				tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason = "", "", ""
+				passed = append(passed, tg)
+			}
+		}
+		if len(passed) > 0 {
+			if err := r.mutantPass(ctx, t, newStubs, passed, true); err != nil {
+				return err
+			}
+		}
+		if len(pending) == 0 {
+			return nil
 		}
 	} else {
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "fine_revert", Result: "nothing revertible: the production change is only new declarations"})

@@ -276,6 +276,26 @@ func TestGoStubPureAddition(t *testing.T) {
 	}
 }
 
+// Mixed diff: a changed function plus a new file. The fine rung reverts the
+// changed function and keeps the new file, so a pure test of the new file's
+// function passes it; that pass must go on to the stub rung, which kills
+// TestDouble. TestDoubleRuns stays NOT_RED (vacuous over the stub).
+// Mutation: drop the stub fallback after the fine step in execute and
+// TestDouble comes out NOT_RED by assertion (fine_revert), not RED.
+func TestGoMixedDiffNewFileStubbed(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Old() int { return 2 }\n",
+		"n.go":      "package fx\n\nfunc Double(x int) int { return 2 * x }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {\n\tif Old() != 2 {\n\t\tt.Fatal(\"old\")\n\t}\n}\n",
+		"n_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(3) != 6 {\n\t\tt.Fatal(\"double\")\n\t}\n}\n\nfunc TestDoubleRuns(t *testing.T) {\n\tif Double(3) < 0 {\n\t\tt.Fatal(\"negative\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "PARTIAL", map[string]string{"TestOld": vRed, "TestDouble": vRed, "TestDoubleRuns": vNotRed})
+}
+
 // A stubbed new function makes the first test hang, so go kills the test
 // binary at its -timeout before the second test ever starts. For the
 // single-unit mutants a go package timeout is a unit error, not a test
