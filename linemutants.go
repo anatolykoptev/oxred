@@ -5,7 +5,11 @@ package main
 // Line mutants: a review-only mutation pass at head. Every changed Go
 // production line is mutated with one of four operator families and each
 // mutant is applied alone to the diff-derived tests that passed at head; a
-// mutant no test kills is a surviving_mutant finding. The pass never changes
+// mutant they do not kill is rechecked once against the package's whole test
+// set: a mutant no test kills is a surviving_mutant finding, one only a
+// pre-existing test kills is counted as killed_by_existing and, when that
+// holds for every survivor of a line, a possibly_duplicate_test note. The
+// pass never changes
 // the verdict or the exit code: its findings gate only through an explicit
 // --fail-on surviving_mutant. It sits beside, not inside, the single-unit
 // mutants rung of the revert ladder (the `mutants` JSON array).
@@ -499,13 +503,24 @@ func sampleIdx(n, cap int) []int {
 // ---- the pass ------------------------------------------------------------------
 
 // lineMutTally is the outcome of the pass. Generated is before the cap;
-// Tried is killed + survived + notBuilt + inconclusive; unconfirmed counts the failures that
-// did not repeat and so counted as survived; stopped says the time budget
-// ended the pass early.
+// Tried is killed + killedByExisting + survived + notBuilt + inconclusive;
+// unconfirmed counts the failures that did not repeat and so counted as
+// survived; stopped says the time budget ended the pass early; notRechecked
+// counts the survivors the budget left without their whole-package recheck.
 type lineMutTally struct {
 	generated, tried, killed, survived, notBuilt, inconclusive, unconfirmed int
+	killedByExisting, notRechecked                                          int
 	stopped                                                                 bool
 	survivors                                                               []lineMutant
+	byExisting                                                              []lineMutKill
+}
+
+// lineMutKill is a survivor of the diff-derived tests that the pre-existing
+// tests named in tests (without the unit, sorted) killed in the
+// whole-package recheck.
+type lineMutKill struct {
+	m     lineMutant
+	tests []string
 }
 
 // lineMutants runs the review-only pass. --max-mutants caps it separately from
@@ -546,24 +561,72 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 		return err
 	}
 	r.rep.LineMutants = &lineMutantReport{Generated: tally.generated, Tried: tally.tried,
-		Killed: tally.killed, Survived: tally.survived, NotBuilt: tally.notBuilt, Inconclusive: tally.inconclusive}
-	res := fmt.Sprintf("%d generated, %d run (cap --max-mutants %d), %d killed, %d survived, %d did not build, %d inconclusive",
-		tally.generated, tally.tried, r.rc.opt.maxMutants, tally.killed, tally.survived, tally.notBuilt, tally.inconclusive)
-	if tally.stopped {
-		res += fmt.Sprintf(", stopped at the time budget after %d", tally.tried)
-	}
-	if tally.unconfirmed > 0 {
-		res += fmt.Sprintf(", %d failures that did not repeat counted as survived", tally.unconfirmed)
-	}
-	res += unreadableNote(unreadable)
-	r.lineMutantsNote(res)
+		Killed: tally.killed, KilledByExisting: tally.killedByExisting, Survived: tally.survived,
+		NotBuilt: tally.notBuilt, Inconclusive: tally.inconclusive}
+	r.lineMutantsNote(lineMutantsResult(tally, r.rc.opt.maxMutants, unreadable))
 	r.lineMutantDynamicNote()
+	open := map[string]bool{} // file:line of a mutant that still survives
 	for _, m := range tally.survivors {
+		open[fmt.Sprintf("%s:%d", m.File, m.Line)] = true
 		r.add("surviving_mutant", m.File, m.Line, "", fmt.Sprintf("%s: %s to %s", m.Op, m.From, m.To),
 			"no diff-derived test fails when this line is changed this way")
 		r.rep.Findings[len(r.rep.Findings)-1].Review = true
 	}
+	r.duplicateNotes(tally.byExisting, open)
 	return nil
+}
+
+// duplicateNotes adds one possibly_duplicate_test note per changed line
+// whose every survivor of the diff-derived tests a pre-existing test killed
+// (open holds the lines with a survivor left): the diff's new test adds
+// nothing for that line. The note names every test that killed one of those
+// mutants. The claim covers only the mutants the pass ran (--max-mutants
+// samples) with a conclusive result: an inconclusive or unbuilt mutant of
+// the line was never rechecked.
+func (r *runner) duplicateNotes(kills []lineMutKill, open map[string]bool) {
+	var lines []string
+	byLine := map[string][]string{}
+	first := map[string]lineMutant{}
+	for _, k := range kills {
+		at := fmt.Sprintf("%s:%d", k.m.File, k.m.Line)
+		if open[at] {
+			continue
+		}
+		if _, ok := first[at]; !ok {
+			first[at] = k.m
+			lines = append(lines, at)
+		}
+		for _, n := range k.tests {
+			if !slices.Contains(byLine[at], n) {
+				byLine[at] = append(byLine[at], n)
+			}
+		}
+	}
+	for _, at := range lines {
+		names := byLine[at]
+		slices.Sort(names)
+		m, list := first[at], strings.Join(names, ", ")
+		r.add("possibly_duplicate_test", m.File, m.Line, list,
+			"the new test may duplicate "+list,
+			"every sampled mutant of this line with a conclusive result that the diff-derived tests miss is killed by a pre-existing test: "+list)
+		r.rep.Findings[len(r.rep.Findings)-1].Review = true
+	}
+}
+
+// lineMutantsResult is the line_mutants tried note of a pass that ran.
+func lineMutantsResult(tl lineMutTally, maxMutants, unreadable int) string {
+	res := fmt.Sprintf("%d generated, %d run (cap --max-mutants %d), %d killed, %d killed by an existing test, %d survived, %d did not build, %d inconclusive",
+		tl.generated, tl.tried, maxMutants, tl.killed, tl.killedByExisting, tl.survived, tl.notBuilt, tl.inconclusive)
+	if tl.stopped {
+		res += fmt.Sprintf(", stopped at the time budget after %d", tl.tried)
+	}
+	if tl.notRechecked > 0 {
+		res += fmt.Sprintf(", %d survivors not rechecked at the time budget", tl.notRechecked)
+	}
+	if tl.unconfirmed > 0 {
+		res += fmt.Sprintf(", %d failures that did not repeat counted as survived", tl.unconfirmed)
+	}
+	return res + unreadableNote(unreadable)
 }
 
 // unreadableNote is the tried-note suffix that counts the changed Go files
@@ -663,9 +726,13 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 	// it (isolate.go). revert: false: the mutant edits head's source only and
 	// head's runner config is the one the diff-derived tests passed at head
 	// with; the merge-base config is a revert variant's concern.
-	r.rc.mutTimeout = r.lineMutRunTimeout()
-	defer func() { r.rc.mutTimeout = 0 }()
+	// One absolute deadline for the whole pass: no test command of it, the
+	// whole-package rechecks included, outlives start + --timeout
+	// (procTimeout clamps each command's termination deadline to it).
 	start := time.Now()
+	r.rc.mutTimeout = r.lineMutRunTimeout()
+	r.rc.passDeadline = start.Add(r.rc.opt.timeout)
+	defer func() { r.rc.mutTimeout, r.rc.passDeadline = 0, time.Time{} }()
 	for _, i := range sampleIdx(len(ms), r.rc.opt.maxMutants) {
 		if ctx.Err() != nil {
 			break
@@ -697,11 +764,213 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 		case lineMutInconclusive:
 			tl.inconclusive++
 		default:
-			tl.survived++
 			tl.survivors = append(tl.survivors, m)
 		}
 	}
-	return tl, nil
+	err := r.recheckSurvivors(ctx, t, ts, start, &tl)
+	tl.survived = len(tl.survivors)
+	return tl, err
+}
+
+// recheckSurvivors reruns each survivor of the diff-derived tests once with
+// the package's full test set: the whole units of those tests plus the
+// mutant's own package (fullUnits), inside the pass's deadline. A
+// pre-existing test kills the mutant only when it is no target of the run,
+// existed at the merge base (a top-level test function of that name in the
+// package's base _test.go files), passed in one whole-unit run of unmutated
+// head (made lazily, once per pass, over every survivor's units), fails in
+// the mutant's #full run and fails again in its #full-confirm run, which
+// repeats the same selection. Such a mutant leaves tl.survivors for
+// tl.byExisting. A run that hit a deadline is no evidence: the mutant stays a
+// survivor, counted in tl.notRechecked when the pass budget is spent.
+// Survivors the budget reaches first stay survivors and count in
+// tl.notRechecked; a cancelled context keeps them as survivors and returns
+// nil.
+func (r *runner) recheckSurvivors(ctx context.Context, t *tree, ts []*target, start time.Time, tl *lineMutTally) error {
+	if len(tl.survivors) == 0 {
+		return nil
+	}
+	inBudget := func() bool { return time.Since(start) < r.rc.opt.timeout }
+	var eligible map[string]bool // nil until the head run
+	var still []lineMutant
+	for i, m := range tl.survivors {
+		if ctx.Err() != nil {
+			still = append(still, tl.survivors[i:]...)
+			break
+		}
+		if !inBudget() {
+			tl.notRechecked += len(tl.survivors) - i
+			still = append(still, tl.survivors[i:]...)
+			break
+		}
+		if eligible == nil {
+			headUnits := r.unitsOf(ts)
+			for _, sm := range tl.survivors[i:] {
+				for a, us := range r.fullUnits(ctx, ts, sm) {
+					headUnits[a] = append(headUnits[a], us...) // runVariant dedupes
+				}
+			}
+			head, err := r.runVariant(ctx, t, variant{name: "line_mutants head#full"}, headUnits, nil)
+			if err != nil {
+				if ctx.Err() != nil {
+					still = append(still, tl.survivors[i:]...)
+					break
+				}
+				return err
+			}
+			eligible = r.existingPassing(ctx, head)
+			if len(eligible) == 0 {
+				// no pre-existing test passed at head: none can kill
+				still = append(still, tl.survivors[i:]...)
+				break
+			}
+			if !inBudget() {
+				tl.notRechecked += len(tl.survivors) - i
+				still = append(still, tl.survivors[i:]...)
+				break
+			}
+		}
+		tests, checked, err := r.fullKill(ctx, t, m, r.fullUnits(ctx, ts, m), eligible, inBudget)
+		if err != nil {
+			if ctx.Err() != nil {
+				still = append(still, tl.survivors[i:]...)
+				break
+			}
+			return err
+		}
+		switch {
+		case len(tests) > 0:
+			tl.killedByExisting++
+			tl.byExisting = append(tl.byExisting, lineMutKill{m: m, tests: tests})
+		case !checked:
+			tl.notRechecked++
+			still = append(still, m)
+		default:
+			still = append(still, m)
+		}
+	}
+	tl.survivors = still
+	return nil
+}
+
+// fullUnits: the units of a survivor's whole-package recheck, the units of
+// the diff-derived tests plus the mutant's own package when it has Go tests
+// at head (a PR may add its test to another package only).
+func (r *runner) fullUnits(ctx context.Context, ts []*target, m lineMutant) map[adapter][]string {
+	units := r.unitsOf(ts)
+	dir := filepath.Dir(m.File)
+	for a := range units {
+		if a.name() == "go" && !slices.Contains(units[a], dir) && len(a.scope(ctx, r.rc, dir)) > 0 {
+			units[a] = append(units[a], dir)
+		}
+	}
+	return units
+}
+
+// existingPassing: the keys of a whole-unit head run that passed, belong to
+// no target of the run (a diff-derived test, passing at head or not) and
+// name a test that existed at the merge base: a test the PR added that the
+// diff parse did not identify (a seeded fuzz target) is no pre-existing test.
+func (r *runner) existingPassing(ctx context.Context, head runResult) map[string]bool {
+	isTarget := map[string]bool{}
+	for _, tg := range r.targets {
+		isTarget[tg.key] = true
+	}
+	atBase := map[string]map[string]bool{} // unit -> top-level test funcs at base
+	out := map[string]bool{}
+	for k, tr := range head.Tests {
+		if tr.O != oPass || isTarget[k] {
+			continue
+		}
+		u, name := splitKey(k)
+		if _, ok := atBase[u]; !ok {
+			atBase[u] = r.baseTestFuncs(ctx, u)
+		}
+		if atBase[u][strings.SplitN(name, "/", 2)[0]] {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+// baseTestFuncs: the top-level function names of the merge-base _test.go
+// files of a Go package dir. A file that does not parse names nothing.
+func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool {
+	out := map[string]bool{}
+	for _, f := range r.rc.bl.list(ctx, r.rc.mb, unit) {
+		if !strings.HasSuffix(f, "_test.go") || filepath.Dir(f) != unit {
+			continue
+		}
+		src, ok := r.rc.bl.get(ctx, r.rc.mb, f)
+		if !ok {
+			continue
+		}
+		af, err := parser.ParseFile(token.NewFileSet(), f, src, parser.SkipObjectResolution)
+		if err != nil {
+			continue
+		}
+		for _, d := range af.Decls {
+			if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv == nil {
+				out[fd.Name.Name] = true
+			}
+		}
+	}
+	return out
+}
+
+// fullKill runs mutant m over the whole units (#full) and, when an eligible
+// test failed there, once more over the same selection (#full-confirm).
+// tests are the names of the eligible tests that failed in both runs
+// (judgeFull); checked is false when the pass budget ran out first.
+func (r *runner) fullKill(ctx context.Context, t *tree, m lineMutant, units map[adapter][]string, eligible map[string]bool, inBudget func() bool) (tests []string, checked bool, err error) {
+	v := variant{name: lineMutVariant(m) + "#full", files: map[string][]byte{m.File: m.Content}}
+	full, err := r.runVariant(ctx, t, v, units, nil)
+	if err != nil {
+		return nil, true, err
+	}
+	if full.Deadline || len(fullCandidates(eligible, full)) == 0 {
+		return judgeFull(eligible, full, runResult{}, inBudget())
+	}
+	if !inBudget() {
+		return nil, false, nil
+	}
+	again, err := r.runVariant(ctx, t, variant{name: lineMutVariant(m) + "#full-confirm", files: v.files}, units, nil)
+	if err != nil {
+		return nil, true, err
+	}
+	return judgeFull(eligible, full, again, inBudget())
+}
+
+// fullCandidates: the eligible keys that failed in a #full run.
+func fullCandidates(eligible map[string]bool, full runResult) []string {
+	var out []string
+	for k, tr := range full.Tests {
+		if eligible[k] && tr.O == oFail {
+			out = append(out, k)
+		}
+	}
+	return out
+}
+
+// judgeFull decides a survivor's recheck from its #full run and its
+// #full-confirm run over the same selection: the killers are the eligible
+// keys that failed in both (their test names, sorted). A run that hit a
+// deadline is no evidence: no killer, and checked reports whether the pass
+// budget was still open (false: the pass deadline cut it, an unfinished
+// survivor).
+func judgeFull(eligible map[string]bool, full, confirm runResult, budgetLeft bool) ([]string, bool, error) {
+	if full.Deadline || confirm.Deadline {
+		return nil, budgetLeft, nil
+	}
+	var names []string
+	for _, k := range fullCandidates(eligible, full) {
+		if confirm.Tests[k].O == oFail {
+			_, n := splitKey(k)
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	return names, true, nil
 }
 
 type lineMutResult int
