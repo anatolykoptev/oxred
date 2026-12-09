@@ -163,3 +163,56 @@ process.exit(1)
 	r := f.run("--link", "node_modules="+stubNM)
 	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
 }
+
+// A typo in the path inside an installed package: the package resolves in the
+// caller's checkout, the file does not, so linking cannot repair it.
+// Mutation: check only the package dir (not the full target) in
+// vitestEnvReason and this fails by assertion (INCONCLUSIVE).
+func TestVitestTsconfigTargetTypoHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, _ := wsFixture(t, "{\"extends\":\"fx-config/tsconfg.json\"}\n", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// An alias-style target ($app/tsconfig) names no package, so there is no
+// positive evidence that a link repairs it: HEAD_FAILS, not INCONCLUSIVE.
+// Mutation: restore the gap-only evidence for an empty package name (the
+// caller has a node_modules the clone lacks) in vitestEnvReason and this
+// fails by assertion (INCONCLUSIVE).
+func TestVitestAliasTsconfigTargetHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, _ := wsFixture(t, "{\"extends\":\"$app/tsconfig\"}\n", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// The caller also has fx-dep in the root node_modules, which the run links
+// explicitly: the hint must not tell the caller to pass that link again.
+// Mutation: drop the linksNodeModules check in vitestEnvReason and the
+// reason names "--link node_modules[=SRC]" too, so this fails by assertion.
+func TestVitestHintSkipsExplicitLink(t *testing.T) {
+	nm := nodeModules(t)
+	f, _ := wsFixture(t, "", wsTest)
+	root := filepath.Join(f.dir, "node_modules", "fx-dep")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "package.json"), []byte("{\"name\":\"fx-dep\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "INCONCLUSIVE", map[string]string{"abs of a negative": vInconclusive})
+	if len(r.Tests) != 1 {
+		t.Fatalf("want one test report, got %d", len(r.Tests))
+	}
+	reason := r.Tests[0].Reason
+	if !strings.Contains(reason, "--link web/node_modules[=SRC]") {
+		t.Errorf("reason %q lacks the web link", reason)
+	}
+	if strings.Contains(reason, "--link node_modules[=SRC]") {
+		t.Errorf("reason %q repeats the explicit --link node_modules", reason)
+	}
+}

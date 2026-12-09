@@ -230,53 +230,79 @@ func vitestEnvReason(rc *runCtx, unit, msg string) string {
 			return ""
 		}
 	} else if m := jsTsconfigMiss.FindStringSubmatch(msg); m != nil {
-		// a relative or absolute extends is a path the code got wrong:
-		// linking dependencies cannot repair it
-		if spec = m[1]; strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") {
-			return ""
-		}
+		spec = m[1]
 		tsconfig = true
 	} else {
 		return ""
 	}
-	pkg := jsPackageName(spec) // "" for an alias-style tsconfig target ($app/tsconfig)
-	var gaps []string          // package dirs whose node_modules the caller has and the clone lacks
+	// A relative or absolute tsconfig `extends`, and an alias-style target
+	// ($app/tsconfig) with no package to look for, have no positive
+	// resolution evidence: linking dependencies cannot be shown to repair
+	// them, so they stay HEAD_FAILS.
+	pkg := jsPackageName(spec)
+	if pkg == "" {
+		return ""
+	}
+	// resolves: the module's package dir, or the FULL tsconfig target (with
+	// the extensions tsconfig resolution tries), exists under nm.
+	resolves := func(nm string) bool {
+		if !tsconfig {
+			return dirExists(filepath.Join(nm, filepath.FromSlash(pkg)))
+		}
+		for _, c := range []string{spec, spec + ".json", spec + "/tsconfig.json"} {
+			if fileExists(filepath.Join(nm, filepath.FromSlash(c))) {
+				return true
+			}
+		}
+		return false
+	}
+	var gaps []string // package dirs where the caller resolves it and the clone does not
 	for _, d := range chain {
 		if !fileExists(filepath.Join(rc.wt, d, "package.json")) {
 			continue
 		}
-		clone, caller := filepath.Join(rc.wt, d, "node_modules"), filepath.Join(rc.repo, d, "node_modules")
-		if pkg != "" {
-			rel := filepath.FromSlash(pkg)
-			if dirExists(filepath.Join(clone, rel)) {
-				return "" // installed in the clone: not an environment gap
-			}
-			if dirExists(filepath.Join(caller, rel)) {
-				gaps = append(gaps, d)
-			}
-		} else if dirExists(caller) && !dirExists(clone) {
+		if resolves(filepath.Join(rc.wt, d, "node_modules")) {
+			return "" // resolves in the clone: not an environment gap
+		}
+		if resolves(filepath.Join(rc.repo, d, "node_modules")) && !rc.linksNodeModules(d) {
 			gaps = append(gaps, d)
 		}
 	}
 	if len(gaps) == 0 {
-		return "" // the caller's checkout does not resolve it either: the code's own defect
+		// the caller's checkout does not resolve it either (mistyped or
+		// undeclared), or the --link already given is the one that was
+		// needed: the code's own defect or a link no hint can improve
+		return ""
 	}
-	what := "a tsconfig it extends"
-	if !tsconfig {
-		what = fmt.Sprintf("package %q", pkg)
-	} else if pkg != "" {
-		what = fmt.Sprintf("a tsconfig of package %q", pkg)
+	what := fmt.Sprintf("package %q", pkg)
+	if tsconfig {
+		what = fmt.Sprintf("tsconfig %q", spec)
 	}
 	var links []string
 	for _, d := range gaps {
-		name := "node_modules"
-		if d != "." {
-			name = d + "/node_modules"
-		}
-		links = append(links, "--link "+name+"[=SRC]")
+		links = append(links, "--link "+nodeModulesName(d)+"[=SRC]")
 	}
 	return fmt.Sprintf("vitest at head cannot resolve %s in the clone (an environment failure, not a test failure): it resolves in the caller's checkout under %s but the clone lacks it: pass %s",
 		what, strings.Join(gaps, ", "), strings.Join(links, " "))
+}
+
+// nodeModulesName is the --link name of dir d's node_modules.
+func nodeModulesName(d string) string {
+	if d == "." {
+		return "node_modules"
+	}
+	return d + "/node_modules"
+}
+
+// linksNodeModules: an explicit --link NAME[=SRC] already names d's
+// node_modules, so a hint to pass it would repeat what the caller did.
+func (rc *runCtx) linksNodeModules(d string) bool {
+	for _, l := range rc.opt.links {
+		if name, _, _ := strings.Cut(l, "="); filepath.ToSlash(filepath.Clean(name)) == nodeModulesName(d) {
+			return true
+		}
+	}
+	return false
 }
 
 func dirExists(p string) bool {
