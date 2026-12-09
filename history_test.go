@@ -43,9 +43,10 @@ func TestHistoryPathPrecedence(t *testing.T) {
 		t.Errorf("XDG_STATE_HOME ignored: %s", p)
 	}
 	t.Setenv("XDG_STATE_HOME", "")
-	t.Setenv("HOME", "/home/u")
+	h := t.TempDir()
+	t.Setenv("HOME", h)
 	p, _ := historyPath("")
-	if !strings.HasPrefix(p, "/home/u/") || !strings.HasSuffix(p, "/oxred/history.jsonl") {
+	if !strings.HasPrefix(p, h+"/") || !strings.HasSuffix(p, "/oxred/history.jsonl") {
 		t.Errorf("OS default: %s", p)
 	}
 }
