@@ -26,7 +26,13 @@ runner-side comparison (reported under `tried`).
 Changed files fall in three groups:
 
 - *test-side*, kept at head everywhere: test files, `testdata/`, fixtures,
-  snapshots, goldens (reverting a snapshot would fake a RED);
+  snapshots, goldens (reverting a snapshot would fake a RED). Test files are
+  recognised by name and directory alone, never by content. In Rust a file
+  named `tests.rs` or `*_tests.rs` is a test file by that name alone, because
+  the usual layout declares the test module in the parent file
+  (`#[cfg(test)] mod tests;`) and the `tests.rs` file itself carries no
+  marker to read: a production module with such a name, when it is the only
+  changed file, therefore reads `NO_PROD_CHANGE` (20), not `NO_TESTS` (14);
 - *kept*, never reverted: manifests and lockfiles (`go.mod`, `package.json`,
   `pnpm-lock.yaml`, `pyproject.toml`, ...), docs, CI config (reverting a
   manifest would fake a `BUILD_ONLY` and desync linked dependencies);
