@@ -10,7 +10,7 @@
 | 12 | `BUILD_ONLY` | the tests "fail" on the old code only because it does not build or import: they prove that new code exists, not that it behaves |
 | 13 | `HEAD_FAILS` | a diff-derived test (exempt ones included) fails, errors or flakes on head (a pytest run that dies on a missing import before any test runs is `INCONCLUSIVE`, not this — unless the missing module is a project module in the head tree, which stays this) |
 | 14 | `NO_TESTS` | the diff adds/changes no test of a supported runner, or every such test is skipped or never runs |
-| 15 | `UNSUPPORTED` | the change adds tests oxred cannot address: in a language without an adapter (Swift, Rust, ...), or ones the runner reports but the diff parse cannot identify (`unidentified_test`); when such tests are the only change (no production file), the verdict is `NO_PROD_CHANGE` instead — a mixed diff that also touches production keeps `UNSUPPORTED` |
+| 15 | `UNSUPPORTED` | the change adds tests oxred cannot address: in a language without an adapter (Swift, Rust, ...), or ones the runner reports but the diff parse cannot identify (`unidentified_test`); when the change has no test of a supported runner and touches no production file, the verdict is `NO_PROD_CHANGE` instead, and a diff that also touches production keeps `UNSUPPORTED` |
 | 16 | `HOLDOUT_FAILS` | held-out tests fail on head |
 | 17 | `REGRESSION` | a pre-existing test passed at the merge-base and fails at head, twice |
 | 18 | `FLAGGED` | every test is `RED`, but a `--fail-on` finding fired (by default: runner config changed on a line that can steer tests) |
