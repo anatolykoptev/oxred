@@ -55,7 +55,8 @@
           "type": "style",
           "hidden": true
         }
-      ]
+      ],
+      "release-as": "0.2.0"
     }
   }
 }
