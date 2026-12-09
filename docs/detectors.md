@@ -18,7 +18,7 @@ All patterns live in one table per language (`patterns.go`). Most detectors repo
 | `unidentified_test` | the runner reports a new test the diff parse did not find (suite method, `TestCase` class, Fuzz/Example, computed name; also the `UNSUPPORTED` verdict) |
 | `reads_prod_source` | a target test reads production source text: it goes RED on any edit, not on behaviour |
 | `uncovered_change` | a changed production line no diff-derived test executes (the coverage step). Review only: execution is not assertion, and an error path may be unreachable by design |
-| `possibly_duplicate_test` | every line mutant of a changed Go production line that the diff-derived tests miss is killed by a pre-existing test of the package, named in the finding: the new test may duplicate it. Review only |
+| `possibly_duplicate_test` | every line mutant of a changed Go production line that the diff-derived tests miss (among the sampled mutants with a conclusive result) is killed by a pre-existing test of the package; the finding names every test that killed one: the new test may duplicate them. Advisory: review only, and `--fail-on` refuses it, so it never changes the verdict |
 | `surviving_mutant` | a changed Go production line no diff-derived test notices when mutated: the line mutant pass built a mutant of the line and no test that passed at head kills it, neither a diff-derived one nor, in the whole-package recheck, a pre-existing one. Review only: an equivalent mutant can survive; gated by an explicit `--fail-on surviving_mutant` |
 
 Review-only findings carry `"review_only": true`; findings that turned a RED

@@ -27,7 +27,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--timeout D` | timeout per test command (default 10m): SIGTERM to the whole process group, SIGKILL 30 s later |
 | `--max-mutants N` | cap on single-unit reverts in the last fallback and, separately, on the line mutants of the changed Go lines (default 16; each pass capped separately) |
 | `--json FILE` | write the JSON summary there instead of stdout |
-| `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error |
+| `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error, and so is the advisory-only `possibly_duplicate_test` |
 | `--no-p2p` | skip the merge-base PASS_TO_PASS run (PASS_TO_PASS means pre-existing tests passing at the merge-base and at head). This turns off two gates, REGRESSION and the unidentified-test check; the JSON says `"gates": "off: ..."` and the text report prints it |
 | `--no-coverage` | skip the coverage run of the changed lines; the JSON reports `"coverage": {"supported": false, "reason": "off: --no-coverage"}` and nothing is measured |
 | `--no-line-mutants` | skip the review-only line mutant pass of the changed Go production lines |

@@ -298,12 +298,19 @@ func lineMutFindings(r *report, det string) []finding {
 
 // lineMutRan: a run summary whose variant name ends with suffix exists.
 func lineMutRan(r *report, suffix string) bool {
+	return lineMutRuns(r, "", suffix) > 0
+}
+
+// lineMutRuns counts the run summaries whose variant name has prefix and
+// suffix.
+func lineMutRuns(r *report, prefix, suffix string) int {
+	n := 0
 	for _, s := range r.Runs {
-		if strings.HasSuffix(s.Variant, suffix) {
-			return true
+		if strings.HasPrefix(s.Variant, prefix) && strings.HasSuffix(s.Variant, suffix) {
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // A pre-existing test is not a target of the mutant runs, but each survivor
@@ -411,8 +418,9 @@ func TestLineMutantsExistingNoKill(t *testing.T) {
 	if s := lineMutFindings(r, "surviving_mutant"); len(s) != 2 {
 		t.Errorf("surviving_mutant findings %+v, want 2", s)
 	}
-	if !lineMutRan(r, "#full") {
-		t.Errorf("no #full run of a survivor: %+v", r.Runs)
+	// one #full run per survivor, the head baseline not counted
+	if n := lineMutRuns(r, "line_mutant ", "#full"); n != 2 {
+		t.Errorf("%d mutant #full runs, want 2: %+v", n, r.Runs)
 	}
 }
 
@@ -444,6 +452,181 @@ func TestLineMutantsExistingFailsAtHead(t *testing.T) {
 	}
 	if !lineMutRan(r, "line_mutants head#full") {
 		t.Errorf("no head#full run: %+v", r.Runs)
+	}
+}
+
+// isBigAboveTest is the one-sided new test of the IsBig fixtures.
+const isBigAboveTest = "package fx\n\nimport \"testing\"\n\nfunc TestIsBigAbove(t *testing.T) {\n\tif !IsBig(20) { t.Fatal(\"big\") }\n}\n"
+
+// A seeded fuzz target the PR adds is no target of the diff parse and, under
+// --no-p2p, no unidentified_test either; its seed fails under both
+// survivors. It did not exist at the merge base, so it never kills.
+// Mutation: drop the base-function check from existingPassing and this
+// fails by assertion (killed_by_existing 2).
+func TestLineMutantsNewFuzzNotExisting(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   isBigBase,
+	}, map[string]string{
+		"m.go": isBigHead,
+		"m_test.go": isBigAboveTest + "\nfunc FuzzIsBig(f *testing.F) {\n\tf.Add(10)\n\tf.Fuzz(func(t *testing.T, x int) {\n" +
+			"\t\tif IsBig(x) && x <= 10 { t.Fatal(\"small\") }\n\t})\n}\n",
+	})
+	r := f.run("--no-p2p")
+	if r.LineMutants == nil {
+		t.Fatalf("no line_mutants report: %+v", r.Tried)
+	}
+	lm := *r.LineMutants
+	if lm.KilledByExisting != 0 || lm.Survived != 2 {
+		t.Errorf("line mutants %+v, want killed_by_existing 0, survived 2: FuzzIsBig is new in the PR", lm)
+	}
+	if d := lineMutFindings(r, "possibly_duplicate_test"); len(d) != 0 {
+		t.Errorf("possibly_duplicate_test findings %+v, want none", d)
+	}
+}
+
+// TestUsesReady passes only after TestSetReady ran in the same binary, and
+// fails once (a marker file) when IsBig(10) is true. Under gt-to-ge it
+// fails in the mutant's #full run; a confirmation that ran it alone would
+// fail for want of the setup test and credit a kill on a flaky failure. The
+// #full-confirm run repeats the whole selection, where it passes.
+// Mutation: confirm with only the candidate keys (only = their keys) in
+// fullKill and this fails by assertion (killed_by_existing 1).
+func TestLineMutantsConfirmSameSelection(t *testing.T) {
+	marker := fmt.Sprintf("oxred-fixture-marker-%d", time.Now().UnixNano())
+	old := "package fx\n\nimport (\n\t\"os\"\n\t\"path/filepath\"\n\t\"testing\"\n)\n\nvar ready bool\n\n" +
+		"func TestSetReady(t *testing.T) { ready = true }\n\n" +
+		"func TestUsesReady(t *testing.T) {\n\tif !ready { t.Fatal(\"setup missing\") }\n" +
+		"\tif IsBig(10) {\n\t\tp := filepath.Join(os.TempDir(), \"" + marker + "\")\n" +
+		"\t\tif _, err := os.Stat(p); err != nil {\n\t\t\t_ = os.WriteFile(p, nil, 0o644)\n\t\t\tt.Fatal(\"first\")\n\t\t}\n\t}\n}\n"
+	f := newFixture(t, map[string]string{
+		"go.mod":      goMod,
+		"m.go":        isBigBase,
+		"old_test.go": old,
+	}, map[string]string{
+		"m.go":      isBigHead,
+		"m_test.go": isBigAboveTest,
+	})
+	r := f.run()
+	if r.LineMutants == nil {
+		t.Fatalf("no line_mutants report: %+v", r.Tried)
+	}
+	lm := *r.LineMutants
+	if lm.KilledByExisting != 0 || lm.Survived != 2 {
+		t.Errorf("line mutants %+v, want killed_by_existing 0, survived 2: the failure did not repeat in the same selection", lm)
+	}
+	if n := lineMutRuns(r, "line_mutant ", "#full-confirm"); n != 1 {
+		t.Errorf("%d #full-confirm runs, want 1 (the failure must be confirmed): %+v", n, r.Runs)
+	}
+}
+
+// judgeFull: a kill needs the same eligible key to fail in #full and in
+// #full-confirm; a deadline is no evidence, and when the pass budget is gone
+// the survivor is unfinished. Mutation: accept any eligible failure in the
+// confirm run, or report a deadline-cut recheck as checked, and this fails
+// by assertion.
+func TestLineMutantsJudgeFull(t *testing.T) {
+	el := map[string]bool{"fx::TestA": true, "fx::TestB": true}
+	failA := runResult{Tests: map[string]tres{"fx::TestA": {O: oFail}, "fx::TestB": {O: oPass}}}
+	failB := runResult{Tests: map[string]tres{"fx::TestA": {O: oPass}, "fx::TestB": {O: oFail}}}
+	failBoth := runResult{Tests: map[string]tres{"fx::TestA": {O: oFail}, "fx::TestB": {O: oFail}}}
+	failC := runResult{Tests: map[string]tres{"fx::TestC": {O: oFail}}}
+	cut := runResult{Deadline: true, Tests: map[string]tres{"fx::TestA": {O: oFail}}}
+	for _, c := range []struct {
+		name          string
+		full, confirm runResult
+		budget        bool
+		want          []string
+		checked       bool
+	}{
+		{"same key twice", failA, failA, true, []string{"TestA"}, true},
+		{"other key in confirm", failA, failB, true, nil, true},
+		{"both keys twice", failBoth, failBoth, true, []string{"TestA", "TestB"}, true},
+		{"not eligible", failC, failC, true, nil, true},
+		{"confirm cut, budget gone", failA, cut, false, nil, false},
+		{"full cut, budget left", cut, runResult{}, true, nil, true},
+	} {
+		got, checked, err := judgeFull(el, c.full, c.confirm, c.budget)
+		if err != nil || !slices.Equal(got, c.want) || checked != c.checked {
+			t.Errorf("%s: %v checked %v (err %v), want %v checked %v", c.name, got, checked, err, c.want, c.checked)
+		}
+	}
+}
+
+// Inside the pass every test command's termination deadline is clamped to
+// the pass's absolute end. Mutation: drop the passDeadline clamp from
+// procTimeout and this fails by assertion.
+func TestLineMutantsPassDeadline(t *testing.T) {
+	rc := &runCtx{opt: &options{timeout: 10 * time.Minute}, mutTimeout: time.Minute}
+	if d := rc.procTimeout(); d != time.Minute+runGrace {
+		t.Fatalf("no pass deadline: %v, want %v", d, time.Minute+runGrace)
+	}
+	rc.passDeadline = time.Now().Add(5 * time.Second)
+	if d := rc.procTimeout(); d > 5*time.Second || d <= 0 {
+		t.Errorf("5 s before the pass deadline: %v, want at most 5s", d)
+	}
+	rc.passDeadline = time.Now().Add(-time.Second)
+	if d := rc.procTimeout(); d != time.Millisecond {
+		t.Errorf("past the pass deadline: %v, want 1ms (a timer, never none)", d)
+	}
+}
+
+// The PR changes package fx and adds its only test to package use; the old
+// test of fx kills both survivors. The recheck runs the mutant's own package
+// too. Mutation: drop the mutant's own package from fullUnits and this fails
+// by assertion (killed_by_existing 0).
+func TestLineMutantsOwnPackage(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":         goMod,
+		"fx/m.go":        isBigBase,
+		"fx/old_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestIsBigOld(t *testing.T) {\n\tif IsBig(10) { t.Fatal(\"old\") }\n}\n",
+	}, map[string]string{
+		"fx/m.go":         isBigHead,
+		"use/use_test.go": "package use\n\nimport (\n\t\"testing\"\n\n\t\"fx/fx\"\n)\n\nfunc TestUseBig(t *testing.T) {\n\tif !fx.IsBig(20) { t.Fatal(\"big\") }\n}\n",
+	})
+	r := f.run()
+	if r.LineMutants == nil {
+		t.Fatalf("no line_mutants report: %+v", r.Tried)
+	}
+	lm := *r.LineMutants
+	if lm.KilledByExisting != 2 || lm.Survived != 0 {
+		t.Errorf("line mutants %+v, want killed_by_existing 2, survived 0", lm)
+	}
+}
+
+// Three old tests kill the survivors of line 4: TestSmallFive only
+// return-true, TestTenNotFive only gt-to-ge, TestBoundaryTen both (it sorts
+// first, so the other two are only ever second killers, and gt-to-ge is the
+// second mutant). The note names all three.
+// Mutation: name only the first killer of a mutant, or only the first
+// mutant's killers, and this fails by assertion.
+func TestLineMutantsAllKillersNamed(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   isBigBase,
+		"old_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestSmallFive(t *testing.T) {\n\tif IsBig(5) { t.Fatal(\"five\") }\n}\n\n" +
+			"func TestBoundaryTen(t *testing.T) {\n\tif IsBig(10) { t.Fatal(\"ten\") }\n}\n\n" +
+			"func TestTenNotFive(t *testing.T) {\n\tif IsBig(10) && !IsBig(5) { t.Fatal(\"ten, not five\") }\n}\n",
+	}, map[string]string{
+		"m.go":      isBigHead,
+		"m_test.go": isBigAboveTest,
+	})
+	r := f.run()
+	d := lineMutFindings(r, "possibly_duplicate_test")
+	if len(d) != 1 || !strings.Contains(d[0].Text, "TestSmallFive") || !strings.Contains(d[0].Text, "TestBoundaryTen") || !strings.Contains(d[0].Text, "TestTenNotFive") || !strings.Contains(d[0].Note, "sampled") {
+		t.Errorf("possibly_duplicate_test findings %+v, want one note naming TestBoundaryTen, TestSmallFive and TestTenNotFive, qualified to sampled mutants", d)
+	}
+}
+
+// possibly_duplicate_test is advisory: --fail-on refuses it, so the line
+// mutant pass can never turn a verdict through it. Mutation: drop the
+// advisoryOnly check from parseFailOn and this fails by assertion.
+func TestLineMutantsDuplicateNotGateable(t *testing.T) {
+	if _, err := parseFailOn("possibly_duplicate_test"); err == nil || !strings.Contains(err.Error(), "advisory") {
+		t.Errorf("--fail-on possibly_duplicate_test: err %v, want an advisory-only refusal", err)
+	}
+	if _, err := parseFailOn("surviving_mutant"); err != nil {
+		t.Errorf("--fail-on surviving_mutant: %v, want accepted", err)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -24,8 +25,14 @@ var detectors = []string{
 	"surviving_mutant", "swallowed", "tautology", "test_env_branch", "uncovered_change", "unidentified_test", "weakened_assert",
 }
 
+// advisoryOnly detectors are review-only notes --fail-on refuses: they may
+// never turn a verdict (possibly_duplicate_test comes from the line mutant
+// pass, which never changes the verdict or the exit code).
+var advisoryOnly = map[string]bool{"possibly_duplicate_test": true}
+
 // parseFailOn turns "a,b" into a set; "none" or "" is empty. Unknown names
-// are an error: a typo that gates nothing would be silent.
+// are an error: a typo that gates nothing would be silent. An advisory-only
+// detector is an error too.
 func parseFailOn(v string) (map[string]bool, error) {
 	out := map[string]bool{}
 	if v == "" || v == "none" {
@@ -33,12 +40,17 @@ func parseFailOn(v string) (map[string]bool, error) {
 	}
 	for _, n := range strings.Split(v, ",") {
 		n = strings.TrimSpace(n)
-		ok := false
-		for _, d := range detectors {
-			ok = ok || d == n
+		if advisoryOnly[n] {
+			return nil, fmt.Errorf("--fail-on: %q is advisory only and cannot gate", n)
 		}
-		if !ok {
-			return nil, fmt.Errorf("--fail-on: unknown detector %q (known: %s)", n, strings.Join(detectors, ", "))
+		if !slices.Contains(detectors, n) {
+			var gateable []string
+			for _, d := range detectors {
+				if !advisoryOnly[d] {
+					gateable = append(gateable, d)
+				}
+			}
+			return nil, fmt.Errorf("--fail-on: unknown detector %q (known: %s)", n, strings.Join(gateable, ", "))
 		}
 		out[n] = true
 	}

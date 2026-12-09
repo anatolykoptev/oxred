@@ -126,17 +126,24 @@ pass only; for the single-unit mutants a go timeout is no failure, and the
 targets it left without a result are retried one by one.
 
 A mutant that survives the diff-derived tests is rerun once with the whole
-package's tests (the `#full` run), in the same sandbox and inside the same
-`--timeout`. A pre-existing test kills it only when it is not a diff-derived
-test, passed in one whole-package run of unmutated head (made once, the first
-time a survivor needs it), fails under the mutant and fails again in one
-confirmation run (`#full-confirm`). Such a mutant is not a finding: it counts
+package's tests (the `#full` run: the packages of the diff-derived tests plus
+the mutant's own package), in the same sandbox and inside the same
+`--timeout`: the pass has one absolute deadline, and every test command of it
+is ended at that deadline at the latest. A pre-existing test kills it only
+when it is not a diff-derived test, existed at the merge base (a top-level
+test function of that name in the package's merge-base `_test.go` files, so a
+test the PR adds that the diff parse missed never counts), passed in one
+whole-package run of unmutated head (made once, the first time a survivor
+needs it), fails under the mutant and fails again in one confirmation run
+(`#full-confirm`) over the same selection. Such a mutant is not a finding: it counts
 as `killed_by_existing`, and a changed line whose every survivor was killed
-this way gets one review-only `possibly_duplicate_test` note naming the old
-test, since the PR's new test adds nothing for that line. A full run that did
+this way gets one advisory `possibly_duplicate_test` note naming every old
+test that killed one of them, since the PR's new test adds nothing for that
+line; it covers only the sampled mutants with a conclusive result, and
+`--fail-on` refuses it. A full run that did
 not build, or that hit oxred's termination deadline, leaves the mutant a
-survivor; when the budget runs out, the remaining survivors stay survivors
-and the tried note counts them (`N survivors not rechecked at the time
+survivor; when the budget runs out (also in the middle of a recheck), the
+remaining survivors stay survivors and the tried note counts them (`N survivors not rechecked at the time
 budget`). The note counts `K killed, E killed by an existing test, S
 survived`. Each survivor left becomes one review-only `surviving_mutant`
 finding naming the operator, the original text and the replacement. An equivalent mutant survives by construction, so a

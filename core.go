@@ -41,6 +41,9 @@ type runCtx struct {
 	// scaled from the measured head run (runLineMutants); 0 = the --timeout
 	// default. The process-group kill of those runs gets runGrace on top.
 	mutTimeout time.Duration
+	// passDeadline: the absolute end of the line mutant pass (start +
+	// --timeout); zero outside it. No test command of the pass outlives it.
+	passDeadline time.Time
 }
 
 func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }
@@ -86,11 +89,19 @@ func (rc *runCtx) goTimeout() time.Duration {
 // SIGKILL up to killGrace later) of one test command: --timeout, or for a
 // line mutant run its own go test -timeout plus runGrace. The line mutant
 // pass runs only when that fits in --timeout (lineMutants).
+//
+// Inside the line mutant pass the deadline is also clamped to the pass's
+// absolute end (passDeadline), never below one millisecond: a command
+// started near the end is ended by the same SIGTERM/SIGKILL path at it.
 func (rc *runCtx) procTimeout() time.Duration {
+	d := rc.opt.timeout
 	if rc.mutTimeout > 0 {
-		return rc.mutTimeout + runGrace
+		d = rc.mutTimeout + runGrace
 	}
-	return rc.opt.timeout
+	if !rc.passDeadline.IsZero() {
+		d = max(time.Millisecond, min(d, time.Until(rc.passDeadline)))
+	}
+	return d
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
