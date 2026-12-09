@@ -376,6 +376,30 @@ func TestGoMixedDiffTwoStubsDifferentTreesInconclusive(t *testing.T) {
 	}
 }
 
+// Two new files declare the same name in different packages: a.Value and
+// b.Value. The fine-revert tree checks a.Value (m.go still returns 1) and the
+// head tree checks b.Value (m.go returns 2), so the stub of a.Value kills on
+// one tree and the stub of b.Value on the other. A stub is identified by
+// (file, name): the shared name "stub func Value" must not make the
+// intersection non-empty.
+// Mutation: identify stubs by name alone (drop the file from the stub key) and
+// this fails by assertion (RED).
+func TestGoMixedDiffSameNameStubsDifferentFilesInconclusive(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":   "package fx\n\nfunc Old() int { return 2 }\n",
+		"a/a.go": "package a\n\nfunc Value() int { return 1 }\n",
+		"b/b.go": "package b\n\nfunc Value() int { return 1 }\n",
+		"x_test.go": "package fx\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n\n\t\"fx/a\"\n\t\"fx/b\"\n)\n\n" +
+			"func TestSameName(t *testing.T) {\n\tdata, err := os.ReadFile(\"m.go\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+			"\tif strings.Contains(string(data), \"return 2\") {\n\t\tif b.Value() != 1 {\n\t\t\tt.Fatal(\"b\")\n\t\t}\n\t\treturn\n\t}\n\tif a.Value() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "INCONCLUSIVE", map[string]string{"TestSameName": vInconclusive})
+}
+
 // With --max-mutants 0 no stub runs; the recorded fine-revert pass must stay
 // NOT_RED (fine_revert), not turn into a BUILD_ONLY that claims nothing built.
 // Mutation: drop the restore loop after the stub rung in execute and this

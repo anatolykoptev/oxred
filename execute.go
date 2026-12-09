@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -202,6 +203,10 @@ func (r *runner) goPkgNames(ctx context.Context, file string) map[string]bool {
 	}
 	return names
 }
+
+// key is the identity of a mutant: its file and id. An id alone is the
+// declaration name, which two new files can share.
+func (m mutant) key() string { return m.file + "\x00" + m.id }
 
 type mutant struct {
 	id, file string
@@ -692,15 +697,15 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 			for _, tg := range passed {
 				if len(killedFine[tg.key]) > 0 {
 					killed = append(killed, tg)
-					for _, id := range killedFine[tg.key] {
-						cand[id] = true
+					for _, k := range killedFine[tg.key] {
+						cand[k] = true
 					}
 				}
 			}
 			if len(killed) > 0 {
 				var candStubs []mutant
 				for _, m := range newStubs {
-					if cand[m.id] {
+					if cand[m.key()] {
 						candStubs = append(candStubs, m)
 					}
 				}
@@ -710,13 +715,14 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 				}
 				for _, tg := range killed {
 					both := map[string]bool{}
-					for _, id := range killedHead[tg.key] {
-						both[id] = true
+					for _, k := range killedHead[tg.key] {
+						both[k] = true
 					}
 					var ids []string
-					for _, id := range killedFine[tg.key] {
-						if both[id] {
-							ids = append(ids, id)
+					for _, m := range candStubs {
+						k := m.key()
+						if both[k] && slices.Contains(killedFine[tg.key], k) {
+							ids = append(ids, m.file+": "+m.id)
 						}
 					}
 					if len(ids) > 0 {
@@ -885,6 +891,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 		muts = muts[:max]
 	}
 	killed := map[string][]string{}
+	killedKeys := map[string][]string{} // target -> mutant.key() of its kills
 	survived := map[string]bool{}
 	for _, m := range muts {
 		files := map[string][]byte{}
@@ -915,6 +922,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 		for _, tg := range cand {
 			if r.failKind(tg, again.get(tg.key, tg.unit)) == oFail {
 				killed[tg.key] = append(killed[tg.key], m.id)
+				killedKeys[tg.key] = append(killedKeys[tg.key], m.key())
 				mr.Killed = append(mr.Killed, tg.key)
 			}
 		}
@@ -938,7 +946,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 		}
 	}
 	r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("%d single-unit reverts", len(muts))})
-	return killed, nil
+	return killedKeys, nil
 }
 
 func builtUnits(ms []mutantReport, key string) []string {
