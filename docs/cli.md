@@ -54,7 +54,7 @@ git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
 ## `oxred stats`
 
 ```
-oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR]
+oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR] [--import-owner OWNER]
 ```
 
-Reads the [run history](history.md) and prints runs per verdict, per repo and per ISO week, how many runs flagged a problem, and how many pull requests went from a flagged verdict to `RED` in a later run. `--since` takes `YYYY-MM-DD` or RFC 3339; `--repo` takes `owner/name` or just `name`; `--json` prints the same numbers as JSON. `--import DIR` first backfills the history from the summary files in DIR (what `--json FILE` wrote), skipping runs already recorded.
+Reads the [run history](history.md) and prints runs per verdict, per repo and per ISO week, how many runs flagged a problem, and how many pull requests went from a flagged verdict to `RED` in a later run. `--since` takes `YYYY-MM-DD` or RFC 3339; `--repo` takes `owner/name` (a bare name takes `--import-owner`); `--json` prints the same numbers as JSON. `--import DIR` first backfills the history from the summary files in DIR (what `--json FILE` wrote), skipping runs already recorded; `--import-owner OWNER` is the owner given to bare repo names (default: the owner of the current directory's `origin`). See [Run history](history.md#repo-identity).

@@ -30,7 +30,7 @@ func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 const usageText = `oxred: do a change's new tests fail on the code before the change?
 
 usage: oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
-       oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR]
+       oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR] [--import-owner OWNER]
 
 Revisions: --base and --head are any commits; the check runs from
 merge-base(base, head) to head. --pr N asks gh for the PR's base and head.
@@ -114,6 +114,13 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return exitCodes["USAGE"]
 	}
 	o.repo = abs
+	if !noHistory && o.jsonOut != "" {
+		// --json truncates its file: it must never be the history.
+		if hp, herr := historyPath(historyFile); herr == nil && samePath(o.jsonOut, hp) {
+			fmt.Fprintf(stderr, "oxred: --json and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
+			return exitCodes["USAGE"]
+		}
+	}
 	unlock, err := lockHost(stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred: lock:", err)
@@ -133,19 +140,22 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		rep.Error = err.Error()
 	}
 	writeHuman(stderr, rep)
-	if !noHistory && rep.Verdict != "USAGE" {
-		recordRun(stderr, historyFile, o, rep)
-	}
 	b, _ := json.MarshalIndent(rep, "", "  ")
+	code := rep.ExitCode
 	if o.jsonOut != "" {
 		if err := os.WriteFile(o.jsonOut, append(b, '\n'), 0o644); err != nil {
 			fmt.Fprintln(stderr, "oxred:", err)
-			return exitCodes["ERROR"]
+			code = exitCodes["ERROR"]
 		}
 	} else {
 		fmt.Fprintln(stdout, string(b))
 	}
-	return rep.ExitCode
+	// History goes last: creating its directory must not change whether the
+	// summary write above succeeds, and it never changes the exit code.
+	if !noHistory && rep.Verdict != "USAGE" {
+		recordRun(stderr, historyFile, o, rep)
+	}
+	return code
 }
 
 // lockHost serialises oxred runs on one machine: one test run at a time.

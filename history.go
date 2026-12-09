@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -116,25 +117,81 @@ func historyPath(flagVal string) (string, error) {
 	return filepath.Join(home, ".local", "state", "oxred", "history.jsonl"), nil
 }
 
-// appendHistory appends the record as one line with a single O_APPEND write,
-// so concurrent runs never interleave inside a line.
-func appendHistory(path string, h histRecord) error {
+// withHistory opens the history file for appending under an exclusive
+// advisory flock and runs fn. The lock serialises writers (runs and imports)
+// so a tail repair and the append after it are one step.
+func withHistory(path string, fn func(f *os.File) error) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn(f)
+}
+
+// appendRecord writes the record as one line with a single write. A file
+// that does not end in a newline (an earlier write cut short by a full disk)
+// gets one first, in the same write, so the new record starts its own line;
+// the cut-off fragment stays a line of its own that the reader counts as
+// skipped.
+func appendRecord(f *os.File, h histRecord) error {
 	b, err := json.Marshal(h)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
+	b = append(b, '\n')
+	if fi, err := f.Stat(); err == nil && fi.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], fi.Size()-1); err == nil && last[0] != '\n' {
+			b = append([]byte{'\n'}, b...)
+		}
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
+	_, err = f.Write(b)
+	return err
+}
+
+func appendHistory(path string, h histRecord) error {
+	return withHistory(path, func(f *os.File) error { return appendRecord(f, h) })
+}
+
+// samePath reports whether two paths name the same file, existing or not:
+// the same inode, or the same name once the parent directory's symlinks are
+// resolved.
+func samePath(a, b string) bool {
+	if sa, ea := os.Stat(a); ea == nil {
+		if sb, eb := os.Stat(b); eb == nil {
+			return os.SameFile(sa, sb)
+		}
 	}
-	_, werr := f.Write(append(b, '\n'))
-	if cerr := f.Close(); werr == nil {
-		werr = cerr
+	canon := func(p string) string {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return p
+		}
+		if d, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
+			return filepath.Join(d, filepath.Base(abs))
+		}
+		return abs
 	}
-	return werr
+	return canon(a) == canon(b)
+}
+
+// canonRepo is the one repo identity used for import dedup, grouping and
+// filtering: lower-case owner/name. A bare name takes defaultOwner when there
+// is one (the importer's --import-owner), otherwise stays bare.
+func canonRepo(repo, defaultOwner string) string {
+	repo = strings.ToLower(strings.TrimSpace(repo))
+	if repo != "" && !strings.Contains(repo, "/") && defaultOwner != "" {
+		return strings.ToLower(defaultOwner) + "/" + repo
+	}
+	return repo
 }
 
 // recordRun appends the run to the history. A failure prints one warning and
@@ -143,7 +200,7 @@ func recordRun(stderr io.Writer, flagPath string, o *options, rep *report) {
 	path, err := historyPath(flagPath)
 	if err == nil {
 		h := recordOf(rep)
-		h.TS = time.Now().UTC().Format(time.RFC3339)
+		h.TS = time.Now().UTC().Format(time.RFC3339Nano)
 		h.Version = oxredVersion()
 		h.PR = o.pr
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -214,7 +271,11 @@ func readHistory(path string) ([]histRecord, int, error) {
 			continue
 		}
 		var h histRecord
-		if json.Unmarshal([]byte(line), &h) != nil || h.Verdict == "" || h.TS == "" {
+		if json.Unmarshal([]byte(line), &h) != nil || h.Verdict == "" {
+			bad++
+			continue
+		}
+		if _, err := time.Parse(time.RFC3339Nano, h.TS); err != nil {
 			bad++
 			continue
 		}

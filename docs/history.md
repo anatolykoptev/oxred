@@ -4,9 +4,9 @@ Every run appends one JSON line to a history file, so you can see over time how 
 
 ## Where it lives
 
-`--history PATH`, else `OXRED_HISTORY`, else `$XDG_STATE_HOME/oxred/history.jsonl`; without `XDG_STATE_HOME`, `~/Library/Application Support/oxred/history.jsonl` on macOS and `~/.local/state/oxred/history.jsonl` elsewhere. `--no-history` turns it off for a run. The file is created `0600` in a `0700` directory because it names the repositories you check.
+`--history PATH`, else `OXRED_HISTORY`, else `$XDG_STATE_HOME/oxred/history.jsonl`; without `XDG_STATE_HOME`, `~/Library/Application Support/oxred/history.jsonl` on macOS and `~/.local/state/oxred/history.jsonl` elsewhere. `--no-history` turns it off for a run. Timestamps keep sub-second precision and `stats` orders by instant. The file is created `0600` in a `0700` directory because it names the repositories you check.
 
-Each record is written with a single `O_APPEND` write, so concurrent runs do not interleave inside a line. If the write fails, oxred prints one warning to stderr; the verdict and the exit code are unchanged. Runs rejected for bad arguments (`USAGE`) are not recorded; a run that failed after starting (`ERROR`) is.
+Each record is written with a single `O_APPEND` write under an advisory lock (`flock`), so concurrent runs and imports do not interleave inside a line. If the file does not end in a newline (an earlier write cut short by a full disk), the next append starts with one, and the cut-off fragment is counted as a skipped line by `stats`. `--json` may not name the history file (a usage error), because oxred truncates its `--json` file. If the write fails, oxred prints one warning to stderr; the verdict and the exit code are unchanged. Runs rejected for bad arguments (`USAGE`) are not recorded; a run that failed after starting (`ERROR`) is.
 
 ## Record
 
@@ -31,7 +31,7 @@ Zero-valued counters are omitted.
 
 ## What "flagged a problem" means
 
-A run flagged a problem when its verdict is anything except `RED`, `NO_PROD_CHANGE`, `UNSUPPORTED`, `INCONCLUSIVE`, `USAGE` and `ERROR`: `NOT_RED`, `PARTIAL`, `BUILD_ONLY`, `HEAD_FAILS`, `NO_TESTS`, `HOLDOUT_FAILS`, `REGRESSION`, `FLAGGED`. The code derives the set from the verdict table: every verdict in the table flags a problem unless it is listed in `notFlagging` (`stats.go`), so a new verdict counts as flagging until someone decides otherwise. `USAGE` and `ERROR` are tool outcomes, not findings about the change, which is the one place this goes beyond the four named non-flagging verdicts.
+A run flagged a problem when its verdict is one of the [verdicts](verdicts.md#verdicts-and-exit-codes) that reports something about the change. In code, every verdict in the exit-code table (`exitCodes`, `core.go`) flags a problem unless it is listed in `notFlagging` (`stats.go`): the passing verdict, the verdicts with nothing for oxred to judge, the inconclusive one, and the two tool outcomes (`USAGE`, `ERROR`). A new verdict therefore counts as flagging until someone lists it there. `oxred stats` prints a FLAGS column per verdict, which is the current answer.
 
 For a pull request with several runs (same repo and `pr`, ordered by time), `stats` counts it as fixed after oxred complained when a run with a flagging verdict is followed by a later `RED` run. Runs without `--pr` are not followed.
 
@@ -39,6 +39,10 @@ For a pull request with several runs (same repo and `pr`, ordered by time), `sta
 
 See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `by_verdict`, `by_repo`, `by_week` and a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`). Lines that are not valid records are skipped and counted in `skipped_lines`.
 
+## Repo identity
+
+One resolver (`canonRepo`) is used for import dedup, grouping and `--repo`: the lower-case `owner/name`. A bare name (an imported summary, or an older record) takes `--import-owner OWNER`, defaulting to the owner of the current directory's `origin` remote; with neither it stays bare, and then `acme/widget` and `widget` are different repos. `--repo` goes through the same resolver, so `--repo widget` and `--repo acme/widget` select the same runs.
+
 ## Backfill
 
-`oxred stats --import DIR` appends one record per summary file (the `--json FILE` output) in DIR that is not already in the history. The summary holds only a checkout path, so the repo and PR number are read from a file name of the form `<repo>-<pr>.json` (the shape `oxred` review lanes write), the time is the file's modification time, and `version` is `import`. Imported repos therefore carry a bare name, while live runs carry `owner/name`; `stats --repo NAME` matches both. Duplicates are recognised by (repo, pr, head SHA) and skipped.
+`oxred stats --import DIR` appends one record per summary file (the `--json FILE` output) in DIR that is not already in the history. The summary holds only a checkout path, so the repo and PR number are read from a file name of the form `<repo>-<pr>.json` (the shape the review lanes write), the repo takes the owner above, the time is the file's modification time, and `version` is `import`. Duplicates are recognised by (repo, pr, head SHA) and skipped; the check and the appends run under the history lock, so overlapping imports cannot both add a run. The command prints the owner it used.

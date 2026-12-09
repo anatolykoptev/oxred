@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -60,19 +61,25 @@ type prStats struct {
 	FlaggedThenRed int `json:"flagged_then_red"`
 }
 
-func computeStats(recs []histRecord, since time.Time, repo string) statsOut {
+func computeStats(recs []histRecord, since time.Time, repo, owner string) statsOut {
 	s := statsOut{ByVerdict: map[string]int{}, ByRepo: map[string]repoStat{}, ByWeek: map[string]repoStat{}}
 	type key struct {
 		repo string
 		pr   int
 	}
-	seq := map[key][]histRecord{}
+	type timed struct {
+		histRecord
+		at time.Time
+	}
+	seq := map[key][]timed{}
+	want := canonRepo(repo, owner)
 	for _, h := range recs {
-		ts, err := time.Parse(time.RFC3339, h.TS)
+		ts, err := time.Parse(time.RFC3339Nano, h.TS)
 		if err != nil || ts.Before(since) {
 			continue
 		}
-		if repo != "" && h.Repo != repo && !strings.HasSuffix(h.Repo, "/"+repo) {
+		h.Repo = canonRepo(h.Repo, owner)
+		if want != "" && h.Repo != want {
 			continue
 		}
 		fl := flagsProblem(h.Verdict)
@@ -91,14 +98,14 @@ func computeStats(recs []histRecord, since time.Time, repo string) statsOut {
 		s.ByRepo[h.Repo], s.ByWeek[wk] = rs, ws
 		if h.PR > 0 {
 			k := key{h.Repo, h.PR}
-			seq[k] = append(seq[k], h)
+			seq[k] = append(seq[k], timed{h, ts})
 		}
 	}
 	if s.Runs > 0 {
 		s.FlaggedPct = float64(s.Flagged) * 100 / float64(s.Runs)
 	}
 	for _, rs := range seq {
-		sort.SliceStable(rs, func(i, j int) bool { return rs[i].TS < rs[j].TS })
+		sort.SliceStable(rs, func(i, j int) bool { return rs[i].at.Before(rs[j].at) })
 		s.PRs.Distinct++
 		if len(rs) > 1 {
 			s.PRs.Rerun++
@@ -168,7 +175,8 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	hist := fs.String("history", "", "history file (default: $OXRED_HISTORY, else the OS state directory)")
 	since := fs.String("since", "", "only runs on or after this date (YYYY-MM-DD or RFC 3339)")
-	repo := fs.String("repo", "", "only this repo (owner/name, or just name)")
+	repo := fs.String("repo", "", "only this repo (owner/name; a bare name takes the --import-owner owner)")
+	owner := fs.String("import-owner", "", "owner for bare repo names (imports, older records, --repo); default: the owner of this directory's origin remote")
 	asJSON := fs.Bool("json", false, "print JSON")
 	imp := fs.String("import", "", "backfill the history from the summary JSON files in this directory, then print the stats")
 	if err := fs.Parse(args); err != nil {
@@ -185,7 +193,7 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 	if *since != "" {
 		t, err := time.Parse("2006-01-02", *since)
 		if err != nil {
-			t, err = time.Parse(time.RFC3339, *since)
+			t, err = time.Parse(time.RFC3339Nano, *since)
 		}
 		if err != nil {
 			fmt.Fprintf(stderr, "oxred stats: --since %q: use YYYY-MM-DD or RFC 3339\n", *since)
@@ -198,20 +206,27 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "oxred stats:", err)
 		return exitCodes["ERROR"]
 	}
+	if *owner == "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		if r := repoName(ctx, "."); strings.Contains(r, "/") {
+			*owner = strings.SplitN(r, "/", 2)[0]
+		}
+		cancel()
+	}
 	if *imp != "" {
-		added, skipped, dup, err := importSummaries(*imp, path)
+		added, skipped, dup, err := importSummaries(*imp, path, *owner)
 		if err != nil {
 			fmt.Fprintln(stderr, "oxred stats: import:", err)
 			return exitCodes["ERROR"]
 		}
-		fmt.Fprintf(stderr, "oxred stats: imported %d runs into %s (%d duplicates, %d files not an oxred summary)\n", added, path, dup, skipped)
+		fmt.Fprintf(stderr, "oxred stats: imported %d runs into %s as owner %q (%d duplicates, %d files not an oxred summary)\n", added, path, *owner, dup, skipped)
 	}
 	recs, bad, err := readHistory(path)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred stats:", err)
 		return exitCodes["ERROR"]
 	}
-	s := computeStats(recs, sinceT, *repo)
+	s := computeStats(recs, sinceT, *repo, *owner)
 	s.History, s.Repo, s.SkippedLines = path, *repo, bad
 	if *since != "" {
 		s.Since = *since
@@ -229,22 +244,16 @@ var summaryName = regexp.MustCompile(`^(.+)-(\d+)\.json$`)
 
 // importSummaries appends one record per oxred summary file in dir (the
 // `--json` output) to the history, skipping runs already there: the key is
-// (repo, pr, head SHA). The repo and PR come from the file name
-// `<repo>-<pr>.json` (the summary holds only a checkout path), the time from
-// the file's modification time, the version is "import". Summaries written
-// under the tool's earlier name "red-check" are accepted.
-func importSummaries(dir, path string) (added, skipped, dup int, err error) {
+// (repo, pr, head SHA) with the repo taken through canonRepo. The repo and PR
+// come from the file name `<repo>-<pr>.json` (the summary holds only a
+// checkout path), a bare name gets owner, the time is the file's modification
+// time, the version is "import". Summaries written under the tool's earlier
+// name "red-check" are accepted. The dedup check and the appends run under the
+// history lock, so overlapping imports cannot both add the same run.
+func importSummaries(dir, path, owner string) (added, skipped, dup int, err error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return 0, 0, 0, err
-	}
-	existing, _, err := readHistory(path)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	seen := map[string]bool{}
-	for _, h := range existing {
-		seen[importKey(h)] = true
 	}
 	type item struct {
 		h  histRecord
@@ -268,37 +277,48 @@ func importSummaries(dir, path string) (added, skipped, dup int, err error) {
 		}
 		h := recordOf(&rep)
 		h.Source, h.Version = "import", "import"
-		h.TS = fi.ModTime().UTC().Format(time.RFC3339)
+		h.TS = fi.ModTime().UTC().Format(time.RFC3339Nano)
 		if m := summaryName.FindStringSubmatch(e.Name()); m != nil {
-			h.Repo = m[1]
+			h.Repo = canonRepo(m[1], owner)
 			h.PR, _ = strconv.Atoi(m[2])
 		} else {
-			h.Repo = filepath.Base(rep.Repo)
+			h.Repo = canonRepo(filepath.Base(rep.Repo), owner)
 		}
 		items = append(items, item{h, fi.ModTime()})
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
-	for _, it := range items {
-		k := importKey(it.h)
-		if seen[k] {
-			dup++
-			continue
+	err = withHistory(path, func(f *os.File) error {
+		existing, _, err := readHistory(path)
+		if err != nil {
+			return err
 		}
-		seen[k] = true
-		if err := appendHistory(path, it.h); err != nil {
-			return added, skipped, dup, err
+		seen := map[string]bool{}
+		for _, h := range existing {
+			seen[importKey(h, owner)] = true
 		}
-		added++
-	}
-	return added, skipped, dup, nil
+		for _, it := range items {
+			k := importKey(it.h, owner)
+			if seen[k] {
+				dup++
+				continue
+			}
+			seen[k] = true
+			if err := appendRecord(f, it.h); err != nil {
+				return err
+			}
+			added++
+		}
+		return nil
+	})
+	return added, skipped, dup, err
 }
 
 // importKey identifies a run for backfill dedup. A run with no head SHA (it
 // failed before resolving one) falls back to its timestamp.
-func importKey(h histRecord) string {
+func importKey(h histRecord, owner string) string {
 	head := h.Head
 	if head == "" {
 		head = "ts:" + h.TS
 	}
-	return h.Repo + "\x00" + strconv.Itoa(h.PR) + "\x00" + head
+	return canonRepo(h.Repo, owner) + "\x00" + strconv.Itoa(h.PR) + "\x00" + head
 }
