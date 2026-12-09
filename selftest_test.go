@@ -296,6 +296,49 @@ func TestGoMixedDiffNewFileStubbed(t *testing.T) {
 	expect(t, r, "PARTIAL", map[string]string{"TestOld": vRed, "TestDouble": vRed, "TestDoubleRuns": vNotRed})
 }
 
+// The stub rung must keep the fine revert's call sites reverted. Old() once
+// returned 1; at head it delegates to Helper() of the new file, which also
+// declares Want. The test compares Old() with Want, so the file revert does
+// not build (Want is gone) and the fine revert (Old back to base, new file
+// kept) passes. Stubbing Helper on the head tree would reinstate the call
+// path and kill the test: a RED for a test that passes on the original body.
+// Mutation: pass nil instead of fine.files to mutantPass in execute and this
+// fails by assertion (RED instead of NOT_RED).
+func TestGoMixedDiffStubKeepsRevertedCallSite(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Old() int { return Helper() }\n",
+		"n.go":      "package fx\n\nconst Want = 1\n\nfunc Helper() int { return 1 }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestOldWant(t *testing.T) {\n\tif Old() != Want {\n\t\tt.Fatal(\"old\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "NOT_RED", map[string]string{"TestOldWant": vNotRed})
+}
+
+// With --max-mutants 0 no stub runs; the recorded fine-revert pass must stay
+// NOT_RED (fine_revert), not turn into a BUILD_ONLY that claims nothing built.
+// Mutation: drop the restore loop after the stub rung in execute and this
+// fails by assertion (BUILD_ONLY).
+func TestGoMixedDiffStubsNotRunKeepNotRed(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Old() int { return 2 }\n",
+		"n.go":      "package fx\n\nfunc Double(x int) int { return 2 * x }\n",
+		"n_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(3) != 6 {\n\t\tt.Fatal(\"double\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants", "--max-mutants", "0")
+	expect(t, r, "NOT_RED", map[string]string{"TestDouble": vNotRed})
+	for _, tr := range r.Tests {
+		if tr.Name == "TestDouble" && tr.Variant != "fine_revert" {
+			t.Errorf("decided by %q, want fine_revert", tr.Variant)
+		}
+	}
+}
+
 // A stubbed new function makes the first test hang, so go kills the test
 // binary at its -timeout before the second test ever starts. For the
 // single-unit mutants a go package timeout is a unit error, not a test

@@ -657,16 +657,34 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 				newStubs = append(newStubs, m)
 			}
 		}
+		type pass struct{ verdict, variant, reason string }
 		var passed []*target
+		saved := map[*target]pass{}
 		for _, tg := range before {
 			if len(newStubs) > 0 && tg.ad.name() == "go" && tg.tr.Verdict == vNotRed && tg.tr.Variant == "fine_revert" {
+				saved[tg] = pass{tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason}
 				tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason = "", "", ""
 				passed = append(passed, tg)
 			}
 		}
 		if len(passed) > 0 {
-			if err := r.mutantPass(ctx, t, newStubs, passed, true); err != nil {
+			// The stubs go on top of the fine revert (its files are the
+			// base of every stub run), so the reverted call sites stay
+			// reverted: a stub must not reinstate the head call path.
+			// Mutation: pass nil instead of fine.files and
+			// TestGoMixedDiffStubKeepsRevertedCallSite fails by assertion.
+			if err := r.mutantPass(ctx, t, newStubs, passed, true, fine.files); err != nil {
 				return err
+			}
+			// No stub built with the test (or --max-mutants 0 ran none):
+			// the fine-revert pass stands, it is not a BUILD_ONLY.
+			// Mutation: drop this loop and TestGoMixedDiffStubsNotRunKeepNotRed
+			// fails by assertion.
+			for _, tg := range passed {
+				if tg.tr.Verdict == vBuildOnly {
+					p := saved[tg]
+					tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason = p.verdict, p.variant, p.reason
+				}
 			}
 		}
 		if len(pending) == 0 {
@@ -685,7 +703,7 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 		}
 		return nil
 	}
-	return r.mutantPass(ctx, t, muts, pending, stubbed)
+	return r.mutantPass(ctx, t, muts, pending, stubbed, nil)
 }
 
 func allImports(ls []string, p langPatterns) bool {
@@ -808,7 +826,7 @@ func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*targe
 // functions, so a pass is evidence the test does not check them (NOT_RED);
 // otherwise they are single-unit reverts of changed code that may not be on
 // the test's path, so a pass is INCONCLUSIVE.
-func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*target, stubbed bool) error {
+func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*target, stubbed bool, base map[string][]byte) error {
 	if max := r.rc.opt.maxMutants; len(muts) > max {
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("capped at %d of %d units", max, len(muts))})
 		muts = muts[:max]
@@ -816,7 +834,12 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 	killed := map[string][]string{}
 	survived := map[string]bool{}
 	for _, m := range muts {
-		v := variant{name: "mutant " + m.id, files: map[string][]byte{m.file: m.content}, revert: true}
+		files := map[string][]byte{}
+		for f, c := range base {
+			files[f] = c
+		}
+		files[m.file] = m.content
+		v := variant{name: "mutant " + m.id, files: files, revert: true}
 		res, err := r.runVariant(ctx, t, v, r.unitsOf(ts), keysOf(ts))
 		if err != nil {
 			return err
