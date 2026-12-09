@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.2](https://github.com/anatolykoptev/oxred/compare/v0.2.1...v0.2.2) (2026-12-09)
+
+
+### Added
+
+* re-check flagged PRs and report what happened to each finding ([#57](https://github.com/anatolykoptev/oxred/issues/57)) ([ddd9552](https://github.com/anatolykoptev/oxred/commit/ddd955202e3acdc49e7bba7886bc89b0ee22406c))
+
 ## [0.2.1](https://github.com/anatolykoptev/oxred/compare/v0.2.0...v0.2.1) (2026-12-09)
 
 
