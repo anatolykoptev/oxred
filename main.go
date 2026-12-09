@@ -232,21 +232,32 @@ func writeHuman(out io.Writer, r *report) {
 	if len(r.ProdFiles) > 0 {
 		fmt.Fprintf(w, "  prod: %s\n", strings.Join(r.ProdFiles, ", "))
 	}
-	shownErr := map[string]bool{}
+	// shownErr: message -> where it was first printed ("head", "base
+	// file_revert", plus " of <test>" when another test printed it). A repeat
+	// names that source: "above" would point at whatever was printed last.
+	// Mutation: print "same as above" again and
+	// TestWriteHumanLabelsHeadAndBaseErrors fails by assertion.
+	type errSrc struct{ label, test string }
+	shownErr := map[string]errSrc{}
 	shownSame := map[[2]string]bool{}
+	curTest := ""
 	showErr := func(label, msg string) {
 		if msg == "" {
 			return
 		}
-		if shownErr[msg] {
+		if src, ok := shownErr[msg]; ok {
 			key := [2]string{label, msg}
 			if !shownSame[key] {
 				shownSame[key] = true
-				fmt.Fprintf(w, "    %s: same as above\n", label)
+				of := ""
+				if src.test != curTest {
+					of = " of " + src.test
+				}
+				fmt.Fprintf(w, "    %s: same as %s%s\n", label, src.label, of)
 			}
 			return
 		}
-		shownErr[msg] = true
+		shownErr[msg] = errSrc{label, curTest}
 		fmt.Fprintf(w, "    %s:\n", label)
 		for _, ln := range strings.Split(msg, "\n") {
 			fmt.Fprintf(w, "    %s\n", ln)
@@ -254,6 +265,7 @@ func writeHuman(out io.Writer, r *report) {
 	}
 	for _, t := range r.Tests {
 		shownSame = map[[2]string]bool{}
+		curTest = t.ID
 		ex := ""
 		if t.Exempt {
 			ex = " [exempt]"
