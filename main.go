@@ -30,7 +30,8 @@ func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 const usageText = `oxred: do a change's new tests fail on the code before the change?
 
 usage: oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
-       oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR] [--import-owner OWNER]
+       oxred stats [--history PATH] [--since DATE] [--repo R] [--agent NAME] [--pr OWNER/NAME#N] [--json] [--import DIR] [--import-owner OWNER]
+       oxred recheck [--history PATH] [--since DATE] [--repo R] [--max N] [--dry-run] [--json]
 
 Revisions: --base and --head are any commits; the check runs from
 merge-base(base, head) to head. --pr N asks gh for the PR's base and head.
@@ -42,6 +43,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == goCacheProgCmd { // see gocacheprog.go
 		os.Exit(goCacheProg(os.Args[2:], os.Stdin, os.Stdout))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "recheck" {
+		os.Exit(recheckMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "stats" {
 		os.Exit(statsMain(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -49,45 +53,76 @@ func main() {
 }
 
 func realMain(args []string, stdout, stderr io.Writer) int {
-	o := &options{}
+	return runMain(args, stdout, stderr, runMeta{})
+}
+
+// runMeta is history metadata a caller other than the command line sets: the
+// recheck link of a re-run.
+type runMeta struct {
+	trigger, prevHead string
+	// repo and pr, when set, are the identity recheck planned the run under;
+	// the record carries them instead of the checkout's origin and --pr.
+	repo string
+	pr   int
+}
+
+// runFlagVals holds the flag values that are not plain fields of options.
+type runFlagVals struct {
+	prod, links, exempt, vargs, lports multi
+	failOn, historyFile                string
+	noHistory                          bool
+}
+
+// newRunFlagSet registers every run flag. runMain parses with it and the
+// replay of a stored argv (rerunArgs) reads the flag table from it, so there
+// is one list of flags.
+func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs := flag.NewFlagSet("oxred", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	fs.Usage = func() { fmt.Fprint(stderr, usageText); fs.PrintDefaults() }
-	var prod, links, exempt, vargs, lports multi
+	fs.SetOutput(out)
+	fs.Usage = func() { fmt.Fprint(out, usageText); fs.PrintDefaults() }
 	fs.StringVar(&o.repo, "repo", ".", "git checkout or linked worktree to check (never modified; a throwaway shared clone is used)")
 	fs.IntVar(&o.pr, "pr", 0, "pull request number (needs gh)")
 	fs.StringVar(&o.base, "base", "", "base revision")
 	fs.StringVar(&o.head, "head", "", "head revision")
-	fs.Var(&prod, "prod", "narrow the production set to this path or dir (repeatable; default: every changed non-test file)")
-	fs.Var(&links, "link", "NAME[=SRC]: copy SRC (default REPO/NAME) into the clone, e.g. node_modules or .venv (repeatable; APFS clone/reflink when possible)")
+	fs.Var(&v.prod, "prod", "narrow the production set to this path or dir (repeatable; default: every changed non-test file)")
+	fs.Var(&v.links, "link", "NAME[=SRC]: copy SRC (default REPO/NAME) into the clone, e.g. node_modules or .venv (repeatable; APFS clone/reflink when possible)")
 	fs.StringVar(&o.holdout, "holdout", "", "dir of held-out test files (repo-relative layout) copied in at head only; they must pass both head runs")
-	fs.Var(&exempt, "exempt", "test id or name the orchestrator exempts from the RED requirement (repeatable, echoed in the JSON)")
-	fs.Var(&vargs, "vitest-arg", "extra argument for vitest run (repeatable)")
+	fs.Var(&v.exempt, "exempt", "test id or name the orchestrator exempts from the RED requirement (repeatable, echoed in the JSON)")
+	fs.Var(&v.vargs, "vitest-arg", "extra argument for vitest run (repeatable)")
 	fs.StringVar(&o.python, "python", "", "python interpreter for pytest (default: .venv/bin/python inside the clone, else the repository's .venv/bin/python, else python3)")
 	fs.StringVar(&o.goTags, "go-tags", "", "build tags for go test")
 	fs.StringVar(&o.jsRoot, "js-root", ".", "repo-relative dir where vitest runs (holds node_modules)")
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "timeout per test command (TERM to the process group, KILL 30s later)")
 	fs.IntVar(&o.maxMutants, "max-mutants", 16, "cap on single-unit reverts in the last fallback and on the line mutants of the changed Go lines (each pass capped separately)")
-	failOn := fs.String("fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
+	fs.StringVar(&v.failOn, "fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
 	fs.StringVar(&o.jsonOut, "json", "", "write the JSON summary to this file instead of stdout")
 	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base PASS_TO_PASS run: turns off the REGRESSION and unidentified-test gates (the report explains which gates are off)")
 	fs.BoolVar(&o.noCoverage, "no-coverage", false, "skip the coverage run of the changed lines")
 	fs.BoolVar(&o.noLineMutants, "no-line-mutants", false, "skip the line mutant pass of the changed Go production lines")
-	fs.Var(&lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")
+	fs.Var(&v.lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")
 	fs.BoolVar(&o.noSandbox, "no-sandbox", false, "run test code without sandbox-exec (macOS); the JSON records sandbox: off")
-	var historyFile string
-	var noHistory bool
-	fs.StringVar(&historyFile, "history", "", "append a one-line record of this run to this JSONL file (default: $OXRED_HISTORY, else the OS state directory); read it with `oxred stats`")
-	fs.BoolVar(&noHistory, "no-history", false, "do not record this run in the history")
+	fs.StringVar(&v.historyFile, "history", "", "append a one-line record of this run to this JSONL file (default: $OXRED_HISTORY, else the OS state directory); read it with `oxred stats`")
+	fs.StringVar(&o.agent, "agent", "", "who wrote the PR (free text, e.g. qwen4, devin, opus, human): recorded in the history; `oxred stats --agent` filters on it")
+	fs.BoolVar(&v.noHistory, "no-history", false, "do not record this run in the history")
 	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
+	return fs
+}
+
+func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
+	o := &options{args: append([]string(nil), args...), trigger: meta.trigger, prevHead: meta.prevHead, recordRepo: meta.repo, recordPR: meta.pr}
+	if wd, err := os.Getwd(); err == nil {
+		o.cwd = wd
+	}
+	var fv runFlagVals
+	fs := newRunFlagSet(o, &fv, stderr)
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return exitCodes["USAGE"]
 	}
-	o.prod, o.links, o.exempt, o.vitestArgs = prod, links, exempt, vargs
-	for _, v := range lports {
+	o.prod, o.links, o.exempt, o.vitestArgs = fv.prod, fv.links, fv.exempt, fv.vargs
+	for _, v := range fv.lports {
 		for _, p := range strings.Split(v, ",") {
 			n, err := strconv.Atoi(strings.TrimSpace(p))
 			if err != nil || n < 1 || n > 65535 {
@@ -97,7 +132,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 			o.loopbackPorts = append(o.loopbackPorts, n)
 		}
 	}
-	fo, err := parseFailOn(*failOn)
+	fo, err := parseFailOn(fv.failOn)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred:", err)
 		return exitCodes["USAGE"]
@@ -114,9 +149,9 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return exitCodes["USAGE"]
 	}
 	o.repo = abs
-	if !noHistory && o.jsonOut != "" {
+	if !fv.noHistory && o.jsonOut != "" {
 		// --json truncates its file: it must never be the history.
-		if hp, herr := historyPath(historyFile); herr == nil && samePath(o.jsonOut, hp) {
+		if hp, herr := historyPath(fv.historyFile); herr == nil && samePath(o.jsonOut, hp) {
 			fmt.Fprintf(stderr, "oxred: --json and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
 			return exitCodes["USAGE"]
 		}
@@ -152,8 +187,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	}
 	// History goes last: creating its directory must not change whether the
 	// summary write above succeeds, and it never changes the exit code.
-	if !noHistory && rep.Verdict != "USAGE" {
-		recordRun(stderr, historyFile, o, rep)
+	if !fv.noHistory && rep.Verdict != "USAGE" {
+		recordRun(stderr, fv.historyFile, o, rep)
 	}
 	return code
 }

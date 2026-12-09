@@ -28,6 +28,17 @@ type options struct {
 	noLineMutants             bool
 	loopbackPorts             []int
 	failOn                    map[string]bool
+	// history metadata (see histRecord): argv, author lane, and the recheck link
+	args                     []string
+	agent, trigger, prevHead string
+	// cwd is the working directory of the run (relative flag values resolve
+	// against it on replay); recordRepo and recordPR override the identity the
+	// record carries when recheck planned the run
+	cwd, recordRepo string
+	recordPR        int
+	// prRepo is the owner/name gh resolved a --pr against (which may be an
+	// upstream, not the checkout's origin); the history records the PR under it.
+	prRepo string
 }
 
 type runCtx struct {
@@ -294,20 +305,31 @@ func (r *runner) cmd(s string) {
 
 func resolveRefs(ctx context.Context, o *options) (base, head string, err error) {
 	if o.pr > 0 {
-		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefOid,headRefOid")
+		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefOid,headRefOid,url")
 		cmd.Dir = o.repo
 		cmd.Env = cleanEnv()
 		b, e := cmd.Output()
 		if e != nil {
 			return "", "", fmt.Errorf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e)
 		}
-		var v struct{ BaseRefOid, HeadRefOid string }
+		var v struct{ BaseRefOid, HeadRefOid, URL string }
 		if e := json.Unmarshal(b, &v); e != nil {
 			return "", "", e
 		}
+		o.prRepo = prRepoFromURL(v.URL)
 		return v.BaseRefOid, v.HeadRefOid, nil
 	}
 	return o.base, o.head, nil
+}
+
+// prRepoFromURL is the owner/name of a pull request URL
+// (https://host/owner/name/pull/N), "" when the URL has another shape.
+func prRepoFromURL(u string) string {
+	parts := strings.Split(strings.TrimPrefix(strings.TrimPrefix(u, "https://"), "http://"), "/")
+	if len(parts) < 5 || parts[3] != "pull" || parts[1] == "" || parts[2] == "" {
+		return ""
+	}
+	return canonRepo(parts[1]+"/"+parts[2], "")
 }
 
 func ensureCommit(ctx context.Context, repo, ref string) (string, error) {
@@ -572,5 +594,5 @@ func (r *runner) finish(verdict, reason string) *report {
 var exitCodes = map[string]int{
 	"RED": 0, "NOT_RED": 10, "PARTIAL": 11, "BUILD_ONLY": 12, "HEAD_FAILS": 13,
 	"NO_TESTS": 14, "UNSUPPORTED": 15, "HOLDOUT_FAILS": 16, "REGRESSION": 17, "FLAGGED": 18,
-	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "USAGE": 2, "ERROR": 3,
+	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "GH_UNAVAILABLE": 21, "USAGE": 2, "ERROR": 3,
 }
