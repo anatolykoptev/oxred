@@ -200,6 +200,44 @@ func jsPackageName(spec string) string {
 	return parts[0]
 }
 
+// vitestChain: the dirs from the test file's own up to the repo root; each
+// with a package.json in the clone is a package that resolves from its own
+// node_modules (pnpm workspaces keep one per package).
+func vitestChain(unit string) []string {
+	var chain []string
+	for d := filepath.Dir(unit); ; d = filepath.Dir(d) {
+		chain = append(chain, d)
+		if d == "." || d == "/" {
+			break
+		}
+	}
+	return chain
+}
+
+// vitestAliasHint: for a head failure that stays HEAD_FAILS, a hint when it
+// is an alias-style tsconfig target ($app/tsconfig) and the clone has no
+// node_modules for a package on the test's path while the caller's checkout
+// does. It is only a hint: an alias names no package, so there is no evidence
+// the missing link is the cause (a mistyped alias fails the same way).
+// Returns "" otherwise.
+func vitestAliasHint(rc *runCtx, unit, msg string) string {
+	m := jsTsconfigMiss.FindStringSubmatch(msg)
+	if m == nil || jsPackageName(m[1]) != "" || !(strings.ContainsAny(m[1][:1], "$~#") || strings.HasPrefix(m[1], "@/")) {
+		return ""
+	}
+	var gaps []string
+	for _, d := range vitestChain(unit) {
+		if fileExists(filepath.Join(rc.wt, d, "package.json")) &&
+			dirExists(filepath.Join(rc.repo, d, "node_modules")) && !dirExists(filepath.Join(rc.wt, d, "node_modules")) {
+			gaps = append(gaps, "--link "+nodeModulesName(d)+"[=SRC]")
+		}
+	}
+	if len(gaps) == 0 {
+		return ""
+	}
+	return "; the alias tsconfig target " + fmt.Sprintf("%q", m[1]) + " cannot be resolved and the clone has no node_modules where the caller's checkout does: a missing link may be the cause (" + strings.Join(gaps, " ") + "), or the alias may be mistyped"
+}
+
 // vitestEnvReason decides whether one vitest collection error of unit is an
 // environment failure: a dependency (or a tsconfig a package provides) that
 // resolves in the caller's checkout but not in the clone, because the clone
@@ -212,16 +250,7 @@ func jsPackageName(spec string) string {
 // TestVitestMissingTsconfigInconclusive fail by assertion (HEAD_FAILS);
 // drop the caller-side check and TestVitestUndeclaredImportHeadFails fails.
 func vitestEnvReason(rc *runCtx, unit, msg string) string {
-	// chain: the dirs from the test file's own up to the repo root; each with
-	// a package.json in the clone is a package that resolves from its own
-	// node_modules (pnpm workspaces keep one per package).
-	var chain []string
-	for d := filepath.Dir(unit); ; d = filepath.Dir(d) {
-		chain = append(chain, d)
-		if d == "." || d == "/" {
-			break
-		}
-	}
+	chain := vitestChain(unit)
 	spec := ""
 	tsconfig := false
 	if m := jsModuleMiss.FindStringSubmatch(msg); m != nil {
@@ -235,13 +264,12 @@ func vitestEnvReason(rc *runCtx, unit, msg string) string {
 	} else {
 		return ""
 	}
-	// A relative or absolute tsconfig `extends` has no positive resolution
-	// evidence (linking cannot repair a path the code got wrong): HEAD_FAILS.
-	// An alias-style target ($app/tsconfig) names no package: it is
-	// INCONCLUSIVE only on the gross gap below, HEAD_FAILS otherwise.
+	// A relative or absolute tsconfig `extends`, and an alias-style target
+	// ($app/tsconfig), name no package the caller can be shown to resolve:
+	// there is no positive evidence, so they stay HEAD_FAILS (an alias gets
+	// a hint from vitestAliasHint).
 	pkg := jsPackageName(spec)
-	alias := tsconfig && pkg == "" && (strings.ContainsAny(spec[:1], "$~#") || strings.HasPrefix(spec, "@/"))
-	if pkg == "" && !alias {
+	if pkg == "" {
 		return ""
 	}
 	// resolves: the module's package dir, or the FULL tsconfig target as a
@@ -264,15 +292,6 @@ func vitestEnvReason(rc *runCtx, unit, msg string) string {
 			continue
 		}
 		cloneNM, callerNM := filepath.Join(rc.wt, d, "node_modules"), filepath.Join(rc.repo, d, "node_modules")
-		if alias {
-			// no package to look for: the evidence is the gross gap, the
-			// caller has node_modules here and the clone has none (not
-			// linked, not present)
-			if dirExists(callerNM) && !dirExists(cloneNM) {
-				gaps = append(gaps, d)
-			}
-			continue
-		}
 		if resolves(cloneNM) {
 			return "" // resolves in the clone: not an environment gap
 		}
@@ -299,11 +318,7 @@ func vitestEnvReason(rc *runCtx, unit, msg string) string {
 		}
 		links = append(links, "pass --link "+name+"[=SRC]")
 	}
-	why := "it resolves in the caller's checkout under %s but the clone lacks it"
-	if alias {
-		why = "the clone has no node_modules under %s while the caller's checkout does"
-	}
-	return fmt.Sprintf("vitest at head cannot resolve %s in the clone (an environment failure, not a test failure): "+why+": %s",
+	return fmt.Sprintf("vitest at head cannot resolve %s in the clone (an environment failure, not a test failure): it resolves in the caller's checkout under %s but the clone lacks it: %s",
 		what, strings.Join(gaps, ", "), strings.Join(links, "; "))
 }
 

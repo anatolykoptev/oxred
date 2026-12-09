@@ -176,33 +176,38 @@ func TestVitestTsconfigTargetTypoHeadFails(t *testing.T) {
 	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
 }
 
-// Issue #19's own repro: `Failed to load tsconfig '$app/tsconfig': Tsconfig
-// not found` while the clone has no node_modules for the subproject (web/)
-// and the caller's checkout does. The alias names no package, so the
-// evidence is the gross gap: INCONCLUSIVE naming the tree and the --link.
-// Mutation: make an alias return "" in vitestEnvReason and this fails by
-// assertion (HEAD_FAILS).
-func TestVitestAliasTsconfigMissingNodeModulesInconclusive(t *testing.T) {
+// Issue #19's repro: `Failed to load tsconfig '$app/tsconfig': Tsconfig not
+// found` while the clone has no node_modules for the subproject (web/). An
+// alias names no package, so nothing shows the missing link is the cause (a
+// mistyped alias fails the same way): HEAD_FAILS, with the reason hinting at
+// the --link.
+// Mutation: drop the vitestAliasHint call in execute and this fails by
+// assertion (no hint); make an alias an environment gap in vitestEnvReason
+// and it fails by assertion (INCONCLUSIVE).
+func TestVitestAliasTsconfigMissingNodeModulesHeadFailsWithHint(t *testing.T) {
 	nm := nodeModules(t)
 	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
 	f, _ := wsFixture(t, "{\"extends\":\"$app/tsconfig\"}\n", test)
 	r := f.run("--link", "node_modules="+nm)
-	expect(t, r, "INCONCLUSIVE", map[string]string{"abs of a negative": vInconclusive})
-	if len(r.Tests) == 1 && !strings.Contains(r.Tests[0].Reason, "--link web/node_modules[=SRC]") {
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+	if len(r.Tests) == 1 && !strings.Contains(r.Tests[0].Reason, "a missing link may be the cause (--link web/node_modules[=SRC])") {
 		t.Errorf("reason %q has no --link hint", r.Tests[0].Reason)
 	}
 }
 
-// The same alias with web/node_modules present in the clone still fails: no
-// gap, so no evidence of an environment problem.
-// Mutation: drop the gross-gap condition (treat any alias as a gap) and this
-// fails by assertion (INCONCLUSIVE).
+// The same alias with web/node_modules present in the clone still fails
+// (HEAD_FAILS) and carries no link hint: there is no gap to point at.
+// Mutation: hint on any alias (drop the clone-side node_modules check in
+// vitestAliasHint) and this fails by assertion.
 func TestVitestAliasTsconfigWithNodeModulesHeadFails(t *testing.T) {
 	nm := nodeModules(t)
 	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
 	f, wnm := wsFixture(t, "{\"extends\":\"$app/tsconfig\"}\n", test)
 	r := f.run("--link", "node_modules="+nm, "--link", "web/node_modules="+wnm)
 	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+	if len(r.Tests) == 1 && strings.Contains(r.Tests[0].Reason, "--link") {
+		t.Errorf("reason %q hints at a link although web/node_modules is linked", r.Tests[0].Reason)
+	}
 }
 
 // A directory named like the tsconfig target is no config file: linking it

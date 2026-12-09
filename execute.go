@@ -605,6 +605,9 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 				tg.tr.Verdict, tg.tr.Reason = vInconclusive, envReason
 			} else {
 				tg.tr.Verdict, tg.tr.Reason = vHeadFails, "build/collection/setup error at head"
+				if tg.ad.name() == "vitest" && a.O == oError {
+					tg.tr.Reason += vitestAliasHint(r.rc, tg.unit, a.Msg)
+				}
 			}
 		case a.O == oPass && b.O == oPass:
 			ok = append(ok, tg)
