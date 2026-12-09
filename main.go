@@ -233,11 +233,12 @@ func writeHuman(out io.Writer, r *report) {
 		fmt.Fprintf(w, "  prod: %s\n", strings.Join(r.ProdFiles, ", "))
 	}
 	shownErr := map[string]bool{}
-	showErr := func(msg string) {
+	showErr := func(label, msg string) {
 		if msg == "" || shownErr[msg] {
 			return
 		}
 		shownErr[msg] = true
+		fmt.Fprintf(w, "    %s\n", label)
 		for _, ln := range strings.Split(msg, "\n") {
 			fmt.Fprintf(w, "    %s\n", ln)
 		}
@@ -250,12 +251,12 @@ func writeHuman(out io.Writer, r *report) {
 		fmt.Fprintf(w, "  %-16s %s (%s)%s: %s\n", t.Verdict, t.ID, t.Kind, ex, t.Reason)
 		for _, h := range t.Head {
 			if h.O == oError {
-				showErr(h.Msg)
+				showErr("head:", h.Msg)
 			}
 		}
 		for _, b := range t.Base {
 			if b.O == oError {
-				showErr(b.Msg)
+				showErr("base "+b.Variant+":", b.Msg)
 			}
 		}
 	}
