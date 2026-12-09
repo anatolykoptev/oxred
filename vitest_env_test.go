@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+// A vitest run whose clone lacks the node_modules of the test's own package
+// (a pnpm workspace package, a SvelteKit subproject) dies at collection before
+// any test runs. That is an environment failure: INCONCLUSIVE naming the
+// package and the --link flag, never a HEAD_FAILS that reads like a test
+// defect. A relative import the code itself breaks stays HEAD_FAILS.
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+const wsPkg = "{\"type\":\"module\"}\n"
+
+// wsFixture: root package plus a web/ package. The caller's checkout (f.dir)
+// has web/node_modules holding fx-dep and fx-config, which the clone never
+// has unless linked. The head adds web/src/m.test.ts built by test().
+func wsFixture(t *testing.T, tsconfig, test string) (*fixture, string) {
+	t.Helper()
+	base := map[string]string{
+		"package.json":     wsPkg,
+		".gitignore":       "node_modules\n",
+		"web/package.json": wsPkg,
+		"web/src/m.ts":     "export function abs(x: number): number {\n  return x\n}\n",
+	}
+	if tsconfig != "" {
+		base["web/tsconfig.json"] = tsconfig
+	}
+	f := newFixture(t, base, map[string]string{
+		"web/src/m.ts":      "export function abs(x: number): number {\n  return x < 0 ? -x : x\n}\n",
+		"web/src/m.test.ts": test,
+	})
+	wnm := filepath.Join(f.dir, "web", "node_modules")
+	for pkg, files := range map[string]map[string]string{
+		"fx-dep":    {"package.json": "{\"name\":\"fx-dep\",\"type\":\"module\",\"main\":\"index.js\"}\n", "index.js": "export const one = 1\n"},
+		"fx-config": {"package.json": "{\"name\":\"fx-config\"}\n", "tsconfig.json": "{\"compilerOptions\":{\"strict\":true}}\n"},
+	} {
+		for name, c := range files {
+			p := filepath.Join(wnm, pkg, name)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return f, wnm
+}
+
+const wsTest = "import { expect, it } from 'vitest'\nimport { one } from 'fx-dep'\nimport { abs } from './m'\n\nit('abs of a negative', () => {\n  expect(abs(-2) * one).toBe(2)\n})\n"
+
+// Mutation: make vitestEnvReason return "" and this fails by assertion
+// (HEAD_FAILS instead of INCONCLUSIVE).
+func TestVitestMissingDepsInconclusive(t *testing.T) {
+	nm := nodeModules(t)
+	f, wnm := wsFixture(t, "", wsTest)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "INCONCLUSIVE", map[string]string{"abs of a negative": vInconclusive})
+	if r.ExitCode != 19 {
+		t.Errorf("exit %d, want 19", r.ExitCode)
+	}
+	if len(r.Tests) == 1 {
+		for _, want := range []string{"fx-dep", "--link web/node_modules[=SRC]"} {
+			if !strings.Contains(r.Tests[0].Reason, want) {
+				t.Errorf("reason %q does not contain %q", r.Tests[0].Reason, want)
+			}
+		}
+	}
+	// the hint works: linking the package's node_modules gives a verdict
+	r = f.run("--link", "node_modules="+nm, "--link", "web/node_modules="+wnm)
+	expect(t, r, "RED", map[string]string{"abs of a negative": vRed})
+}
+
+// A tsconfig that extends a package of web/node_modules: "Tsconfig not
+// found" at collection while the clone lacks web/node_modules.
+func TestVitestMissingTsconfigInconclusive(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, wnm := wsFixture(t, "{\"extends\":\"fx-config/tsconfig.json\"}\n", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "INCONCLUSIVE", map[string]string{"abs of a negative": vInconclusive})
+	if len(r.Tests) == 1 && !strings.Contains(r.Tests[0].Reason, "--link web/node_modules[=SRC]") {
+		t.Errorf("reason %q has no --link hint", r.Tests[0].Reason)
+	}
+	r = f.run("--link", "node_modules="+nm, "--link", "web/node_modules="+wnm)
+	expect(t, r, "RED", map[string]string{"abs of a negative": vRed})
+}
+
+// The code's own broken relative import is not an environment gap.
+func TestVitestMissingRelativeImportHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(strings.Replace(wsTest, "'./m'", "'./nope'", 1), "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, _ := wsFixture(t, "", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// A bare import that the caller's checkout does not resolve either (mistyped,
+// or never declared) is the code's own defect: linking cannot repair it.
+// Mutation: drop the caller-side check in vitestEnvReason and this fails by
+// assertion (INCONCLUSIVE instead of HEAD_FAILS).
+func TestVitestUndeclaredImportHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "'fx-dep'", "'fx-dpe'", 1)
+	f, _ := wsFixture(t, "", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// A mistyped relative tsconfig extends is a path the code got wrong, even
+// while web/node_modules is missing from the clone: vitest prints it as
+// 'web/tsconfig.bsae.json', which no node_modules of the caller resolves.
+// Mutation: drop the caller-side check in vitestEnvReason and this fails by
+// assertion.
+func TestVitestRelativeTsconfigTypoHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, _ := wsFixture(t, "{\"extends\":\"./tsconfig.bsae.json\"}\n", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// The two head runs are judged apart: a missing-dependency error in one and
+// an assertion failure in the other is a genuine head failure, not an
+// environment gap. A stub vitest (first run: collection error, second run:
+// failed assertion) drives it; the dependency is real in the caller's
+// checkout, so the first run alone would be INCONCLUSIVE.
+// Mutation: accept one env match again (either run) in execute and this
+// fails by assertion (INCONCLUSIVE).
+func TestVitestMixedHeadRunsHeadFails(t *testing.T) {
+	real := nodeModules(t)
+	stubNM := filepath.Join(t.TempDir(), "node_modules")
+	if err := os.MkdirAll(filepath.Join(stubNM, "vitest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(real, "typescript"), filepath.Join(stubNM, "typescript")); err != nil {
+		t.Fatal(err)
+	}
+	stub := `import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+const out = process.argv.find((a) => a.startsWith('--outputFile=')).slice('--outputFile='.length)
+const file = path.resolve(process.cwd(), process.argv[process.argv.length - 1])
+const marker = path.join(os.tmpdir(), 'oxred-stub-first-run')
+const first = !fs.existsSync(marker)
+fs.writeFileSync(marker, 'x')
+const res = first
+  ? { name: file, status: 'failed', message: "Error: Cannot find package 'fx-dep' imported from " + file, assertionResults: [] }
+  : { name: file, status: 'failed', message: '', assertionResults: [{ ancestorTitles: [], title: 'abs of a negative', status: 'failed', failureMessages: ['AssertionError: expected -2 to be 2'] }] }
+fs.writeFileSync(out, JSON.stringify({ testResults: [res] }))
+process.exit(1)
+`
+	if err := os.WriteFile(filepath.Join(stubNM, "vitest", "vitest.mjs"), []byte(stub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := wsFixture(t, "", wsTest)
+	r := f.run("--link", "node_modules="+stubNM)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// A typo in the path inside an installed package: the package resolves in the
+// caller's checkout, the file does not, so linking cannot repair it.
+// Mutation: check only the package dir (not the full target) in
+// vitestEnvReason and this fails by assertion (INCONCLUSIVE).
+func TestVitestTsconfigTargetTypoHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, _ := wsFixture(t, "{\"extends\":\"fx-config/tsconfg.json\"}\n", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// Issue #19's repro: `Failed to load tsconfig '$app/tsconfig': Tsconfig not
+// found` while the clone has no node_modules for the subproject (web/). An
+// alias names no package, so nothing shows the missing link is the cause (a
+// mistyped alias fails the same way): HEAD_FAILS, with the reason hinting at
+// the --link.
+// Mutation: drop the vitestAliasHint call in execute and this fails by
+// assertion (no hint); make an alias an environment gap in vitestEnvReason
+// and it fails by assertion (INCONCLUSIVE).
+func TestVitestAliasTsconfigMissingNodeModulesHeadFailsWithHint(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, _ := wsFixture(t, "{\"extends\":\"$app/tsconfig\"}\n", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+	if len(r.Tests) == 1 && !strings.Contains(r.Tests[0].Reason, "a missing link may be the cause (--link web/node_modules[=SRC])") {
+		t.Errorf("reason %q has no --link hint", r.Tests[0].Reason)
+	}
+}
+
+// The same alias with web/node_modules present in the clone still fails
+// (HEAD_FAILS) and carries no link hint: there is no gap to point at.
+// Mutation: hint on any alias (drop the clone-side node_modules check in
+// vitestAliasHint) and this fails by assertion.
+func TestVitestAliasTsconfigWithNodeModulesHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, wnm := wsFixture(t, "{\"extends\":\"$app/tsconfig\"}\n", test)
+	r := f.run("--link", "node_modules="+nm, "--link", "web/node_modules="+wnm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+	if len(r.Tests) == 1 && strings.Contains(r.Tests[0].Reason, "--link") {
+		t.Errorf("reason %q hints at a link although web/node_modules is linked", r.Tests[0].Reason)
+	}
+}
+
+// A directory named like the tsconfig target is no config file: linking it
+// cannot supply one.
+// Mutation: accept directories in the target check (fileExists for
+// regularFile) and this fails by assertion (INCONCLUSIVE).
+func TestVitestTsconfigTargetDirectoryHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, wnm := wsFixture(t, "{\"extends\":\"fx-dir/tsconfig.json\"}\n", test)
+	if err := os.MkdirAll(filepath.Join(wnm, "fx-dir", "tsconfig.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// The only gap is an explicit --link whose source lacks the dependency: the
+// gap still classifies the run as an environment failure, and the hint says
+// to replace that link's source instead of repeating the flag.
+// Mutation: drop a gap whose link the caller already gave (the old
+// classification predicate) and this fails by assertion (HEAD_FAILS).
+func TestVitestIncompleteExplicitLinkInconclusive(t *testing.T) {
+	nm := nodeModules(t)
+	f, _ := wsFixture(t, "", wsTest)
+	thin := filepath.Join(t.TempDir(), "node_modules")
+	if err := os.MkdirAll(thin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := f.run("--link", "node_modules="+nm, "--link", "web/node_modules="+thin)
+	expect(t, r, "INCONCLUSIVE", map[string]string{"abs of a negative": vInconclusive})
+	if len(r.Tests) == 1 {
+		reason := r.Tests[0].Reason
+		if !strings.Contains(reason, "replace the source of your --link web/node_modules") || strings.Contains(reason, "[=SRC]") {
+			t.Errorf("reason %q does not ask to replace the link source", reason)
+		}
+	}
+}
+
+// The caller also has fx-dep in the root node_modules, which the run links
+// explicitly: the hint must not tell the caller to pass that link again.
+// Mutation: drop the linksNodeModules check in vitestEnvReason and the
+// reason names "--link node_modules[=SRC]" too, so this fails by assertion.
+func TestVitestHintSkipsExplicitLink(t *testing.T) {
+	nm := nodeModules(t)
+	f, _ := wsFixture(t, "", wsTest)
+	root := filepath.Join(f.dir, "node_modules", "fx-dep")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "package.json"), []byte("{\"name\":\"fx-dep\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "INCONCLUSIVE", map[string]string{"abs of a negative": vInconclusive})
+	if len(r.Tests) != 1 {
+		t.Fatalf("want one test report, got %d", len(r.Tests))
+	}
+	reason := r.Tests[0].Reason
+	if !strings.Contains(reason, "--link web/node_modules[=SRC]") {
+		t.Errorf("reason %q lacks the web link", reason)
+	}
+	if strings.Contains(reason, "--link node_modules[=SRC]") {
+		t.Errorf("reason %q repeats the explicit --link node_modules", reason)
+	}
+}

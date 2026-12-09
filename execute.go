@@ -596,10 +596,26 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 					}
 				}
 			}
+			envReason := ""
 			if mod != "" {
-				tg.tr.Verdict, tg.tr.Reason = vInconclusive, pytestImportReason(mod, r.rc.python())
+				envReason = pytestImportReason(mod, r.rc.python())
+			} else if tg.ad.name() == "vitest" && a.O == oError && b.O == oError {
+				// Both head runs must be environment errors, each judged on
+				// its own: one run that passed or failed an assertion is a
+				// genuine head outcome and keeps HEAD_FAILS.
+				// Mutation: see vitestEnvReason, and TestVitestMixedHeadRunsHeadFails.
+				ra, rb := vitestEnvReason(r.rc, tg.unit, a.Msg), vitestEnvReason(r.rc, tg.unit, b.Msg)
+				if ra != "" && rb != "" {
+					envReason = ra
+				}
+			}
+			if envReason != "" {
+				tg.tr.Verdict, tg.tr.Reason = vInconclusive, envReason
 			} else {
 				tg.tr.Verdict, tg.tr.Reason = vHeadFails, "build/collection/setup error at head"
+				if tg.ad.name() == "vitest" && a.O == oError {
+					tg.tr.Reason += vitestAliasHint(r.rc, tg.unit, a.Msg)
+				}
 			}
 		case a.O == oPass && b.O == oPass:
 			ok = append(ok, tg)
