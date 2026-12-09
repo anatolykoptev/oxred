@@ -359,6 +359,42 @@ func TestLineMutantsPreexistingTest(t *testing.T) {
 	}
 }
 
+// Two packages a and b each hold a pre-existing TestDup at base, both
+// asserting IsBig(10) == false of the production package m, plus a holds a
+// pre-existing TestIsBigOld of the same assertion; the PR adds one-sided
+// tests to both packages. Both survivors of m/m.go:4 are killed by all
+// three old tests: the note names the two TestDup entries package-qualified
+// (a bare TestDup would be one name for two different tests) and the
+// unique TestIsBigOld bare.
+// Mutation: revert judgeFull to the bare name (the `_, n := splitKey(k)`
+// form) and this fails by assertion (the two TestDup collapse into one).
+func TestLineMutantsDuplicateNoteKeepsUnit(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":        goMod,
+		"m/m.go":        "package m\n\nfunc IsBig(x int) bool { return false }\n",
+		"a/old_test.go": "package a\n\nimport (\n\t\"testing\"\n\n\t\"fx/m\"\n)\n\nfunc TestDup(t *testing.T) {\n\tif m.IsBig(10) != false { t.Fatal(\"dup a\") }\n}\n\nfunc TestIsBigOld(t *testing.T) {\n\tif m.IsBig(10) { t.Fatal(\"old\") }\n}\n",
+		"b/old_test.go": "package b\n\nimport (\n\t\"testing\"\n\n\t\"fx/m\"\n)\n\nfunc TestDup(t *testing.T) {\n\tif m.IsBig(10) != false { t.Fatal(\"dup b\") }\n}\n",
+	}, map[string]string{
+		"m/m.go":        "package m\n\nfunc IsBig(x int) bool {\n\treturn x > 10\n}\n",
+		"a/new_test.go": "package a\n\nimport (\n\t\"testing\"\n\n\t\"fx/m\"\n)\n\nfunc TestNewA(t *testing.T) {\n\tif !m.IsBig(20) { t.Fatal(\"big\") }\n}\n",
+		"b/new_test.go": "package b\n\nimport (\n\t\"testing\"\n\n\t\"fx/m\"\n)\n\nfunc TestNewB(t *testing.T) {\n\tif !m.IsBig(20) { t.Fatal(\"big\") }\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "RED", map[string]string{"TestNewA": vRed, "TestNewB": vRed})
+	if r.LineMutants == nil {
+		t.Fatal("no line_mutants report")
+	}
+	lm := *r.LineMutants
+	if lm.KilledByExisting != 2 || lm.Survived != 0 {
+		t.Errorf("line mutants %+v, want killed_by_existing 2, survived 0", lm)
+	}
+	d := lineMutFindings(r, "possibly_duplicate_test")
+	want := "a::TestDup, b::TestDup, TestIsBigOld"
+	if len(d) != 1 || d[0].File != "m/m.go" || d[0].Line != 4 || d[0].Test != want {
+		t.Errorf("possibly_duplicate_test findings %+v, want one note at m/m.go:4 naming %q", d, want)
+	}
+}
+
 // The old test asserts IsBig(5) == false: it kills return-true but not
 // gt-to-ge. One survivor is killed by an existing test, the other stays a
 // surviving_mutant, and line 4 still has a survivor, so no duplicate note.
@@ -539,9 +575,9 @@ func TestLineMutantsJudgeFull(t *testing.T) {
 		want          []string
 		checked       bool
 	}{
-		{"same key twice", failA, failA, true, []string{"TestA"}, true},
+		{"same key twice", failA, failA, true, []string{"fx::TestA"}, true},
 		{"other key in confirm", failA, failB, true, nil, true},
-		{"both keys twice", failBoth, failBoth, true, []string{"TestA", "TestB"}, true},
+		{"both keys twice", failBoth, failBoth, true, []string{"fx::TestA", "fx::TestB"}, true},
 		{"not eligible", failC, failC, true, nil, true},
 		{"confirm cut, budget gone", failA, cut, false, nil, false},
 		{"full cut, budget left", cut, runResult{}, true, nil, true},
