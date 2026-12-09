@@ -24,6 +24,8 @@ const (
 	vUnstable  = "UNSTABLE_ON_BASE"
 	// vNoProd: the change touches no production file (test-only, lint-only).
 	vNoProd = "NO_PROD_CHANGE"
+	// noProdReason is the one reason text of a NO_PROD_CHANGE verdict.
+	noProdReason = "the change touches no production file: a test-only or config-only change has nothing to guard"
 	// vInconclusive: neither the file nor the fine revert builds, and the
 	// single-unit reverts that do build leave the test passing: they may not
 	// reach the code the test guards.
@@ -906,7 +908,7 @@ func (r *runner) overall() (string, string) {
 	case count[vSkipped]+count[vAbsent] == n:
 		return "NO_TESTS", "every diff-derived test is skipped or never ran"
 	case count[vNoProd] == n-count[vSkipped]-count[vAbsent]:
-		return "NO_PROD_CHANGE", "the change touches no production file: a test-only or config-only change has nothing to guard"
+		return "NO_PROD_CHANGE", noProdReason
 	case count[vRed] == n:
 		if gated := r.gatingFindings(); len(gated) > 0 {
 			return "FLAGGED", "every test is RED, but --fail-on findings fired: " + strings.Join(gated, ", ")

@@ -274,6 +274,43 @@ func TestGoNoProdChange(t *testing.T) {
 	}
 }
 
+// A Rust-test-only diff changes no production file, so there is nothing to
+// guard: NO_PROD_CHANGE, not UNSUPPORTED. Mutation: dropping the _tests.rs /
+// tests.rs match from testFileRe reclassifies the test file as prod (verdict
+// becomes NO_TESTS or RED-less), and dropping the len(r.prod)==0 branch in
+// core.go returns UNSUPPORTED — both fail by assertion.
+func TestRustTestOnlyNoProdChange(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+		"src/foo.rs": "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
+	}, map[string]string{
+		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "NO_PROD_CHANGE", nil)
+	if r.ExitCode != 20 {
+		t.Errorf("exit %d, want 20", r.ExitCode)
+	}
+}
+
+// A diff that also changes a production file keeps UNSUPPORTED: oxred has no
+// Rust adapter, so a mixed diff cannot be guarded. Mutation: the same
+// fixture returning NO_PROD_CHANGE proves the branch swallows mixed diffs.
+func TestRustMixedDiffUnsupported(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+		"src/foo.rs": "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
+	}, map[string]string{
+		"src/foo.rs":       "pub fn abs(x: i32) -> i32 {\n    if x < 0 { -x } else { x }\n}\n",
+		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
+	})
+	r := f.run()
+	expect(t, r, "UNSUPPORTED", nil)
+	if r.ExitCode != 15 {
+		t.Errorf("exit %d, want 15", r.ExitCode)
+	}
+}
+
 // ---- M1: runner config from base in reverts -------------------------------------
 
 // The head pytest.ini loads a test-side plugin that fingerprints lib.py and
