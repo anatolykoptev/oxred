@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -594,15 +595,31 @@ func TestParseGoEventsBuildVariantsSeparate(t *testing.T) {
 	}
 }
 
-// Mutation: replacing firstLines(relRunPaths(b.String(), runDir), 20) with b.String() in parseGoEvents makes this fail by assertion.
+// Mutations: replacing firstLines(relRunPaths(b.String(), runDir), 20) with b.String() in parseGoEvents makes this fail
+// by assertion; so does a relRunPaths that strips the run dir but leaves its leading separator.
 func TestParseGoEventsBuildDetailIsClippedAndRunRelative(t *testing.T) {
 	runDir := filepath.Join(string(os.PathSeparator), "tmp", "oxred-run-fixture")
-	var events strings.Builder
-	for i := 0; i < 26; i++ {
-		fmt.Fprintf(&events, `{"ImportPath":"fx/dep","Action":"build-output","Output":"%s/wt/dep/dep.go:%d:1: error\n"}`+"\n", runDir, i)
+	type event struct {
+		ImportPath  string `json:"ImportPath,omitempty"`
+		Action      string `json:"Action"`
+		Output      string `json:"Output,omitempty"`
+		Package     string `json:"Package,omitempty"`
+		FailedBuild string `json:"FailedBuild,omitempty"`
 	}
-	events.WriteString(`{"ImportPath":"fx/dep","Action":"build-fail"}` + "\n")
-	events.WriteString(`{"Action":"fail","Package":"fx","FailedBuild":"fx/dep"}` + "\n")
+	var events strings.Builder
+	write := func(e event) {
+		line, err := json.Marshal(e)
+		if err != nil {
+			t.Fatalf("marshal fixture event: %v", err)
+		}
+		events.Write(line)
+		events.WriteByte('\n')
+	}
+	for i := 0; i < 26; i++ {
+		write(event{ImportPath: "fx/dep", Action: "build-output", Output: fmt.Sprintf("%s/wt/dep/dep.go:%d:1: error\n", runDir, i)})
+	}
+	write(event{ImportPath: "fx/dep", Action: "build-fail"})
+	write(event{Action: "fail", Package: "fx", FailedBuild: "fx/dep"})
 	pr := procResult{Stdout: []byte(events.String())}
 	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
 	parseGoEvents(pr, map[string]string{"fx": "."}, &res, runDir)
@@ -610,14 +627,25 @@ func TestParseGoEventsBuildDetailIsClippedAndRunRelative(t *testing.T) {
 	if strings.Contains(msg, runDir) {
 		t.Errorf("run dir left in compiler detail: %q", msg)
 	}
-	if lines := strings.Split(msg, "\n"); len(lines) > 21 {
+	lines := strings.Split(msg, "\n")
+	if len(lines) > 21 {
 		t.Errorf("build detail has %d lines, want at most 21: %q", len(lines), msg)
 	}
-	if !strings.Contains(msg, "wt/dep/dep.go:0:1: error") {
-		t.Errorf("first compiler line missing: %q", msg)
+	first := -1
+	twentieth := -1
+	for i, line := range lines {
+		if strings.HasSuffix(line, "dep.go:0:1: error") {
+			first = i
+		}
+		if strings.HasSuffix(line, "dep.go:19:1: error") {
+			twentieth = i
+		}
 	}
-	if !strings.Contains(msg, "wt/dep/dep.go:19:1: error") {
-		t.Errorf("twentieth compiler line missing: %q", msg)
+	if first < 0 || lines[first] != "wt/dep/dep.go:0:1: error" {
+		t.Errorf("first compiler line is not exactly run-relative: %q", msg)
+	}
+	if twentieth < 0 || lines[twentieth] != "wt/dep/dep.go:19:1: error" {
+		t.Errorf("twentieth compiler line is not exactly run-relative: %q", msg)
 	}
 	if strings.Contains(msg, "dep.go:20:1") {
 		t.Errorf("compiler detail runs past 20 lines: %q", msg)
