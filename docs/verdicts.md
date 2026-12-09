@@ -9,13 +9,13 @@
 | 11 | `PARTIAL` | some tests guard the change, some do not; the reason and `not_guarding` name the others |
 | 12 | `BUILD_ONLY` | the tests "fail" on the old code only because it does not build or import: they prove that new code exists, not that it behaves |
 | 13 | `HEAD_FAILS` | a diff-derived test (exempt ones included) fails, errors or flakes on head (a pytest run that dies on a missing import before any test runs is `INCONCLUSIVE`, not this — unless the missing module is a project module in the head tree, which stays this) |
-| 14 | `NO_TESTS` | the diff adds/changes no test of a supported runner, or every such test is skipped or never runs |
-| 15 | `UNSUPPORTED` | the change adds tests oxred cannot address: in a language without an adapter (Swift, Rust, ...), or ones the runner reports but the diff parse cannot identify (`unidentified_test`); for the first case, when no changed test file belongs to a language with an adapter and the change touches no production file, the verdict is `NO_PROD_CHANGE` instead, while the same diff with a production change keeps `UNSUPPORTED` |
+| 14 | `NO_TESTS` | the diff changes no test file of a supported runner, the changed test files add or change no test function, or every such test is skipped or never runs |
+| 15 | `UNSUPPORTED` | the change adds tests oxred cannot address: in a language without an adapter (Swift, Rust, ...), or ones the runner reports but the diff parse cannot identify (`unidentified_test`); for the first case, when no adapter is selected but a changed test path is unsupported-language (`testAdapterFor(path) == "unsupported"`), the verdict is `NO_PROD_CHANGE` when no production path remains after `--prod` filtering and `UNSUPPORTED` when one does — a deleted test file does not select an adapter, so deleting `foo_test.go` and adding `tests/check.rs` is `NO_PROD_CHANGE` with no production change and `UNSUPPORTED` with one, although a changed Go test path is in the diff |
 | 16 | `HOLDOUT_FAILS` | held-out tests fail on head |
 | 17 | `REGRESSION` | a pre-existing test passed at the merge-base and fails at head, twice |
 | 18 | `FLAGGED` | every test is `RED`, but a `--fail-on` finding fired (by default: runner config changed on a line that can steer tests) |
 | 19 | `INCONCLUSIVE` | neither the file nor the fine revert builds, and the single-unit reverts that do build leave the test passing: they may not be on its path. Needs a named call-site mutation. Also: pytest fails at head on a missing import (`ModuleNotFoundError`/`ImportError` in collection or a conftest) and the module is not in the head tree — an environment failure, the reason names the interpreter and the module |
-| 20 | `NO_PROD_CHANGE` | the change touches no production file (test-only, lint-only, config-only): nothing to guard |
+| 20 | `NO_PROD_CHANGE` | no production path remains after `--prod` filtering, so nothing is guarded: the verdict comes either from the no-adapter early return when an unsupported-language test path is changed or from `overall()` rule 7 when every non-skipped, non-absent diff-derived test is `NO_PROD_CHANGE` |
 | 2 | `USAGE` | bad arguments |
 | 3 | `ERROR` | git/tool failure, or a test wrote into the tree (the JSON carries `error`) |
 
