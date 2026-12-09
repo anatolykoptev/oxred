@@ -515,9 +515,9 @@ type lineMutTally struct {
 	byExisting                                                              []lineMutKill
 }
 
-// lineMutKill is a survivor of the diff-derived tests that the pre-existing
-// tests named in tests (without the unit, sorted) killed in the
-// whole-package recheck.
+// lineMutKill is a survivor of the diff-derived tests that pre-existing tests
+// killed in the whole-package recheck; tests holds their sorted unit::name
+// keys.
 type lineMutKill struct {
 	m     lineMutant
 	tests []string
