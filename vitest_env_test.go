@@ -100,3 +100,66 @@ func TestVitestMissingRelativeImportHeadFails(t *testing.T) {
 	r := f.run("--link", "node_modules="+nm)
 	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
 }
+
+// A bare import that the caller's checkout does not resolve either (mistyped,
+// or never declared) is the code's own defect: linking cannot repair it.
+// Mutation: drop the caller-side check in vitestEnvReason and this fails by
+// assertion (INCONCLUSIVE instead of HEAD_FAILS).
+func TestVitestUndeclaredImportHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "'fx-dep'", "'fx-dpe'", 1)
+	f, _ := wsFixture(t, "", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// A mistyped relative tsconfig extends is a path the code got wrong, even
+// while web/node_modules is missing from the clone: vitest prints it as
+// 'web/tsconfig.bsae.json', which no node_modules of the caller resolves.
+// Mutation: drop the caller-side check in vitestEnvReason and this fails by
+// assertion.
+func TestVitestRelativeTsconfigTypoHeadFails(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, _ := wsFixture(t, "{\"extends\":\"./tsconfig.bsae.json\"}\n", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}
+
+// The two head runs are judged apart: a missing-dependency error in one and
+// an assertion failure in the other is a genuine head failure, not an
+// environment gap. A stub vitest (first run: collection error, second run:
+// failed assertion) drives it; the dependency is real in the caller's
+// checkout, so the first run alone would be INCONCLUSIVE.
+// Mutation: accept one env match again (either run) in execute and this
+// fails by assertion (INCONCLUSIVE).
+func TestVitestMixedHeadRunsHeadFails(t *testing.T) {
+	real := nodeModules(t)
+	stubNM := filepath.Join(t.TempDir(), "node_modules")
+	if err := os.MkdirAll(filepath.Join(stubNM, "vitest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(real, "typescript"), filepath.Join(stubNM, "typescript")); err != nil {
+		t.Fatal(err)
+	}
+	stub := `import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+const out = process.argv.find((a) => a.startsWith('--outputFile=')).slice('--outputFile='.length)
+const file = path.resolve(process.cwd(), process.argv[process.argv.length - 1])
+const marker = path.join(os.tmpdir(), 'oxred-stub-first-run')
+const first = !fs.existsSync(marker)
+fs.writeFileSync(marker, 'x')
+const res = first
+  ? { name: file, status: 'failed', message: "Error: Cannot find package 'fx-dep' imported from " + file, assertionResults: [] }
+  : { name: file, status: 'failed', message: '', assertionResults: [{ ancestorTitles: [], title: 'abs of a negative', status: 'failed', failureMessages: ['AssertionError: expected -2 to be 2'] }] }
+fs.writeFileSync(out, JSON.stringify({ testResults: [res] }))
+process.exit(1)
+`
+	if err := os.WriteFile(filepath.Join(stubNM, "vitest", "vitest.mjs"), []byte(stub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := wsFixture(t, "", wsTest)
+	r := f.run("--link", "node_modules="+stubNM)
+	expect(t, r, "HEAD_FAILS", map[string]string{"abs of a negative": vHeadFails})
+}

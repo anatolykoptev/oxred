@@ -591,10 +591,14 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 			envReason := ""
 			if mod != "" {
 				envReason = pytestImportReason(mod, r.rc.python())
-			} else if tg.ad.name() == "vitest" {
-				// Mutation: see vitestEnvReason.
-				if envReason = vitestEnvReason(r.rc, tg.unit, a.Msg); envReason == "" {
-					envReason = vitestEnvReason(r.rc, tg.unit, b.Msg)
+			} else if tg.ad.name() == "vitest" && a.O == oError && b.O == oError {
+				// Both head runs must be environment errors, each judged on
+				// its own: one run that passed or failed an assertion is a
+				// genuine head outcome and keeps HEAD_FAILS.
+				// Mutation: see vitestEnvReason, and TestVitestMixedHeadRunsHeadFails.
+				ra, rb := vitestEnvReason(r.rc, tg.unit, a.Msg), vitestEnvReason(r.rc, tg.unit, b.Msg)
+				if ra != "" && rb != "" {
+					envReason = ra
 				}
 			}
 			if envReason != "" {

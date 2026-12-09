@@ -180,7 +180,7 @@ func (v vitestAdapter) run(ctx context.Context, rc *runCtx, units []string, _ []
 // strict, so a reason built from them quotes the package name only.
 var (
 	jsModuleMiss   = regexp.MustCompile(`(?:Failed to resolve import|Cannot find (?:module|package)) ['"]([@A-Za-z0-9._/$~#:-]+)['"]`)
-	jsTsconfigMiss = regexp.MustCompile(`Tsconfig not found`)
+	jsTsconfigMiss = regexp.MustCompile(`Failed to load tsconfig '([^']+)': Tsconfig not found`)
 )
 
 // jsPackageName is the npm package a bare import specifier names ("" for a
@@ -200,15 +200,17 @@ func jsPackageName(spec string) string {
 	return parts[0]
 }
 
-// vitestEnvReason decides whether a vitest collection error of unit msg is an
-// environment failure: a dependency (or the tsconfig of one) that cannot be
-// resolved because the clone lacks the node_modules of the test's package. It
-// returns the fixed reason (package name and --link hint only, never runner
-// output), or "" when the failure is the code's own (a relative import, an
-// alias, a package that is installed, a tsconfig error with every
-// node_modules present).
+// vitestEnvReason decides whether one vitest collection error of unit is an
+// environment failure: a dependency (or a tsconfig a package provides) that
+// resolves in the caller's checkout but not in the clone, because the clone
+// lacks that node_modules. It returns the fixed reason (package name and
+// --link hint only, never runner output), or "" when the failure is the
+// code's own: a relative or absolute tsconfig `extends`, an alias or relative
+// import, a package the caller's checkout does not have either (mistyped or
+// undeclared), a package already in the clone.
 // Mutation: make this return "" and TestVitestMissingDepsInconclusive and
-// TestVitestWorkspacePackageLink fail by assertion (HEAD_FAILS).
+// TestVitestMissingTsconfigInconclusive fail by assertion (HEAD_FAILS);
+// drop the caller-side check and TestVitestUndeclaredImportHeadFails fails.
 func vitestEnvReason(rc *runCtx, unit, msg string) string {
 	// chain: the dirs from the test file's own up to the repo root; each with
 	// a package.json in the clone is a package that resolves from its own
@@ -220,52 +222,61 @@ func vitestEnvReason(rc *runCtx, unit, msg string) string {
 			break
 		}
 	}
-	pkg, tsconfig := "", false
+	spec := ""
+	tsconfig := false
 	if m := jsModuleMiss.FindStringSubmatch(msg); m != nil {
-		if pkg = jsPackageName(m[1]); pkg == "" {
+		spec = m[1]
+		if jsPackageName(spec) == "" {
 			return ""
 		}
-	} else if jsTsconfigMiss.MatchString(msg) {
+	} else if m := jsTsconfigMiss.FindStringSubmatch(msg); m != nil {
+		// a relative or absolute extends is a path the code got wrong:
+		// linking dependencies cannot repair it
+		if spec = m[1]; strings.HasPrefix(spec, ".") || strings.HasPrefix(spec, "/") {
+			return ""
+		}
 		tsconfig = true
 	} else {
 		return ""
 	}
-	var missing []string // package dirs whose node_modules the clone lacks
+	pkg := jsPackageName(spec) // "" for an alias-style tsconfig target ($app/tsconfig)
+	var gaps []string          // package dirs whose node_modules the caller has and the clone lacks
 	for _, d := range chain {
 		if !fileExists(filepath.Join(rc.wt, d, "package.json")) {
 			continue
 		}
-		if !dirExists(filepath.Join(rc.wt, d, "node_modules")) {
-			missing = append(missing, d)
-		}
-		if pkg != "" && dirExists(filepath.Join(rc.wt, d, "node_modules", filepath.FromSlash(pkg))) {
-			return "" // installed in the clone: not an environment gap
+		clone, caller := filepath.Join(rc.wt, d, "node_modules"), filepath.Join(rc.repo, d, "node_modules")
+		if pkg != "" {
+			rel := filepath.FromSlash(pkg)
+			if dirExists(filepath.Join(clone, rel)) {
+				return "" // installed in the clone: not an environment gap
+			}
+			if dirExists(filepath.Join(caller, rel)) {
+				gaps = append(gaps, d)
+			}
+		} else if dirExists(caller) && !dirExists(clone) {
+			gaps = append(gaps, d)
 		}
 	}
-	if tsconfig && len(missing) == 0 {
-		return ""
+	if len(gaps) == 0 {
+		return "" // the caller's checkout does not resolve it either: the code's own defect
 	}
 	what := "a tsconfig it extends"
-	if pkg != "" {
+	if !tsconfig {
 		what = fmt.Sprintf("package %q", pkg)
+	} else if pkg != "" {
+		what = fmt.Sprintf("a tsconfig of package %q", pkg)
 	}
-	hint := "install the dependencies and pass --link node_modules[=SRC]"
-	if len(missing) > 0 {
-		var links []string
-		for _, d := range missing {
-			name := "node_modules"
-			if d != "." {
-				name = d + "/node_modules"
-			}
-			src := ""
-			if dirExists(filepath.Join(rc.repo, d, "node_modules")) {
-				src = "[=SRC]"
-			}
-			links = append(links, "--link "+name+src)
+	var links []string
+	for _, d := range gaps {
+		name := "node_modules"
+		if d != "." {
+			name = d + "/node_modules"
 		}
-		hint = "the clone has no node_modules for " + strings.Join(missing, ", ") + ": pass " + strings.Join(links, " ")
+		links = append(links, "--link "+name+"[=SRC]")
 	}
-	return fmt.Sprintf("vitest at head cannot resolve %s in the clone (an environment failure, not a test failure): %s", what, hint)
+	return fmt.Sprintf("vitest at head cannot resolve %s in the clone (an environment failure, not a test failure): it resolves in the caller's checkout under %s but the clone lacks it: pass %s",
+		what, strings.Join(gaps, ", "), strings.Join(links, " "))
 }
 
 func dirExists(p string) bool {
