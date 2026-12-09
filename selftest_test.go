@@ -318,6 +318,28 @@ func TestGoMixedDiffStubKeepsRevertedCallSite(t *testing.T) {
 	expect(t, r, "NOT_RED", map[string]string{"TestOldWant": vNotRed})
 }
 
+// A stub kill must hold on the head tree as well as on the fine-revert tree.
+// TestDoubleGuarded reads m.go: at head (Old returns 2) it skips its check, on
+// the fine-revert tree (Old back to base, returns 1) it checks Double, so the
+// stub kills it on the fine-revert tree only. That is not a RED: the stub's
+// effect depends on the reverted code.
+// Mutation: drop the head-tree confirmation in execute and this fails by
+// assertion (RED instead of INCONCLUSIVE; NOT_RED if only the override goes).
+func TestGoMixedDiffStubKillOnFineTreeOnlyInconclusive(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go": "package fx\n\nfunc Old() int { return 2 }\n",
+		"n.go": "package fx\n\nfunc Double(x int) int { return 2 * x }\n",
+		"n_test.go": "package fx\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n)\n\n" +
+			"func TestDoubleGuarded(t *testing.T) {\n\tb, err := os.ReadFile(\"m.go\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+			"\tif strings.Contains(string(b), \"return 2\") {\n\t\treturn\n\t}\n\tif Double(3) != 6 {\n\t\tt.Fatal(\"double\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "INCONCLUSIVE", map[string]string{"TestDoubleGuarded": vInconclusive})
+}
+
 // With --max-mutants 0 no stub runs; the recorded fine-revert pass must stay
 // NOT_RED (fine_revert), not turn into a BUILD_ONLY that claims nothing built.
 // Mutation: drop the restore loop after the stub rung in execute and this

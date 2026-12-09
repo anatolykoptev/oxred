@@ -676,6 +676,31 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 			if err := r.mutantPass(ctx, t, newStubs, passed, true, fine.files); err != nil {
 				return err
 			}
+			// A kill on the fine-revert tree alone can come from a helper
+			// that only the reverted code reaches, so RED needs the same
+			// stub to kill on the head tree too; otherwise INCONCLUSIVE.
+			// Mutation: drop this block and
+			// TestGoMixedDiffStubKillOnFineTreeOnlyInconclusive fails by
+			// assertion (RED, or NOT_RED if only the verdict override is dropped,
+			// instead of INCONCLUSIVE).
+			var killed []*target
+			for _, tg := range passed {
+				if tg.tr.Verdict == vRed {
+					tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason = "", "", ""
+					killed = append(killed, tg)
+				}
+			}
+			if len(killed) > 0 {
+				if err := r.mutantPass(ctx, t, newStubs, killed, true, nil); err != nil {
+					return err
+				}
+				for _, tg := range killed {
+					if tg.tr.Verdict != vRed {
+						tg.tr.Verdict, tg.tr.Variant = vInconclusive, "mutants"
+						tg.tr.Reason = "a stub of the new file's functions kills the test on the fine-revert tree but not on the head tree: the kill may come from code only the reverted implementation reaches"
+					}
+				}
+			}
 			// No stub built with the test (or --max-mutants 0 ran none):
 			// the fine-revert pass stands, it is not a BUILD_ONLY.
 			// Mutation: drop this loop and TestGoMixedDiffStubsNotRunKeepNotRed
