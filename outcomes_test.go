@@ -62,11 +62,14 @@ func TestOutcomeRowsOnFixtureHistory(t *testing.T) {
 		// open, flagged with args stored; and not followed, no args
 		mk("o/a", 5, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
 		mk("o/a", 6, "h1", "NOT_RED", "2026-12-01T10:00:00Z", ""),
+		// a tool failure on the new head is not a clean bill: still flagged
+		mk("o/a", 9, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		mk("o/a", 9, "h2", "ERROR", "2026-12-01T11:00:00Z", "", args...),
 		// never flagged: in no outcome row
 		mk("o/a", 7, "h1", "RED", "2026-12-01T10:00:00Z", "", args...),
 	}
 	s := computeStats(recs, time.Time{}, "", "")
-	want := outcomeStats{Fixed: 2, StillFlagged: 1, Merged: 1, Closed: 1, Open: 1, NotFollowed: 1}
+	want := outcomeStats{Fixed: 2, StillFlagged: 2, Merged: 1, Closed: 1, Open: 1, NotFollowed: 1}
 	got := s.Outcomes
 	med := got.MedianFixSeconds
 	got.MedianFixSeconds = nil
@@ -76,9 +79,9 @@ func TestOutcomeRowsOnFixtureHistory(t *testing.T) {
 	if med == nil || *med != 3*3600 {
 		t.Errorf("median fix seconds = %v, want 10800", med)
 	}
-	if s.Runs != 12+2 || s.PRs.Distinct != 8 {
+	if s.Runs != 16 || s.PRs.Distinct != 9 {
 		// the two outcome records are not runs
-		t.Errorf("runs=%d prs=%d, want 14 runs over 8 PRs", s.Runs, s.PRs.Distinct)
+		t.Errorf("runs=%d prs=%d, want 16 runs over 9 PRs", s.Runs, s.PRs.Distinct)
 	}
 	if s.ByWeek["2026-W49"].Fixed != 2 {
 		t.Errorf("by_week fixed = %+v", s.ByWeek)

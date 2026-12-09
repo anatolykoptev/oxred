@@ -272,6 +272,25 @@ func TestRecheckOnlyFollowsTheLatestFlaggedRun(t *testing.T) {
 	}
 }
 
+// The dedup under the history lock stands on its own: two recheck calls racing
+// past the planning check still add one outcome.
+func TestAppendOutcomeOnceIsIdempotentPerHead(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	o := outcomeRec("acme/widget", 5, "old1", "NOT_RED", "2026-12-02T09:00:00Z", prMerged)
+	for i, want := range []bool{true, false} {
+		if got, err := appendOutcomeOnce(h, o); err != nil || got != want {
+			t.Fatalf("call %d: added=%v err=%v, want %v", i, got, err, want)
+		}
+	}
+	o.Head = "new2"
+	if got, _ := appendOutcomeOnce(h, o); !got {
+		t.Error("an outcome on a different head must be recorded")
+	}
+	if recs, _, _ := readHistory(h); len(recs) != 2 {
+		t.Errorf("records = %d, want 2", len(recs))
+	}
+}
+
 func TestRecheckGhMissingOrUnauthenticated(t *testing.T) {
 	h := recheckHistory(t, flaggedWithArgs("acme/widget", 5, "old1"))
 	var errb bytes.Buffer
