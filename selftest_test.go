@@ -277,6 +277,151 @@ func TestGoStubPureAddition(t *testing.T) {
 	}
 }
 
+// Mixed diff: a changed function plus a new file. The fine rung reverts the
+// changed function and keeps the new file, so a pure test of the new file's
+// function passes it; that pass must go on to the stub rung, which kills
+// TestDouble. TestDoubleRuns stays NOT_RED (vacuous over the stub).
+// Mutation: drop the stub fallback after the fine step in execute and
+// TestDouble comes out NOT_RED by assertion (fine_revert), not RED.
+func TestGoMixedDiffNewFileStubbed(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Old() int { return 2 }\n",
+		"n.go":      "package fx\n\nfunc Double(x int) int { return 2 * x }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestOld(t *testing.T) {\n\tif Old() != 2 {\n\t\tt.Fatal(\"old\")\n\t}\n}\n",
+		"n_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(3) != 6 {\n\t\tt.Fatal(\"double\")\n\t}\n}\n\nfunc TestDoubleRuns(t *testing.T) {\n\tif Double(3) < 0 {\n\t\tt.Fatal(\"negative\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "PARTIAL", map[string]string{"TestOld": vRed, "TestDouble": vRed, "TestDoubleRuns": vNotRed})
+}
+
+// The stub rung must keep the fine revert's call sites reverted. Old() once
+// returned 1; at head it delegates to Helper() of the new file, which also
+// declares Want. The test compares Old() with Want, so the file revert does
+// not build (Want is gone) and the fine revert (Old back to base, new file
+// kept) passes. Stubbing Helper on the head tree would reinstate the call
+// path and kill the test: a RED for a test that passes on the original body.
+// Mutation: pass nil instead of fine.files to mutantPass in execute and this
+// fails by assertion (RED instead of NOT_RED).
+func TestGoMixedDiffStubKeepsRevertedCallSite(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Old() int { return Helper() }\n",
+		"n.go":      "package fx\n\nconst Want = 1\n\nfunc Helper() int { return 1 }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestOldWant(t *testing.T) {\n\tif Old() != Want {\n\t\tt.Fatal(\"old\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "NOT_RED", map[string]string{"TestOldWant": vNotRed})
+}
+
+// A stub kill must hold on the head tree as well as on the fine-revert tree.
+// TestDoubleGuarded reads m.go: at head (Old returns 2) it skips its check, on
+// the fine-revert tree (Old back to base, returns 1) it checks Double, so the
+// stub kills it on the fine-revert tree only. That is not a RED: the stub's
+// effect depends on the reverted code.
+// Mutation: drop the head-tree confirmation in execute and this fails by
+// assertion (RED instead of INCONCLUSIVE; NOT_RED if only the override goes).
+func TestGoMixedDiffStubKillOnFineTreeOnlyInconclusive(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go": "package fx\n\nfunc Old() int { return 2 }\n",
+		"n.go": "package fx\n\nfunc Double(x int) int { return 2 * x }\n",
+		"n_test.go": "package fx\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n)\n\n" +
+			"func TestDoubleGuarded(t *testing.T) {\n\tb, err := os.ReadFile(\"m.go\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+			"\tif strings.Contains(string(b), \"return 2\") {\n\t\treturn\n\t}\n\tif Double(3) != 6 {\n\t\tt.Fatal(\"double\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "INCONCLUSIVE", map[string]string{"TestDoubleGuarded": vInconclusive})
+}
+
+// One stub kills on the fine-revert tree and a different stub on the head
+// tree. TestTwoStubs checks A() on the fine-revert tree (m.go still returns 1)
+// and B() at head (m.go returns 2); A and B live in the new file. No single
+// stub kills it on both trees, so it is not RED.
+// Mutation: promote on any kill per tree (an aggregate verdict check instead
+// of the per-stub intersection) and this fails by assertion (RED).
+func TestGoMixedDiffTwoStubsDifferentTreesInconclusive(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go": "package fx\n\nfunc Old() int { return 2 }\n",
+		"n.go": "package fx\n\nfunc A() int { return 1 }\n\nfunc B() int { return 1 }\n",
+		"n_test.go": "package fx\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n)\n\n" +
+			"func TestTwoStubs(t *testing.T) {\n\tb, err := os.ReadFile(\"m.go\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+			"\tif strings.Contains(string(b), \"return 2\") {\n\t\tif B() != 1 {\n\t\t\tt.Fatal(\"b\")\n\t\t}\n\t\treturn\n\t}\n\tif A() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "INCONCLUSIVE", map[string]string{"TestTwoStubs": vInconclusive})
+	// every stub record names its tree, so the two runs of one stub are told apart
+	// Mutation: drop Tree from the mutant record and this fails by assertion.
+	seen := map[[2]string]bool{}
+	trees := map[string]bool{}
+	for _, m := range r.Mutants {
+		k := [2]string{m.ID, m.Tree}
+		if m.Tree == "" || seen[k] {
+			t.Errorf("mutant record %+v has no tree label or repeats (id, tree)", m)
+		}
+		seen[k] = true
+		trees[m.Tree] = true
+	}
+	if !trees["fine_revert"] || !trees["head"] {
+		t.Errorf("want mutant records for both trees, got %v", trees)
+	}
+}
+
+// Two new files declare the same name in different packages: a.Value and
+// b.Value. The fine-revert tree checks a.Value (m.go still returns 1) and the
+// head tree checks b.Value (m.go returns 2), so the stub of a.Value kills on
+// one tree and the stub of b.Value on the other. A stub is identified by
+// (file, name): the shared name "stub func Value" must not make the
+// intersection non-empty.
+// Mutation: identify stubs by name alone (drop the file from the stub key) and
+// this fails by assertion (RED).
+func TestGoMixedDiffSameNameStubsDifferentFilesInconclusive(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":   "package fx\n\nfunc Old() int { return 2 }\n",
+		"a/a.go": "package a\n\nfunc Value() int { return 1 }\n",
+		"b/b.go": "package b\n\nfunc Value() int { return 1 }\n",
+		"x_test.go": "package fx\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n\n\t\"fx/a\"\n\t\"fx/b\"\n)\n\n" +
+			"func TestSameName(t *testing.T) {\n\tdata, err := os.ReadFile(\"m.go\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+			"\tif strings.Contains(string(data), \"return 2\") {\n\t\tif b.Value() != 1 {\n\t\t\tt.Fatal(\"b\")\n\t\t}\n\t\treturn\n\t}\n\tif a.Value() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "INCONCLUSIVE", map[string]string{"TestSameName": vInconclusive})
+}
+
+// With --max-mutants 0 no stub runs; the recorded fine-revert pass must stay
+// NOT_RED (fine_revert), not turn into a BUILD_ONLY that claims nothing built.
+// Mutation: drop the restore loop after the stub rung in execute and this
+// fails by assertion (BUILD_ONLY).
+func TestGoMixedDiffStubsNotRunKeepNotRed(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Old() int { return 2 }\n",
+		"n.go":      "package fx\n\nfunc Double(x int) int { return 2 * x }\n",
+		"n_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestDouble(t *testing.T) {\n\tif Double(3) != 6 {\n\t\tt.Fatal(\"double\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants", "--max-mutants", "0")
+	expect(t, r, "NOT_RED", map[string]string{"TestDouble": vNotRed})
+	for _, tr := range r.Tests {
+		if tr.Name == "TestDouble" && tr.Variant != "fine_revert" {
+			t.Errorf("decided by %q, want fine_revert", tr.Variant)
+		}
+	}
+}
+
 // A stubbed new function makes the first test hang, so go kills the test
 // binary at its -timeout before the second test ever starts. For the
 // single-unit mutants a go package timeout is a unit error, not a test
