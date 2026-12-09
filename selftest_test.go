@@ -28,6 +28,7 @@ func TestMain(m *testing.M) {
 	os.Setenv("GIT_CONFIG_NOSYSTEM", "1")
 	lock, _ := os.MkdirTemp("", "oxred-selftest-lock-")
 	os.Setenv("OXRED_LOCK", filepath.Join(lock, "lock"))
+	os.Setenv("OXRED_HISTORY", filepath.Join(lock, "history.jsonl")) // runs under test never write the real history
 	os.Setenv("GIT_AUTHOR_NAME", "fx")
 	os.Setenv("GIT_AUTHOR_EMAIL", "fx@example.invalid")
 	os.Setenv("GIT_COMMITTER_NAME", "fx")

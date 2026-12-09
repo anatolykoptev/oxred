@@ -30,6 +30,7 @@ func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 const usageText = `oxred: do a change's new tests fail on the code before the change?
 
 usage: oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
+       oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR]
 
 Revisions: --base and --head are any commits; the check runs from
 merge-base(base, head) to head. --pr N asks gh for the PR's base and head.
@@ -40,6 +41,9 @@ flags:
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == goCacheProgCmd { // see gocacheprog.go
 		os.Exit(goCacheProg(os.Args[2:], os.Stdin, os.Stdout))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "stats" {
+		os.Exit(statsMain(os.Args[2:], os.Stdout, os.Stderr))
 	}
 	os.Exit(realMain(os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -71,6 +75,10 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&o.noLineMutants, "no-line-mutants", false, "skip the line mutant pass of the changed Go production lines")
 	fs.Var(&lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")
 	fs.BoolVar(&o.noSandbox, "no-sandbox", false, "run test code without sandbox-exec (macOS); the JSON records sandbox: off")
+	var historyFile string
+	var noHistory bool
+	fs.StringVar(&historyFile, "history", "", "append a one-line record of this run to this JSONL file (default: $OXRED_HISTORY, else the OS state directory); read it with `oxred stats`")
+	fs.BoolVar(&noHistory, "no-history", false, "do not record this run in the history")
 	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -125,6 +133,9 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		rep.Error = err.Error()
 	}
 	writeHuman(stderr, rep)
+	if !noHistory && rep.Verdict != "USAGE" {
+		recordRun(stderr, historyFile, o, rep)
+	}
 	b, _ := json.MarshalIndent(rep, "", "  ")
 	if o.jsonOut != "" {
 		if err := os.WriteFile(o.jsonOut, append(b, '\n'), 0o644); err != nil {
