@@ -161,15 +161,18 @@ type mutantReport struct {
 }
 
 // lineMutantReport counts the review-only line mutation pass: Generated is
-// before the cap, Tried the mutants actually run (killed + survived +
-// not_built). Separate from the single-unit `mutants` array; omitted when
-// the pass did not run.
+// before the cap, Tried the mutants actually run (killed +
+// killed_by_existing + survived + not_built + inconclusive). Separate from
+// the single-unit `mutants` array; omitted when the pass did not run.
 type lineMutantReport struct {
 	Generated int `json:"generated"`
 	Tried     int `json:"tried"`
 	Killed    int `json:"killed"`
-	Survived  int `json:"survived"`
-	NotBuilt  int `json:"not_built"`
+	// KilledByExisting: survivors of the diff-derived tests that a
+	// pre-existing test of the package killed in the whole-package recheck.
+	KilledByExisting int `json:"killed_by_existing"`
+	Survived         int `json:"survived"`
+	NotBuilt         int `json:"not_built"`
 	// Inconclusive: mutant runs that hit oxred's termination deadline, or
 	// whose targets could not run for a reason other than a compile error.
 	Inconclusive int `json:"inconclusive"`

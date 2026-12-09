@@ -20,7 +20,7 @@ var (
 
 // detectors is the registry of finding names; --fail-on is checked against it.
 var detectors = []string{
-	"changed_test", "deleted_test", "hardcoded", "reads_prod_source", "regression", "runner_config_changed", "runner_config_touched", "skipped_test",
+	"changed_test", "deleted_test", "hardcoded", "possibly_duplicate_test", "reads_prod_source", "regression", "runner_config_changed", "runner_config_touched", "skipped_test",
 	"surviving_mutant", "swallowed", "tautology", "test_env_branch", "uncovered_change", "unidentified_test", "weakened_assert",
 }
 
