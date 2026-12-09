@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.2.0](https://github.com/anatolykoptev/oxred/compare/v0.1.2...v0.2.0) (2026-12-09)
+
+
+### Added
+
+* keep a run history and report how often oxred flags a problem ([#50](https://github.com/anatolykoptev/oxred/issues/50)) ([7c68da9](https://github.com/anatolykoptev/oxred/commit/7c68da97baa237bfd167ad74408b317e20c6b703))
+* line-level mutants for the changed Go lines, ported from go-mutants, reported as surviving_mutant findings ([#16](https://github.com/anatolykoptev/oxred/issues/16)) ([821efda](https://github.com/anatolykoptev/oxred/commit/821efda974dace35da8df5d3b6efd6ed085353e5))
+* recheck surviving line mutants against the whole test package ([#31](https://github.com/anatolykoptev/oxred/issues/31)) ([076620c](https://github.com/anatolykoptev/oxred/commit/076620c5f4d71b99cafcf6cb74e4f05ab6dc75b7))
+
+
+### Fixed
+
+* **classify:** Rust *_tests.rs and tests.rs are test files; a Rust-test-only diff is NO_PROD_CHANGE ([#36](https://github.com/anatolykoptev/oxred/issues/36)) ([964757f](https://github.com/anatolykoptev/oxred/commit/964757ff5ed3721f86413da353b78e9e8132ff93))
+* **linemutants:** keep the unit in duplicate-test notes; correct two doc claims ([#42](https://github.com/anatolykoptev/oxred/issues/42)) ([d9c14a4](https://github.com/anatolykoptev/oxred/commit/d9c14a4d4986f73d552ce6eef8e5e439a7d0bd63))
+* **pytest:** keep a missing project module HEAD_FAILS, not INCONCLUSIVE ([#17](https://github.com/anatolykoptev/oxred/issues/17)) ([cc07e0a](https://github.com/anatolykoptev/oxred/commit/cc07e0a0ddcb9479b7fc7b1087bb1f1ea7fa3588))
+* **report:** a repeated error in the human report names its source ([#51](https://github.com/anatolykoptev/oxred/issues/51)) ([6fc57ba](https://github.com/anatolykoptev/oxred/commit/6fc57ba27ded1fa7a7af758e49d06a8823c103f0))
+* **report:** keep the label of a base variant whose error repeats an earlier one ([#45](https://github.com/anatolykoptev/oxred/issues/45)) ([d7f8cd9](https://github.com/anatolykoptev/oxred/commit/d7f8cd9e4c3182534e5abd0b5c44e394a47c2b38))
+* **report:** label head and base errors in the human report ([#40](https://github.com/anatolykoptev/oxred/issues/40)) ([77eb067](https://github.com/anatolykoptev/oxred/commit/77eb067e5f0f81bb14d3e3bf140b84d3295859dc))
+
+
+### Documentation
+
+* **verdicts:** state the Rust test-file name rule and the unsupported test-only verdict ([#43](https://github.com/anatolykoptev/oxred/issues/43)) ([25b40ba](https://github.com/anatolykoptev/oxred/commit/25b40ba5983ce0459bb593de4a728bda547a4ecd))
+
 ## [0.1.2](https://github.com/anatolykoptev/oxred/compare/v0.1.1...v0.1.2) (2026-12-07)
 
 
