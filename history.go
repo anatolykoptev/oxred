@@ -58,7 +58,10 @@ type histRecord struct {
 	// Args holds no secret: oxred has no secret-bearing flag (a test over the
 	// flag set keeps it so). Records written before these fields existed have no
 	// Args and cannot be re-run.
+	// Cwd is the working directory of the run: relative flag values (--holdout)
+	// resolve against it on replay.
 	RepoDir string   `json:"repo_dir,omitempty"`
+	Cwd     string   `json:"cwd,omitempty"`
 	Args    []string `json:"args,omitempty"`
 	// Trigger is "manual" for a run someone started and "recheck" for one
 	// `oxred recheck` started; PrevHead is the head of the run it follows.
@@ -66,15 +69,17 @@ type histRecord struct {
 	PrevHead string `json:"prev_head,omitempty"`
 	// Agent names who wrote the PR (--agent); free text, empty when not given.
 	Agent string `json:"agent,omitempty"`
-	// PRState ("merged" or "closed") and PRClosedAt are set on the records with
-	// Source "outcome", which `recheck` appends when a flagged PR ended with no
-	// new head. Verdict is then the last run's verdict.
+	// PRState ("open", "merged" or "closed"), Head and PRClosedAt are set on the
+	// state records `recheck` appends: Source "observation" for what GitHub
+	// reported on a lookup, Source "outcome" for a merged or closed PR whose head
+	// did not move. Verdict is then the last conclusive run's verdict.
 	PRState    string `json:"pr_state,omitempty"`
 	PRClosedAt string `json:"pr_closed_at,omitempty"`
 }
 
 const (
 	sourceOutcome  = "outcome"
+	sourceObserved = "observation"
 	triggerManual  = "manual"
 	triggerRecheck = "recheck"
 )
@@ -227,14 +232,18 @@ func recordRun(stderr io.Writer, flagPath string, o *options, rep *report) {
 		h.TS = time.Now().UTC().Format(time.RFC3339Nano)
 		h.Version = oxredVersion()
 		h.PR = o.pr
-		h.RepoDir, h.Args, h.Agent, h.PrevHead = o.repo, o.args, o.agent, o.prevHead
+		h.RepoDir, h.Cwd, h.Args, h.Agent, h.PrevHead = o.repo, o.cwd, o.args, o.agent, o.prevHead
 		h.Trigger = triggerManual
 		if o.trigger != "" {
 			h.Trigger = o.trigger
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		h.Repo = repoName(ctx, o.repo)
-		cancel()
+		if o.recordRepo != "" { // a re-run records the identity recheck planned it under
+			h.Repo, h.PR = o.recordRepo, o.recordPR
+		} else {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			h.Repo = repoName(ctx, o.repo)
+			cancel()
+		}
 		err = appendHistory(path, h)
 	}
 	if err != nil {

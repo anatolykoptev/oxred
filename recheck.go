@@ -17,21 +17,23 @@ import (
 	"time"
 )
 
-// `oxred recheck` follows the PRs whose latest run flagged a problem: it asks
-// GitHub what became of each one, re-runs oxred when the head moved, and
-// records an outcome when the PR ended with no new head. The history is the one
-// source: a re-run appends its record the normal way and an outcome is a record
-// with source "outcome" (docs/history.md). Nothing here runs by itself; an
-// orchestrator calls it.
+// `oxred recheck` follows the PRs whose latest conclusive run flagged a
+// problem: it asks GitHub what became of each one, records what it saw, and
+// re-runs oxred when the head moved. The history is the one source: a re-run
+// appends its record the normal way, and each observation is a record with
+// source "observation" (or "outcome" for a merged or closed PR whose head did
+// not move), see docs/history.md. Nothing here runs by itself; an orchestrator
+// calls it.
 
 const defaultRecheckMax = 3
 
 // recheckEnv is what recheck reaches outside the process through, so a test
-// can fake GitHub and the re-run.
+// can fake GitHub, the re-run and the checkout's identity.
 type recheckEnv struct {
-	gh    func(ctx context.Context, args ...string) ([]byte, error)
-	rerun func(args []string, meta runMeta) int
-	now   func() time.Time
+	gh     func(ctx context.Context, args ...string) ([]byte, error)
+	rerun  func(args []string, meta runMeta) int
+	repoOf func(ctx context.Context, dir string) string // the checkout's owner/name
+	now    func() time.Time
 }
 
 func defaultRecheckEnv(stderr io.Writer) recheckEnv {
@@ -47,8 +49,9 @@ func defaultRecheckEnv(stderr io.Writer) recheckEnv {
 			}
 			return out, err
 		},
-		rerun: func(args []string, meta runMeta) int { return runMain(args, io.Discard, stderr, meta) },
-		now:   time.Now,
+		rerun:  func(args []string, meta runMeta) int { return runMain(args, io.Discard, stderr, meta) },
+		repoOf: repoName,
+		now:    time.Now,
 	}
 }
 
@@ -59,13 +62,14 @@ type recheckItem struct {
 	PR       int    `json:"pr"`
 	Action   string `json:"action"` // rerun, outcome or skip
 	Reason   string `json:"reason"`
-	Head     string `json:"head,omitempty"`     // the head of the latest recorded run
+	Head     string `json:"head,omitempty"`     // the head of the latest conclusive run
 	NewHead  string `json:"new_head,omitempty"` // the head GitHub reports, when it differs
 	PRState  string `json:"pr_state,omitempty"`
 	Done     bool   `json:"done"`
 	Verdict  string `json:"verdict,omitempty"`   // of the re-run
 	ExitCode *int   `json:"exit_code,omitempty"` // of the re-run
-	closedAt string // the PR's merge or close time, for the outcome record
+	base     string // the base GitHub reported, for the re-run
+	closedAt string // the PR's merge or close time
 }
 
 type recheckOut struct {
@@ -77,6 +81,7 @@ type recheckOut struct {
 type ghPR struct {
 	State      string `json:"state"`
 	HeadRefOid string `json:"headRefOid"`
+	BaseRefOid string `json:"baseRefOid"`
 	MergedAt   string `json:"mergedAt"`
 	ClosedAt   string `json:"closedAt"`
 }
@@ -147,32 +152,42 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 	reruns := 0
 	for _, k := range keys {
 		g := groups[k]
-		if len(g.runs) == 0 || !flagsProblem(g.runs[len(g.runs)-1].Verdict) {
+		li := lastConclusive(g.runs)
+		if li < 0 || !flagsProblem(g.runs[li].Verdict) {
 			continue
 		}
-		it := planRecheck(ctx, env, g)
-		if it.Action == "skip" && strings.HasPrefix(it.Reason, "gh:") && ghUnauthenticated(it.Reason) {
+		last := g.runs[li]
+		it := planRecheck(ctx, env, g, last)
+		if strings.HasPrefix(it.Reason, "gh:") && ghUnauthenticated(it.Reason) {
 			fmt.Fprintf(stderr, "oxred recheck: gh is not authenticated: %s\n", it.Reason)
 			return exitCodes["GH_UNAVAILABLE"]
 		}
-		last := g.runs[len(g.runs)-1]
+		if it.PRState != "" && !*dry {
+			// every successful lookup is recorded; a merged or closed PR whose head
+			// did not move is the outcome record, anything else an observation
+			src := sourceObserved
+			if it.Action == "outcome" {
+				src = sourceOutcome
+			}
+			added, err := appendStateIfChanged(path, stateRecord(env.now(), src, last, it))
+			if err != nil {
+				fmt.Fprintf(stderr, "oxred recheck: warning: history not written: %v\n", err)
+			}
+			if it.Action == "outcome" {
+				it.Done = added
+				if !added {
+					it.Action, it.Reason = "skip", "outcome already recorded for this head"
+				}
+			}
+		}
 		switch {
 		case it.Action == "rerun" && reruns >= *max:
 			it.Reason = fmt.Sprintf("head moved; deferred, --max %d re-runs reached", *max)
 		case it.Action == "rerun" && !*dry:
 			reruns++
-			doRerun(env, path, last, &it)
+			doRerun(env, path, g, last, &it)
 		case it.Action == "rerun":
 			reruns++
-		case it.Action == "outcome" && !*dry:
-			added, err := appendOutcomeOnce(path, outcomeRecord(env.now(), last, it))
-			it.Done = added
-			switch {
-			case err != nil:
-				it.Action, it.Reason = "skip", fmt.Sprintf("history not written: %v", err)
-			case !added:
-				it.Action, it.Reason = "skip", "outcome already recorded for this head"
-			}
 		}
 		out.Items = append(out.Items, it)
 	}
@@ -190,16 +205,10 @@ func ghUnauthenticated(msg string) bool {
 	return strings.Contains(m, "gh auth login") || strings.Contains(m, "authentication required") || strings.Contains(m, "not logged in")
 }
 
-// planRecheck decides what the latest flagged run of one PR needs.
-func planRecheck(ctx context.Context, env recheckEnv, g *prGroup) recheckItem {
-	last := g.runs[len(g.runs)-1]
+// planRecheck decides what the latest conclusive flagged run of one PR needs.
+// The repo, PR, base and head it resolves here are the ones the run uses.
+func planRecheck(ctx context.Context, env recheckEnv, g *prGroup, last timedRec) recheckItem {
 	it := recheckItem{Repo: g.key.repo, PR: g.key.pr, Head: last.Head, Action: "skip"}
-	for _, o := range g.outcomes {
-		if o.Head == last.Head {
-			it.Reason = "outcome already recorded for this head"
-			return it
-		}
-	}
 	if len(last.Args) == 0 || last.RepoDir == "" {
 		it.Reason = "no args stored: the run predates recheck and cannot be re-run"
 		return it
@@ -208,7 +217,11 @@ func planRecheck(ctx context.Context, env recheckEnv, g *prGroup) recheckItem {
 		it.Reason = "repo has no owner, gh cannot address it"
 		return it
 	}
-	b, err := env.gh(ctx, "pr", "view", fmt.Sprint(g.key.pr), "-R", g.key.repo, "--json", "state,headRefOid,mergedAt,closedAt")
+	if got := canonRepo(env.repoOf(ctx, last.RepoDir), ""); got != g.key.repo {
+		it.Reason = fmt.Sprintf("checkout %s belongs to %q, not %q", last.RepoDir, got, g.key.repo)
+		return it
+	}
+	b, err := env.gh(ctx, "pr", "view", fmt.Sprint(g.key.pr), "-R", g.key.repo, "--json", "state,headRefOid,baseRefOid,mergedAt,closedAt")
 	var v ghPR
 	if err == nil {
 		err = json.Unmarshal(b, &v)
@@ -217,46 +230,62 @@ func planRecheck(ctx context.Context, env recheckEnv, g *prGroup) recheckItem {
 		it.Reason = "gh: " + err.Error()
 		return it
 	}
-	it.PRState = strings.ToLower(v.State)
+	it.PRState, it.NewHead, it.base = strings.ToLower(v.State), v.HeadRefOid, v.BaseRefOid
 	switch {
 	case v.HeadRefOid != "" && v.HeadRefOid != last.Head:
-		it.Action, it.NewHead, it.Reason = "rerun", v.HeadRefOid, "head moved since the last run"
+		if v.BaseRefOid == "" {
+			it.Reason = "gh returned no base commit"
+			return it
+		}
+		it.Action, it.Reason = "rerun", "head moved since the last conclusive run"
 	case v.State == "OPEN":
-		it.Reason = "waiting for a fix push"
+		it.NewHead, it.Reason = "", "waiting for a fix push"
 	case v.State == "MERGED" || v.State == "CLOSED":
+		it.NewHead = ""
 		it.Action, it.Reason = "outcome", "PR "+it.PRState+" with no new head"
 		it.closedAt = v.ClosedAt
 		if v.State == "MERGED" {
 			it.closedAt = v.MergedAt
 		}
 	default:
-		it.Reason = "unknown PR state " + v.State
+		it.PRState, it.Reason = "", "unknown PR state "+v.State
 	}
 	return it
 }
 
-func outcomeRecord(now time.Time, last timedRec, it recheckItem) histRecord {
+// stateRecord is what recheck saw on GitHub: the PR's state and head at now.
+func stateRecord(now time.Time, source string, last timedRec, it recheckItem) histRecord {
+	head := it.NewHead
+	if head == "" {
+		head = last.Head
+	}
 	return histRecord{
-		V: historyVersion, TS: now.UTC().Format(time.RFC3339Nano), Version: oxredVersion(), Source: sourceOutcome,
-		Repo: last.Repo, PR: last.PR, Head: last.Head, Verdict: last.Verdict, ExitCode: last.ExitCode,
+		V: historyVersion, TS: now.UTC().Format(time.RFC3339Nano), Version: oxredVersion(), Source: source,
+		Repo: last.Repo, PR: last.PR, Head: head, Verdict: last.Verdict, ExitCode: last.ExitCode,
 		RepoDir: last.RepoDir, Agent: last.Agent, Trigger: triggerRecheck, PRState: it.PRState, PRClosedAt: it.closedAt,
 	}
 }
 
-// appendOutcomeOnce appends the outcome unless the history already holds one
-// for the same (repo, pr, head); the check and the append are one step under
-// the history lock.
-func appendOutcomeOnce(path string, h histRecord) (bool, error) {
+// appendStateIfChanged appends the observation unless the PR's newest state
+// record already says the same (head and state): a repeat lookup writes
+// nothing, while a reopened PR or a new push is a change and is recorded. The
+// check and the append are one step under the history lock.
+func appendStateIfChanged(path string, h histRecord) (bool, error) {
 	added := false
 	err := withHistory(path, func(f *os.File) error {
 		existing, _, err := readHistory(path)
 		if err != nil {
 			return err
 		}
-		for _, e := range existing {
-			if e.Source == sourceOutcome && canonRepo(e.Repo, "") == canonRepo(h.Repo, "") && e.PR == h.PR && e.Head == h.Head {
+		for i := len(existing) - 1; i >= 0; i-- {
+			e := existing[i]
+			if !isStateSource(e.Source) || e.PR != h.PR || canonRepo(e.Repo, "") != canonRepo(h.Repo, "") {
+				continue
+			}
+			if e.Head == h.Head && e.PRState == h.PRState {
 				return nil
 			}
+			break
 		}
 		if err := appendRecord(f, h); err != nil {
 			return err
@@ -267,10 +296,12 @@ func appendOutcomeOnce(path string, h histRecord) (bool, error) {
 	return added, err
 }
 
-// doRerun runs oxred again over the stored argv and fills the item with the
-// result; the run appends its own history record.
-func doRerun(env recheckEnv, histPath string, last timedRec, it *recheckItem) {
-	code := env.rerun(rerunArgs(last.Args, last.RepoDir, histPath, it.NewHead), runMeta{trigger: triggerRecheck, prevHead: last.Head})
+// doRerun runs oxred again over the stored argv, under the identity recheck
+// planned, and fills the item with the result; the run appends its own record.
+func doRerun(env recheckEnv, histPath string, g *prGroup, last timedRec, it *recheckItem) {
+	args := rerunArgs(last.Args, last.Cwd, last.RepoDir, histPath, it.base, it.NewHead)
+	meta := runMeta{trigger: triggerRecheck, prevHead: last.Head, repo: g.key.repo, pr: g.key.pr}
+	code := env.rerun(args, meta)
 	it.Done, it.ExitCode = true, &code
 	for v, c := range exitCodes {
 		if c == code {
@@ -279,27 +310,9 @@ func doRerun(env recheckEnv, histPath string, last timedRec, it *recheckItem) {
 	}
 }
 
-// rerunArgs is the stored argv with the checkout, the history file and the
-// head pinned for this re-run. A later flag overrides an earlier one, so the
-// stored argv stays verbatim and the overrides follow it: --json= sends the
-// summary to stdout (discarded) instead of over the original run's file, and
-// --no-history=false keeps a re-run recorded. A --pr run needs no head
-// override: gh resolves the PR's current head.
-func rerunArgs(stored []string, repoDir, histPath, newHead string) []string {
-	args := append([]string(nil), stored...)
-	args = append(args, "--repo="+repoDir, "--history="+histPath, "--no-history=false", "--json=")
-	for _, a := range stored {
-		if n := strings.TrimLeft(a, "-"); n == "head" || strings.HasPrefix(n, "head=") {
-			args = append(args, "--head="+newHead)
-			break
-		}
-	}
-	return args
-}
-
 func writeRecheck(w io.Writer, o recheckOut) {
 	if len(o.Items) == 0 {
-		fmt.Fprintln(w, "nothing to recheck: no PR whose latest run flagged a problem")
+		fmt.Fprintln(w, "nothing to recheck: no PR whose latest conclusive run flagged a problem")
 		return
 	}
 	for _, it := range o.Items {

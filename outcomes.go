@@ -78,11 +78,32 @@ type prKey struct {
 	pr   int
 }
 
-// prGroup is one PR's runs and its outcome records, in time order.
+// prGroup is one PR's runs and its state records (what recheck observed on
+// GitHub: Source observation or outcome), each in time order.
 type prGroup struct {
-	key      prKey
-	runs     []timedRec
-	outcomes []timedRec
+	key    prKey
+	runs   []timedRec
+	states []timedRec
+}
+
+func isStateSource(src string) bool { return src == sourceOutcome || src == sourceObserved }
+
+// conclusive: a run that judged the change. A tool failure (ERROR) says
+// nothing about the PR, so it never moves a PR between outcome rows and never
+// hides an earlier finding from follow-up.
+func conclusive(v string) bool {
+	_, known := exitCodes[v]
+	return known && v != "ERROR" && v != "USAGE" && v != "GH_UNAVAILABLE"
+}
+
+// lastConclusive is the index of the latest conclusive run, -1 when none.
+func lastConclusive(runs []timedRec) int {
+	for i := len(runs) - 1; i >= 0; i-- {
+		if conclusive(runs[i].Verdict) {
+			return i
+		}
+	}
+	return -1
 }
 
 func (g *prGroup) agent() string {
@@ -97,6 +118,14 @@ func (g *prGroup) agent() string {
 type statsOpts struct {
 	Since              time.Time
 	Repo, Owner, Agent string
+	Now                time.Time // the end of the trend window; zero = the current time
+}
+
+func (o statsOpts) now() time.Time {
+	if o.Now.IsZero() {
+		return time.Now()
+	}
+	return o.Now
 }
 
 // filterRecords applies --since, --repo and --agent; repos come back
@@ -136,15 +165,15 @@ func groupPRs(recs []timedRec) map[prKey]*prGroup {
 			g = &prGroup{key: k}
 			groups[k] = g
 		}
-		if r.Source == sourceOutcome {
-			g.outcomes = append(g.outcomes, r)
+		if isStateSource(r.Source) {
+			g.states = append(g.states, r)
 		} else {
 			g.runs = append(g.runs, r)
 		}
 	}
 	for _, g := range groups {
 		sort.SliceStable(g.runs, func(i, j int) bool { return g.runs[i].at.Before(g.runs[j].at) })
-		sort.SliceStable(g.outcomes, func(i, j int) bool { return g.outcomes[i].at.Before(g.outcomes[j].at) })
+		sort.SliceStable(g.states, func(i, j int) bool { return g.states[i].at.Before(g.states[j].at) })
 	}
 	return groups
 }
@@ -175,36 +204,42 @@ func attemptNumbers(runs []timedRec) []int {
 	return out
 }
 
-// fixedRun returns the index of the run that fixed the PR (the first clean run
-// on a head other than one flagged earlier) and the index of the first flagged
-// run (-1 when none).
+// fixedRun returns the index of the run that fixed the PR and the index of
+// the first flagged run (-1 when none). Only conclusive runs count. A run is
+// the fix when it is clean and the conclusive run before it was flagged on a
+// different head: a repeat on the same head is not a fix push, and an ERROR in
+// between is neither a finding nor a fix.
 func fixedRun(g *prGroup) (fix, firstFlag int, ok bool) {
-	firstFlag = -1
-	flaggedHeads := map[string]bool{}
+	firstFlag, prev := -1, -1
 	for i, r := range g.runs {
-		k := headKey(r.histRecord)
+		if !conclusive(r.Verdict) {
+			continue
+		}
 		if flagsProblem(r.Verdict) {
 			if firstFlag < 0 {
 				firstFlag = i
 			}
-			flaggedHeads[k] = true
-			continue
+		} else if prev >= 0 && flagsProblem(g.runs[prev].Verdict) && headKey(g.runs[prev].histRecord) != headKey(r.histRecord) {
+			return i, firstFlag, true
 		}
-		if firstFlag < 0 || !cleanVerdict(r.Verdict) {
-			continue
-		}
-		for fk := range flaggedHeads {
-			if fk != k {
-				return i, firstFlag, true
-			}
-		}
+		prev = i
 	}
 	return 0, firstFlag, false
 }
 
-// classifyOutcome returns the outcome row of a PR, or "" when it was never flagged.
-// A flagged PR with stored args that no recheck has resolved reads "open, no
-// new push": until recheck says otherwise that is the last known state.
+// latestState is the newest state record of the PR, nil when recheck never
+// observed it.
+func latestState(g *prGroup) *timedRec {
+	if len(g.states) == 0 {
+		return nil
+	}
+	return &g.states[len(g.states)-1]
+}
+
+// classifyOutcome returns the outcome row of a PR, or "" when it was never
+// flagged. "open, no new push" is an observed open PR; a PR recheck never
+// observed, or that stored no args, is "not followed". The newest observation
+// wins, so a reopened PR is open again.
 func classifyOutcome(g *prGroup) string {
 	_, firstFlag, fixed := fixedRun(g)
 	if firstFlag < 0 {
@@ -213,28 +248,32 @@ func classifyOutcome(g *prGroup) string {
 	if fixed {
 		return outFixed
 	}
-	state := ""
-	for _, o := range g.outcomes {
-		state = o.PRState
+	st := latestState(g)
+	if st != nil {
+		switch st.PRState {
+		case prMerged:
+			return outMerged
+		case prClosed:
+			return outClosed
+		}
 	}
-	heads := map[string]bool{}
+	flaggedHeads := map[string]bool{}
 	for _, r := range g.runs {
-		heads[headKey(r.histRecord)] = true
+		if conclusive(r.Verdict) && flagsProblem(r.Verdict) {
+			flaggedHeads[headKey(r.histRecord)] = true
+		}
 	}
 	switch {
-	case state == prMerged:
-		return outMerged
-	case state == prClosed:
-		return outClosed
-	case len(heads) > 1:
+	case len(flaggedHeads) > 1:
 		return outStillFlagged
-	case len(g.runs[len(g.runs)-1].Args) == 0:
+	case st == nil || len(g.runs[len(g.runs)-1].Args) == 0:
 		return outNotFollowed
 	}
 	return outOpen
 }
 
 const (
+	prOpen   = "open"
 	prMerged = "merged"
 	prClosed = "closed"
 )
@@ -352,14 +391,19 @@ func followPRs(s *statsOut, groups map[prKey]*prGroup) {
 	}
 }
 
-// trendOf is the last trendWeeks weeks of by_week, oldest first.
-func trendOf(byWeek map[string]repoStat) []weekStat {
-	wks := sortedKeys(byWeek)
-	if len(wks) > trendWeeks {
-		wks = wks[len(wks)-trendWeeks:]
-	}
+// trendOf is the trendWeeks calendar ISO weeks ending in now's week, oldest
+// first, zero-filled where nothing ran. With a since date, weeks that ended
+// before it are left out.
+func trendOf(byWeek map[string]repoStat, now, since time.Time) []weekStat {
+	day := now.UTC().Truncate(24 * time.Hour)
+	monday := day.AddDate(0, 0, -((int(day.Weekday()) + 6) % 7))
 	out := []weekStat{}
-	for _, wk := range wks {
+	for i := trendWeeks - 1; i >= 0; i-- {
+		start := monday.AddDate(0, 0, -7*i)
+		if !since.IsZero() && !start.AddDate(0, 0, 7).After(since) {
+			continue
+		}
+		wk := isoWeek(start)
 		out = append(out, weekStat{wk, byWeek[wk]})
 	}
 	return out
@@ -414,7 +458,7 @@ func attemptRow(a attemptStats, merge3 bool) string {
 // timelineLine is one run (or one recorded outcome) of a PR's timeline.
 type timelineLine struct {
 	TS       string         `json:"ts"`
-	Kind     string         `json:"kind"` // "run" or "outcome"
+	Kind     string         `json:"kind"` // "run", "observation" or "outcome"
 	Attempt  int            `json:"attempt,omitempty"`
 	Agent    string         `json:"agent"`
 	Head     string         `json:"head,omitempty"`
@@ -449,8 +493,8 @@ func prTimeline(recs []histRecord, o statsOpts, repo string, pr int) timelineOut
 		items = append(items, item{r.at, timelineLine{TS: r.TS, Kind: "run", Attempt: nums[i], Agent: agentLabel(r.histRecord),
 			Head: r.Head, Trigger: r.Trigger, Verdict: r.Verdict, Tests: r.TestsByVerdict}})
 	}
-	for _, r := range g.outcomes {
-		items = append(items, item{r.at, timelineLine{TS: r.TS, Kind: "outcome", Agent: agentLabel(r.histRecord), Head: r.Head,
+	for _, r := range g.states {
+		items = append(items, item{r.at, timelineLine{TS: r.TS, Kind: r.Source, Agent: agentLabel(r.histRecord), Head: r.Head,
 			Verdict: r.Verdict, PRState: r.PRState, PRClosed: r.PRClosedAt}})
 	}
 	sort.SliceStable(items, func(i, j int) bool { return items[i].at.Before(items[j].at) })
@@ -466,8 +510,8 @@ func prTimeline(recs []histRecord, o statsOpts, repo string, pr int) timelineOut
 func writeTimeline(w io.Writer, t timelineOut) {
 	fmt.Fprintf(w, "%s\n", t.PR)
 	for _, l := range t.Timeline {
-		if l.Kind == "outcome" {
-			fmt.Fprintf(w, "%s  outcome: %s (last verdict %s) %s\n", l.TS, l.PRState, l.Verdict, l.PRClosed)
+		if l.Kind != "run" {
+			fmt.Fprintf(w, "%s  %s: %s (last verdict %s) %s\n", l.TS, l.Kind, l.PRState, l.Verdict, l.PRClosed)
 			continue
 		}
 		head := l.Head

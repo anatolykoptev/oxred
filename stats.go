@@ -82,7 +82,7 @@ func computeStatsOpts(recs []histRecord, o statsOpts) statsOut {
 	s := statsOut{ByVerdict: map[string]int{}, ByRepo: map[string]repoStat{}, ByWeek: map[string]repoStat{}, ByAgent: map[string]attemptStats{}}
 	filtered := filterRecords(recs, o)
 	for _, r := range filtered {
-		if r.Source == sourceOutcome { // an outcome record is not a run
+		if isStateSource(r.Source) { // a state record is not a run
 			continue
 		}
 		s.Runs++
@@ -102,7 +102,7 @@ func computeStatsOpts(recs []histRecord, o statsOpts) statsOut {
 		s.FlaggedPct = float64(s.Flagged) * 100 / float64(s.Runs)
 	}
 	followPRs(&s, groupPRs(filtered))
-	s.Trend = trendOf(s.ByWeek)
+	s.Trend = trendOf(s.ByWeek, o.now(), o.Since)
 	return s
 }
 

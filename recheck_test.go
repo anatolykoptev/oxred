@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// fakeGH answers `gh pr view N -R repo --json ...` from a table and counts
+// fakeGH answers `gh pr view N -R repo --json ...` from a table and records
 // the calls; nothing here touches the network.
 type fakeGH struct {
 	prs   map[string]string // "owner/name#N" -> JSON
@@ -28,7 +28,7 @@ func (f *fakeGH) run(_ context.Context, args ...string) ([]byte, error) {
 	if len(args) == 1 && args[0] == "--version" {
 		return []byte("gh version fake"), nil
 	}
-	if len(args) >= 5 && args[0] == "pr" && args[1] == "view" {
+	if len(args) >= 5 && args[0] == "pr" && args[1] == "view" && args[3] == "-R" {
 		if j, ok := f.prs[args[4]+"#"+args[2]]; ok {
 			return []byte(j), nil
 		}
@@ -57,10 +57,13 @@ func (f *fakeRerun) run(args []string, meta runMeta) int {
 }
 
 func ghJSON(state, head, merged, closed string) string {
-	return fmt.Sprintf(`{"state":%q,"headRefOid":%q,"mergedAt":%q,"closedAt":%q}`, state, head, merged, closed)
+	return fmt.Sprintf(`{"state":%q,"headRefOid":%q,"baseRefOid":"base1","mergedAt":%q,"closedAt":%q}`, state, head, merged, closed)
 }
 
 var recheckNow = time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+
+// fakeRepoOf: the checkout /work/<owner>/<name> belongs to <owner>/<name>.
+func fakeRepoOf(_ context.Context, dir string) string { return strings.TrimPrefix(dir, "/work/") }
 
 func recheckHistory(t *testing.T, recs ...histRecord) string {
 	t.Helper()
@@ -73,11 +76,14 @@ func recheckHistory(t *testing.T, recs ...histRecord) string {
 	return h
 }
 
+func recheckEnvOf(gh *fakeGH, rr *fakeRerun) recheckEnv {
+	return recheckEnv{gh: gh.run, rerun: rr.run, repoOf: fakeRepoOf, now: func() time.Time { return recheckNow }}
+}
+
 func recheck(t *testing.T, gh *fakeGH, rr *fakeRerun, h string, extra ...string) (int, string, recheckOut) {
 	t.Helper()
 	var out, errb bytes.Buffer
-	env := recheckEnv{gh: gh.run, rerun: rr.run, now: func() time.Time { return recheckNow }}
-	code := recheckRun(append([]string{"--history", h, "--json"}, extra...), &out, &errb, env)
+	code := recheckRun(append([]string{"--history", h, "--json"}, extra...), &out, &errb, recheckEnvOf(gh, rr))
 	var res recheckOut
 	if code == 0 {
 		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
@@ -88,10 +94,24 @@ func recheck(t *testing.T, gh *fakeGH, rr *fakeRerun, h string, extra ...string)
 }
 
 func flaggedWithArgs(repo string, pr int, head string) histRecord {
-	return mk(repo, pr, head, "NOT_RED", "2026-12-01T10:00:00Z", "devin", "--repo", "/work/x", "--pr", fmt.Sprint(pr))
+	r := mk(repo, pr, head, "NOT_RED", "2026-12-01T10:00:00Z", "devin", "--repo", "/work/x", "--pr", fmt.Sprint(pr))
+	r.Cwd = "/orch"
+	return r
 }
 
-func TestRecheckHeadChangedReruns(t *testing.T) {
+func stateRecs(t *testing.T, h string) []histRecord {
+	t.Helper()
+	recs, _, _ := readHistory(h)
+	var out []histRecord
+	for _, r := range recs {
+		if isStateSource(r.Source) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestRecheckHeadChangedRerunsUnderThePlannedIdentity(t *testing.T) {
 	h := recheckHistory(t, flaggedWithArgs("acme/widget", 5, "old1"))
 	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", "new2", "", "")}}
 	rr := &fakeRerun{}
@@ -99,11 +119,22 @@ func TestRecheckHeadChangedReruns(t *testing.T) {
 	if code != 0 || len(rr.args) != 1 || len(res.Items) != 1 || res.Items[0].Action != "rerun" || !res.Items[0].Done {
 		t.Fatalf("code=%d reruns=%d items=%+v", code, len(rr.args), res.Items)
 	}
-	if rr.metas[0] != (runMeta{trigger: triggerRecheck, prevHead: "old1"}) {
-		t.Errorf("meta = %+v", rr.metas[0])
+	if want := (runMeta{trigger: triggerRecheck, prevHead: "old1", repo: "acme/widget", pr: 5}); rr.metas[0] != want {
+		t.Errorf("meta = %+v, want %+v", rr.metas[0], want)
 	}
-	if got := rr.args[0]; !reflect.DeepEqual(got[:4], []string{"--repo", "/work/x", "--pr", "5"}) || !contains(got, "--repo=/work/acme/widget") {
-		t.Errorf("re-run args = %v", got)
+	got := rr.args[0]
+	for _, w := range []string{"--base=base1", "--head=new2", "--repo=/work/acme/widget"} {
+		if !contains(got, w) {
+			t.Errorf("args lack %s: %v", w, got)
+		}
+	}
+	for _, a := range got {
+		if a == "--pr" || strings.HasPrefix(a, "--pr=") {
+			t.Errorf("the re-run must not look the PR up again: %v", got)
+		}
+	}
+	if n := gh.views(); n != 1 {
+		t.Errorf("gh pr view calls = %d, want 1 (resolved once, in recheck)", n)
 	}
 }
 
@@ -116,59 +147,92 @@ func contains(xs []string, s string) bool {
 	return false
 }
 
-func TestRecheckBaseHeadArgsGetTheNewHead(t *testing.T) {
-	got := rerunArgs([]string{"--repo", ".", "--base", "main", "--head", "HEAD", "--json", "r.json", "--history", "other"}, "/work/x", "/h.jsonl", "abc123")
-	for _, w := range []string{"--head=abc123", "--repo=/work/x", "--history=/h.jsonl", "--no-history=false", "--json="} {
-		if !contains(got, w) {
-			t.Errorf("args lack %s: %v", w, got)
-		}
-	}
-	if pr := rerunArgs([]string{"--pr", "3"}, "/w", "/h", "abc"); contains(pr, "--head=abc") {
-		t.Errorf("a --pr run must not get a --head override: %v", pr)
-	}
-}
-
-// The whole path with the real run: the re-run appends its own record, linked
-// to the run it follows, with the author lane carried through the stored args.
-func TestRecheckRerunRecordsPrevHead(t *testing.T) {
+// The whole path with the real run: the re-run lands in the same PR timeline
+// as the run it follows, under the planned repo (the fixture's origin is not
+// acme/widget), pinned to the base and head recheck resolved.
+func TestRecheckRealReplayLandsInTheSamePRTimeline(t *testing.T) {
 	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
 	head1 := gitT(t, f.dir, "rev-parse", "HEAD")
 	gitT(t, f.dir, "commit", "-q", "--allow-empty", "-m", "fix push")
 	head2 := gitT(t, f.dir, "rev-parse", "HEAD")
 	h := filepath.Join(t.TempDir(), "h.jsonl")
 	first := mk("acme/widget", 5, head1, "NO_TESTS", "2026-12-01T10:00:00Z", "devin",
-		"--repo", f.dir, "--base", f.base, "--head", head1, "--agent", "devin", "--no-coverage", "--no-line-mutants")
-	first.RepoDir = f.dir
+		"--repo", f.dir, "--pr", "5", "--agent", "devin", "--no-coverage", "--no-line-mutants")
+	first.RepoDir, first.Cwd = f.dir, t.TempDir()
 	if err := appendHistory(h, first); err != nil {
 		t.Fatal(err)
 	}
 	var stderr bytes.Buffer
-	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", head2, "", "")}}
+	gh := &fakeGH{prs: map[string]string{"acme/widget#5": fmt.Sprintf(`{"state":"OPEN","headRefOid":%q,"baseRefOid":%q,"mergedAt":"","closedAt":""}`, head2, f.base)}}
 	env := recheckEnv{gh: gh.run, now: func() time.Time { return recheckNow },
-		rerun: func(args []string, meta runMeta) int { return runMain(args, io.Discard, &stderr, meta) }}
-	if code := recheckRun([]string{"--history", h}, &bytes.Buffer{}, &stderr, env); code != 0 {
+		repoOf: func(context.Context, string) string { return "acme/widget" },
+		rerun:  func(args []string, meta runMeta) int { return runMain(args, io.Discard, &stderr, meta) }}
+	if code := recheckRun([]string{"--history", h}, io.Discard, &stderr, env); code != 0 {
 		t.Fatalf("code %d: %s", code, stderr.String())
 	}
 	recs, _, _ := readHistory(h)
-	if len(recs) != 2 {
-		t.Fatalf("records = %d, stderr: %s", len(recs), stderr.String())
+	var runs []histRecord
+	for _, r := range recs {
+		if !isStateSource(r.Source) {
+			runs = append(runs, r)
+		}
 	}
-	r := recs[1]
-	if r.Trigger != triggerRecheck || r.PrevHead != head1 || r.Head != head2 || r.Agent != "devin" || len(r.Args) == 0 {
+	if len(runs) != 2 {
+		t.Fatalf("runs = %d, stderr: %s", len(runs), stderr.String())
+	}
+	r := runs[1]
+	if r.Trigger != triggerRecheck || r.PrevHead != head1 || r.Head != head2 || r.Agent != "devin" || r.Repo != "acme/widget" || r.PR != 5 {
 		t.Errorf("re-run record = %+v", r)
+	}
+	tl := prTimeline(recs, statsOpts{}, "acme/widget", 5)
+	var attempts []int
+	for _, l := range tl.Timeline {
+		if l.Kind == "run" {
+			attempts = append(attempts, l.Attempt)
+		}
+	}
+	if !reflect.DeepEqual(attempts, []int{1, 2}) {
+		t.Errorf("timeline attempts = %v, want [1 2]", attempts)
 	}
 }
 
-func TestRecheckUnchangedOpenRunsNothing(t *testing.T) {
+func TestRecheckErrorRowDoesNotFreezeFollowUp(t *testing.T) {
+	failed := mk("acme/widget", 5, "new2", "ERROR", "2026-12-02T10:00:00Z", "devin", "--pr", "5")
+	failed.RepoDir = "/work/acme/widget"
+	h := recheckHistory(t, flaggedWithArgs("acme/widget", 5, "old1"), failed)
+	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", "new2", "", "")}}
+	rr := &fakeRerun{}
+	_, _, res := recheck(t, gh, rr, h)
+	if len(res.Items) != 1 || res.Items[0].Action != "rerun" || len(rr.args) != 1 {
+		t.Fatalf("a PR whose latest run is ERROR must be retried: items=%+v reruns=%d", res.Items, len(rr.args))
+	}
+	if res.Items[0].Head != "old1" {
+		t.Errorf("follow-up must start from the last conclusive run, got head %q", res.Items[0].Head)
+	}
+}
+
+func TestRecheckUnchangedOpenRecordsOneObservation(t *testing.T) {
 	h := recheckHistory(t, flaggedWithArgs("acme/widget", 5, "old1"))
 	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", "old1", "", "")}}
 	rr := &fakeRerun{}
-	_, _, res := recheck(t, gh, rr, h)
-	if len(rr.args) != 0 || res.Items[0].Action != "skip" || !strings.Contains(res.Items[0].Reason, "waiting for a fix push") {
+	var res recheckOut
+	for i := 0; i < 2; i++ {
+		_, _, res = recheck(t, gh, rr, h)
+	}
+	if len(rr.args) != 0 || len(res.Items) != 1 || res.Items[0].Action != "skip" || !strings.Contains(res.Items[0].Reason, "waiting for a fix push") {
 		t.Errorf("reruns=%d items=%+v", len(rr.args), res.Items)
 	}
-	if recs, _, _ := readHistory(h); len(recs) != 1 {
-		t.Errorf("history grew to %d records", len(recs))
+	obs := stateRecs(t, h)
+	if len(obs) != 1 || obs[0].Source != sourceObserved || obs[0].PRState != prOpen || obs[0].Head != "old1" {
+		t.Fatalf("observations = %+v, want one open observation (the repeat lookup writes nothing)", obs)
+	}
+	recs, _, _ := readHistory(h)
+	if s := computeStats(recs, time.Time{}, "", ""); s.Outcomes.Open != 1 || s.Outcomes.NotFollowed != 0 || s.Runs != 1 {
+		t.Errorf("stats after observation: %+v runs=%d", s.Outcomes, s.Runs)
+	}
+	// before any observation the same PR is "not followed"
+	if s := computeStats(recs[:1], time.Time{}, "", ""); s.Outcomes.Open != 0 || s.Outcomes.NotFollowed != 1 {
+		t.Errorf("stats before observation: %+v", s.Outcomes)
 	}
 }
 
@@ -181,32 +245,43 @@ func TestRecheckMergedWritesOneOutcomeOnce(t *testing.T) {
 			t.Fatalf("call %d: code %d %s", i, code, errs)
 		}
 	}
-	recs, _, _ := readHistory(h)
-	var outcomes []histRecord
-	for _, r := range recs {
-		if r.Source == sourceOutcome {
-			outcomes = append(outcomes, r)
-		}
-	}
+	outcomes := stateRecs(t, h)
 	if len(outcomes) != 1 || len(rr.args) != 0 {
-		t.Fatalf("outcomes=%d reruns=%d records=%d", len(outcomes), len(rr.args), len(recs))
+		t.Fatalf("outcomes=%d reruns=%d", len(outcomes), len(rr.args))
 	}
-	if o := outcomes[0]; o.PRState != prMerged || o.PRClosedAt != "2026-12-02T09:00:00Z" || o.Verdict != "NOT_RED" || o.Head != "old1" || o.Agent != "devin" || o.TS != recheckNow.Format(time.RFC3339Nano) {
+	if o := outcomes[0]; o.Source != sourceOutcome || o.PRState != prMerged || o.PRClosedAt != "2026-12-02T09:00:00Z" || o.Verdict != "NOT_RED" || o.Head != "old1" || o.Agent != "devin" || o.TS != recheckNow.Format(time.RFC3339Nano) {
 		t.Errorf("outcome = %+v", o)
 	}
-	// stats reads it as merged-as-flagged and not as a run
+	recs, _, _ := readHistory(h)
 	if s := computeStats(recs, time.Time{}, "", ""); s.Outcomes.Merged != 1 || s.Runs != 1 {
 		t.Errorf("stats: merged=%d runs=%d", s.Outcomes.Merged, s.Runs)
 	}
 }
 
-func TestRecheckClosedUsesClosedAt(t *testing.T) {
+// A recorded closure does not end follow-up: the PR is looked up again, a
+// reopening is recorded, and a later push re-runs.
+func TestRecheckClosedPRIsLookedUpAgain(t *testing.T) {
 	h := recheckHistory(t, flaggedWithArgs("acme/widget", 5, "old1"))
 	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("CLOSED", "old1", "", "2026-12-03T09:00:00Z")}}
-	recheck(t, gh, &fakeRerun{}, h)
+	rr := &fakeRerun{}
+	recheck(t, gh, rr, h)
+	if o := stateRecs(t, h); len(o) != 1 || o[0].PRState != prClosed || o[0].PRClosedAt != "2026-12-03T09:00:00Z" {
+		t.Fatalf("closed outcome = %+v", o)
+	}
+	gh.prs["acme/widget#5"] = ghJSON("OPEN", "old1", "", "")
+	recheck(t, gh, rr, h)
+	st := stateRecs(t, h)
+	if gh.views() != 2 || len(st) != 2 || st[1].PRState != prOpen {
+		t.Fatalf("reopened PR: views=%d states=%+v", gh.views(), st)
+	}
 	recs, _, _ := readHistory(h)
-	if o := recs[len(recs)-1]; o.Source != sourceOutcome || o.PRState != prClosed || o.PRClosedAt != "2026-12-03T09:00:00Z" {
-		t.Errorf("outcome = %+v", o)
+	if s := computeStats(recs, time.Time{}, "", ""); s.Outcomes.Closed != 0 || s.Outcomes.Open != 1 {
+		t.Errorf("a reopened PR must read open: %+v", s.Outcomes)
+	}
+	gh.prs["acme/widget#5"] = ghJSON("OPEN", "new2", "", "")
+	recheck(t, gh, rr, h)
+	if len(rr.args) != 1 {
+		t.Errorf("a push after the closure must re-run, reruns=%d", len(rr.args))
 	}
 }
 
@@ -217,6 +292,18 @@ func TestRecheckSkipsRecordsWithoutArgs(t *testing.T) {
 	rr := &fakeRerun{}
 	_, _, res := recheck(t, gh, rr, h)
 	if len(rr.args) != 0 || gh.views() != 0 || len(res.Items) != 1 || res.Items[0].Action != "skip" || !strings.Contains(res.Items[0].Reason, "no args stored") {
+		t.Errorf("reruns=%d views=%d items=%+v", len(rr.args), gh.views(), res.Items)
+	}
+}
+
+func TestRecheckSkipsACheckoutOfAnotherRepo(t *testing.T) {
+	r := flaggedWithArgs("acme/widget", 5, "old1")
+	r.RepoDir = "/work/other/thing"
+	h := recheckHistory(t, r)
+	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", "new2", "", "")}}
+	rr := &fakeRerun{}
+	_, _, res := recheck(t, gh, rr, h)
+	if len(rr.args) != 0 || gh.views() != 0 || len(res.Items) != 1 || !strings.Contains(res.Items[0].Reason, "belongs to") {
 		t.Errorf("reruns=%d views=%d items=%+v", len(rr.args), gh.views(), res.Items)
 	}
 }
@@ -237,9 +324,8 @@ func TestRecheckMaxIsRespected(t *testing.T) {
 	if third := res.Items[2]; third.Done || !strings.Contains(third.Reason, "deferred") {
 		t.Errorf("third item = %+v", third)
 	}
-	// the default is 3
 	rr2 := &fakeRerun{}
-	recheck(t, gh, rr2, h)
+	recheck(t, gh, rr2, h) // the default is 3
 	if len(rr2.args) != 3 {
 		t.Errorf("default --max ran %d re-runs, want 3", len(rr2.args))
 	}
@@ -261,56 +347,56 @@ func TestRecheckDryRunChangesNothing(t *testing.T) {
 	}
 }
 
-func TestRecheckOnlyFollowsTheLatestFlaggedRun(t *testing.T) {
-	cleanLater := flaggedWithArgs("acme/widget", 5, "old1")
+func TestRecheckOnlyFollowsFlaggedPRs(t *testing.T) {
 	fixed := mk("acme/widget", 5, "new2", "RED", "2026-12-02T10:00:00Z", "devin", "--pr", "5")
-	h := recheckHistory(t, cleanLater, fixed)
-	gh := &fakeGH{prs: map[string]string{}}
+	flagged := flaggedWithArgs("acme/widget", 7, "x1")
+	h := recheckHistory(t, flaggedWithArgs("acme/widget", 5, "old1"), fixed, flagged)
+	gh := &fakeGH{prs: map[string]string{"acme/widget#7": ghJSON("OPEN", "x1", "", "")}}
 	_, _, res := recheck(t, gh, &fakeRerun{}, h)
-	if len(res.Items) != 0 || gh.views() != 0 {
-		t.Errorf("a PR whose latest run is RED must not be rechecked: %+v", res.Items)
+	if len(res.Items) != 1 || res.Items[0].PR != 7 || gh.views() != 1 {
+		t.Errorf("only PR 7 is flagged now (PR 5's latest conclusive run is RED): %+v views=%d", res.Items, gh.views())
 	}
 }
 
-// The dedup under the history lock stands on its own: two recheck calls racing
-// past the planning check still add one outcome.
-func TestAppendOutcomeOnceIsIdempotentPerHead(t *testing.T) {
+func TestAppendStateIfChangedWritesOnlyChanges(t *testing.T) {
 	h := filepath.Join(t.TempDir(), "h.jsonl")
 	o := outcomeRec("acme/widget", 5, "old1", "NOT_RED", "2026-12-02T09:00:00Z", prMerged)
-	for i, want := range []bool{true, false} {
-		if got, err := appendOutcomeOnce(h, o); err != nil || got != want {
-			t.Fatalf("call %d: added=%v err=%v, want %v", i, got, err, want)
+	steps := []struct {
+		head, state string
+		want        bool
+	}{{"old1", prMerged, true}, {"old1", prMerged, false}, {"old1", prOpen, true}, {"old1", prOpen, false}, {"new2", prOpen, true}}
+	for i, st := range steps {
+		o.Head, o.PRState = st.head, st.state
+		if got, err := appendStateIfChanged(h, o); err != nil || got != st.want {
+			t.Fatalf("step %d: added=%v err=%v, want %v", i, got, err, st.want)
 		}
 	}
-	o.Head = "new2"
-	if got, _ := appendOutcomeOnce(h, o); !got {
-		t.Error("an outcome on a different head must be recorded")
-	}
-	if recs, _, _ := readHistory(h); len(recs) != 2 {
-		t.Errorf("records = %d, want 2", len(recs))
+	if recs, _, _ := readHistory(h); len(recs) != 3 {
+		t.Errorf("records = %d, want 3", len(recs))
 	}
 }
 
 func TestRecheckGhMissingOrUnauthenticated(t *testing.T) {
 	h := recheckHistory(t, flaggedWithArgs("acme/widget", 5, "old1"))
 	var errb bytes.Buffer
-	missing := recheckEnv{gh: func(context.Context, ...string) ([]byte, error) { return nil, exec.ErrNotFound }, rerun: (&fakeRerun{}).run, now: time.Now}
-	if code := recheckRun([]string{"--history", h}, io.Discard, &errb, missing); code != exitCodes["GH_UNAVAILABLE"] {
+	missing := recheckEnv{gh: func(context.Context, ...string) ([]byte, error) { return nil, exec.ErrNotFound }, rerun: (&fakeRerun{}).run, repoOf: fakeRepoOf, now: time.Now}
+	if code := recheckRun([]string{"--history", h}, io.Discard, &errb, missing); code != exitCodes["GH_UNAVAILABLE"] || exitCodes["GH_UNAVAILABLE"] != 21 {
 		t.Errorf("missing gh: code %d", code)
 	}
-	unauth := recheckEnv{rerun: (&fakeRerun{}).run, now: time.Now, gh: func(_ context.Context, args ...string) ([]byte, error) {
+	unauth := recheckEnv{rerun: (&fakeRerun{}).run, repoOf: fakeRepoOf, now: time.Now, gh: func(_ context.Context, args ...string) ([]byte, error) {
 		if args[0] == "--version" {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("exit status 4: To get started with GitHub CLI, please run:  gh auth login")
 	}}
-	if code := recheckRun([]string{"--history", h}, io.Discard, &errb, unauth); code != exitCodes["GH_UNAVAILABLE"] {
-		t.Errorf("unauthenticated gh: code %d", code)
+	errb.Reset()
+	if code := recheckRun([]string{"--history", h}, io.Discard, &errb, unauth); code != exitCodes["GH_UNAVAILABLE"] || !strings.Contains(errb.String(), "not authenticated") {
+		t.Errorf("unauthenticated gh: code %d %s", code, errb.String())
 	}
 	if code := recheckRun([]string{"--history", h, "--max", "0"}, io.Discard, &errb, missing); code != exitCodes["USAGE"] {
 		t.Errorf("--max 0: code %d", code)
 	}
-	if flagsProblem("GH_UNAVAILABLE") {
+	if flagsProblem("GH_UNAVAILABLE") || conclusive("GH_UNAVAILABLE") {
 		t.Error("a missing gh is a tool outcome, not a finding")
 	}
 }

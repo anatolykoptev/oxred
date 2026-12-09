@@ -31,6 +31,11 @@ type options struct {
 	// history metadata (see histRecord): argv, author lane, and the recheck link
 	args                     []string
 	agent, trigger, prevHead string
+	// cwd is the working directory of the run (relative flag values resolve
+	// against it on replay); recordRepo and recordPR override the identity the
+	// record carries when recheck planned the run
+	cwd, recordRepo string
+	recordPR        int
 }
 
 type runCtx struct {

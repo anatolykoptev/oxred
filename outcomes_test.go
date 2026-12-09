@@ -4,7 +4,9 @@ package main
 
 import (
 	"bytes"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -26,6 +28,12 @@ func mk(repo string, pr int, head, verdict, ts, agent string, args ...string) hi
 func outcomeRec(repo string, pr int, head, verdict, ts, state string) histRecord {
 	h := rec(repo, pr, head, verdict, ts)
 	h.Source, h.PRState, h.PRClosedAt = sourceOutcome, state, ts
+	return h
+}
+
+func observationRec(repo string, pr int, head, verdict, ts, state string) histRecord {
+	h := rec(repo, pr, head, verdict, ts)
+	h.Source, h.PRState = sourceObserved, state
 	return h
 }
 
@@ -59,17 +67,22 @@ func TestOutcomeRowsOnFixtureHistory(t *testing.T) {
 		outcomeRec("o/a", 3, "h1", "NOT_RED", "2026-12-01T18:00:00Z", prMerged),
 		mk("o/a", 4, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
 		outcomeRec("o/a", 4, "h1", "NOT_RED", "2026-12-01T18:00:00Z", prClosed),
-		// open, flagged with args stored; and not followed, no args
+		// open: flagged with args stored and observed open on GitHub; not followed: no args
 		mk("o/a", 5, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		observationRec("o/a", 5, "h1", "NOT_RED", "2026-12-01T20:00:00Z", prOpen),
 		mk("o/a", 6, "h1", "NOT_RED", "2026-12-01T10:00:00Z", ""),
-		// a tool failure on the new head is not a clean bill: still flagged
+		// A flagged then ERROR on B: B produced no finding, so no fix push and not "still flagged"
 		mk("o/a", 9, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
 		mk("o/a", 9, "h2", "ERROR", "2026-12-01T11:00:00Z", "", args...),
+		// A flagged, B flagged, B again clean (a flaky repeat): not a fix push
+		mk("o/a", 10, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		mk("o/a", 10, "h2", "NOT_RED", "2026-12-01T11:00:00Z", "", args...),
+		mk("o/a", 10, "h2", "RED", "2026-12-01T11:30:00Z", "", args...),
 		// never flagged: in no outcome row
 		mk("o/a", 7, "h1", "RED", "2026-12-01T10:00:00Z", "", args...),
 	}
 	s := computeStats(recs, time.Time{}, "", "")
-	want := outcomeStats{Fixed: 2, StillFlagged: 2, Merged: 1, Closed: 1, Open: 1, NotFollowed: 1}
+	want := outcomeStats{Fixed: 2, StillFlagged: 2, Merged: 1, Closed: 1, Open: 1, NotFollowed: 2}
 	got := s.Outcomes
 	med := got.MedianFixSeconds
 	got.MedianFixSeconds = nil
@@ -79,9 +92,9 @@ func TestOutcomeRowsOnFixtureHistory(t *testing.T) {
 	if med == nil || *med != 3*3600 {
 		t.Errorf("median fix seconds = %v, want 10800", med)
 	}
-	if s.Runs != 16 || s.PRs.Distinct != 9 {
+	if s.Runs != 19 || s.PRs.Distinct != 10 {
 		// the two outcome records are not runs
-		t.Errorf("runs=%d prs=%d, want 16 runs over 9 PRs", s.Runs, s.PRs.Distinct)
+		t.Errorf("runs=%d prs=%d, want 19 runs over 10 PRs", s.Runs, s.PRs.Distinct)
 	}
 	if s.ByWeek["2026-W49"].Fixed != 2 {
 		t.Errorf("by_week fixed = %+v", s.ByWeek)
@@ -144,24 +157,34 @@ func TestStatsAgentFilter(t *testing.T) {
 	}
 }
 
-func TestTrendKeepsLastEightWeeks(t *testing.T) {
-	var recs []histRecord
-	start := time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC) // a Monday
-	for i := 0; i < 10; i++ {
-		ts := start.AddDate(0, 0, 7*i).Format(time.RFC3339)
-		recs = append(recs, mk("o/a", 100+i, "h1", "NOT_RED", ts, ""), mk("o/a", 100+i, "h2", "RED", ts, ""))
+func TestTrendIsEightCalendarWeeksZeroFilled(t *testing.T) {
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC) // 2026-W50
+	recs := []histRecord{
+		mk("o/a", 1, "h1", "NOT_RED", "2026-10-06T10:00:00Z", ""), // W41: outside the window
+		mk("o/a", 2, "h1", "NOT_RED", "2026-11-17T10:00:00Z", ""), // W47
+		mk("o/a", 2, "h2", "RED", "2026-11-18T10:00:00Z", ""),     // W47, the fix
 	}
-	s := computeStats(recs, time.Time{}, "", "")
+	s := computeStatsOpts(recs, statsOpts{Now: now})
 	if len(s.Trend) != trendWeeks || s.Trend[0].Week != "2026-W43" || s.Trend[trendWeeks-1].Week != "2026-W50" {
 		t.Fatalf("trend = %+v", s.Trend)
 	}
-	if last := s.Trend[trendWeeks-1]; last.Runs != 2 || last.Flagged != 1 || last.Fixed != 1 {
-		t.Errorf("last week = %+v", last)
+	for _, w := range s.Trend {
+		want := repoStat{}
+		if w.Week == "2026-W47" {
+			want = repoStat{Runs: 2, Flagged: 1, Fixed: 1}
+		}
+		if w.repoStat != want {
+			t.Errorf("%s = %+v, want %+v", w.Week, w.repoStat, want)
+		}
+	}
+	since := computeStatsOpts(recs, statsOpts{Now: now, Since: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)})
+	if len(since.Trend) != 2 || since.Trend[0].Week != "2026-W49" {
+		t.Errorf("--since trend = %+v", since.Trend)
 	}
 	var out bytes.Buffer
 	writeStats(&out, s)
-	if !strings.Contains(out.String(), "trend (runs/flagged/fixed per week): 2026-W43 2/1/1") {
-		t.Errorf("trend line missing:\n%s", out.String())
+	if !strings.Contains(out.String(), "2026-W46 0/0/0  2026-W47 2/1/1") {
+		t.Errorf("trend line:\n%s", out.String())
 	}
 }
 
@@ -216,27 +239,48 @@ func TestStatsMainPRFlag(t *testing.T) {
 	}
 }
 
-// oxred takes no secret today. This lists its flags from the usage text so a
-// future credential-like flag fails here instead of landing in the history's
-// stored argv.
-func TestRunFlagsCarryNoSecret(t *testing.T) {
-	var stderr bytes.Buffer
-	realMain([]string{"-h"}, &bytes.Buffer{}, &stderr)
-	var flags []string
-	for _, ln := range strings.Split(stderr.String(), "\n") {
-		if strings.HasPrefix(ln, "  -") {
-			flags = append(flags, strings.Fields(ln)[0])
+// Every registered run flag has an explicit replay classification, because
+// its value is stored in the history's args. A new flag fails here until its
+// author decides how the value is stored and replayed; a stale entry fails too.
+func TestEveryRunFlagHasAReplayClass(t *testing.T) {
+	var o options
+	var fv runFlagVals
+	fs := newRunFlagSet(&o, &fv, io.Discard)
+	seen := map[string]bool{}
+	n := 0
+	fs.VisitAll(func(f *flag.Flag) {
+		n++
+		seen[f.Name] = true
+		if runFlagClass[f.Name] == 0 {
+			t.Errorf("run flag --%s has no replay classification in runFlagClass: decide whether its value may be stored in the history", f.Name)
+		}
+	})
+	if n < 20 {
+		t.Fatalf("only %d flags registered", n)
+	}
+	for name := range runFlagClass {
+		if !seen[name] {
+			t.Errorf("runFlagClass lists --%s, which is not a run flag", name)
 		}
 	}
-	if len(flags) < 15 {
-		t.Fatalf("parsed only %d flags from the usage text:\n%s", len(flags), stderr.String())
+}
+
+func TestRerunArgsRebuildsFromParsedFlags(t *testing.T) {
+	stored := []string{"--repo", "rel/checkout", "--pr", "5", "--holdout", "held", "--link=node_modules=deps", "--link", "bare",
+		"--python", ".venv/bin/python", "--agent", "devin", "--no-p2p", "--json", "old.json", "--history=old.jsonl", "--no-history", "--", "stray"}
+	got := rerunArgs(stored, "/orch/cwd", "/abs/checkout", "/h.jsonl", "base1", "head2")
+	want := []string{"--holdout=/orch/cwd/held", "--link=node_modules=/orch/cwd/deps", "--link=bare", "--python=/orch/cwd/.venv/bin/python",
+		"--agent=devin", "--no-p2p",
+		"--repo=/abs/checkout", "--history=/h.jsonl", "--no-history=false", "--json=", "--base=base1", "--head=head2"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("rerunArgs =\n %v\nwant\n %v", got, want)
 	}
-	for _, f := range flags {
-		for _, bad := range []string{"token", "secret", "password", "passwd", "key", "auth", "cred", "bearer"} {
-			if strings.Contains(strings.ToLower(f), bad) {
-				t.Errorf("flag %s looks secret-bearing: its value would be stored in the history's args", f)
-			}
-		}
+	// the rebuilt argv must parse: overrides sit before any terminator
+	var o options
+	var fv runFlagVals
+	fs := newRunFlagSet(&o, &fv, io.Discard)
+	if err := fs.Parse(got); err != nil || fs.NArg() != 0 || o.base != "base1" || o.head != "head2" || o.pr != 0 || fv.noHistory {
+		t.Errorf("parse: err=%v narg=%d base=%q head=%q pr=%d noHistory=%v", err, fs.NArg(), o.base, o.head, o.pr, fv.noHistory)
 	}
 }
 
@@ -252,7 +296,7 @@ func TestRunRecordsArgsAgentAndRecheckMeta(t *testing.T) {
 	if err != nil || len(recs) != 2 {
 		t.Fatalf("records=%d err=%v stderr=%s", len(recs), err, stderr.String())
 	}
-	if r := recs[0]; r.Trigger != triggerManual || r.PrevHead != "" || r.Agent != "devin" || !reflect.DeepEqual(r.Args, args) || !samePath(r.RepoDir, f.dir) {
+	if r := recs[0]; r.Trigger != triggerManual || r.PrevHead != "" || r.Agent != "devin" || !reflect.DeepEqual(r.Args, args) || !samePath(r.RepoDir, f.dir) || r.Cwd == "" {
 		t.Errorf("manual record = %+v", r)
 	}
 	if r := recs[1]; r.Trigger != triggerRecheck || r.PrevHead != "oldhead" || r.Agent != "devin" {
