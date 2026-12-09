@@ -716,6 +716,26 @@ func TestWriteHumanLabelsHeadAndBaseErrors(t *testing.T) {
 	if strings.Count(out, "head build broke") != 1 {
 		t.Errorf("shared head/base error printed more than once: %s", out)
 	}
+	// B (base v1) is printed between A (head) and its repeat: "above" would
+	// point at B, so the repeat names its source.
+	// Mutation: print "same as above" again and this fails by assertion.
+	if !strings.Contains(out, "\n    base v2: same as head\n") {
+		t.Errorf("repeat of the head error does not name head as its source: %s", out)
+	}
+}
+
+// A repeat in a later test names the test that printed the error first.
+func TestWriteHumanRepeatAcrossTestsNamesSource(t *testing.T) {
+	var buf bytes.Buffer
+	mk := func(id string) *testReport {
+		return &testReport{ID: id, Kind: "new", Verdict: vHeadFails, Reason: "r",
+			Head: []tres{{O: oError, Msg: "same build error"}}}
+	}
+	writeHuman(&buf, &report{Verdict: "HEAD_FAILS", Tests: []*testReport{mk("pkg::TestOne"), mk("pkg::TestTwo")}})
+	out := buf.String()
+	if !strings.Contains(out, "\n    head: same as head of pkg::TestOne\n") {
+		t.Errorf("cross-test repeat does not name its source test: %s", out)
+	}
 }
 
 // Mutation: restoring the bare early return in showErr when shownErr[msg]
@@ -743,7 +763,7 @@ func TestWriteHumanLabelsRepeatedBaseError(t *testing.T) {
 	if !strings.Contains(out, "\n    base file_revert:\n    shared base failure\n") {
 		t.Errorf("first base error not printed under its label: %s", out)
 	}
-	if !strings.Contains(out, "\n    base fine_revert: same as above\n") {
+	if !strings.Contains(out, "\n    base fine_revert: same as base file_revert\n") {
 		t.Errorf("second base variant lost its label: %s", out)
 	}
 	if !strings.Contains(out, "\n    base full_revert:\n    different base failure\n") {
@@ -780,5 +800,29 @@ func TestCToolchainEnv(t *testing.T) {
 	}
 	if runtime.GOOS == "darwin" && os.Getenv("SDKROOT") == "" && !strings.Contains(env, "SDKROOT=/") {
 		t.Errorf("SDKROOT not resolved: %s", env)
+	}
+}
+
+// Two head runs with different errors A and B, then a later test repeating A:
+// "same as head" would name two diagnostics. Each head run has its own label.
+// Mutation: label both runs "head" again and this fails by assertion.
+func TestWriteHumanHeadRunsHaveOwnLabels(t *testing.T) {
+	var buf bytes.Buffer
+	writeHuman(&buf, &report{Verdict: "HEAD_FAILS", Tests: []*testReport{
+		{ID: "pkg::TestOne", Kind: "new", Verdict: vHeadFails, Reason: "r",
+			Head: []tres{{O: oError, Msg: "error A"}, {O: oError, Msg: "error B"}}},
+		{ID: "pkg::TestTwo", Kind: "new", Verdict: vHeadFails, Reason: "r",
+			Head: []tres{{O: oError, Msg: "error A"}, {O: oError, Msg: "error B"}}},
+	}})
+	out := buf.String()
+	for _, want := range []string{
+		"\n    head run 1:\n    error A\n",
+		"\n    head run 2:\n    error B\n",
+		"\n    head run 1: same as head run 1 of pkg::TestOne\n",
+		"\n    head run 2: same as head run 2 of pkg::TestOne\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in: %s", want, out)
+		}
 	}
 }
