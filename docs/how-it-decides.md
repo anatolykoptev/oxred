@@ -80,7 +80,10 @@ git in the clone (see [Safety and isolation](safety.md)).
      pure additions that open a new declaration: top-level, or an indented
      method, getter or nested def.
    - A test that passes here calls only new code (a helper) while the call site
-     that mattered is reverted: `NOT_RED`.
+     that mattered is reverted: `NOT_RED`. A Go test that passes here and
+     whose subject is a function of a file the change adds is not decided
+     yet: that file stays whole on this rung, so its functions are stubbed to
+     zero results (rung 5) first.
 5. *single-unit mutants* (last resort): each changed declaration or hunk
    reverted alone; for a change that only adds Go functions, each new function
    stubbed to zero results. RED if the test kills a mutant that builds;
