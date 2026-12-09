@@ -603,8 +603,32 @@ func (r *runner) duplicateNotes(kills []lineMutKill, open map[string]bool) {
 		}
 	}
 	for _, at := range lines {
-		names := byLine[at]
-		slices.Sort(names)
+		// keys are unit::name; sort by the bare name (unit as tie-break) and
+		// render bare, except a bare name two units share: both entries keep
+		// their unit, or one name would stand for two different tests.
+		keys := byLine[at]
+		slices.SortFunc(keys, func(a, b string) int {
+			ua, na := splitKey(a)
+			ub, nb := splitKey(b)
+			if c := strings.Compare(na, nb); c != 0 {
+				return c
+			}
+			return strings.Compare(ua, ub)
+		})
+		shared := map[string]int{}
+		for _, k := range keys {
+			_, n := splitKey(k)
+			shared[n]++
+		}
+		names := make([]string, 0, len(keys))
+		for _, k := range keys {
+			_, n := splitKey(k)
+			if shared[n] > 1 {
+				names = append(names, k)
+			} else {
+				names = append(names, n)
+			}
+		}
 		m, list := first[at], strings.Join(names, ", ")
 		r.add("possibly_duplicate_test", m.File, m.Line, list,
 			"the new test may duplicate "+list,
@@ -954,10 +978,10 @@ func fullCandidates(eligible map[string]bool, full runResult) []string {
 
 // judgeFull decides a survivor's recheck from its #full run and its
 // #full-confirm run over the same selection: the killers are the eligible
-// keys that failed in both (their test names, sorted). A run that hit a
-// deadline is no evidence: no killer, and checked reports whether the pass
-// budget was still open (false: the pass deadline cut it, an unfinished
-// survivor).
+// keys that failed in both (their full unit::name keys, sorted: two units
+// can hold a test of the same bare name). A run that hit a deadline is no
+// evidence: no killer, and checked reports whether the pass budget was
+// still open (false: the pass deadline cut it, an unfinished survivor).
 func judgeFull(eligible map[string]bool, full, confirm runResult, budgetLeft bool) ([]string, bool, error) {
 	if full.Deadline || confirm.Deadline {
 		return nil, budgetLeft, nil
@@ -965,8 +989,7 @@ func judgeFull(eligible map[string]bool, full, confirm runResult, budgetLeft boo
 	var names []string
 	for _, k := range fullCandidates(eligible, full) {
 		if confirm.Tests[k].O == oFail {
-			_, n := splitKey(k)
-			names = append(names, n)
+			names = append(names, k)
 		}
 	}
 	slices.Sort(names)
