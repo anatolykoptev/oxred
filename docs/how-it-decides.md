@@ -26,7 +26,13 @@ runner-side comparison (reported under `tried`).
 Changed files fall in three groups:
 
 - *test-side*, kept at head everywhere: test files, `testdata/`, fixtures,
-  snapshots, goldens (reverting a snapshot would fake a RED);
+  snapshots, goldens (reverting a snapshot would fake a RED). Test files are
+  recognised by name and directory alone, never by content. In Rust a file
+  named `tests.rs` or `*_tests.rs` is a test file by that name alone, because
+  the usual layout declares the test module in the parent file
+  (`#[cfg(test)] mod tests;`) and the `tests.rs` file itself carries no
+  marker to read: a production module with such a name, when it is the only
+  changed file, therefore reads `NO_PROD_CHANGE` (20), not `NO_TESTS` (14);
 - *kept*, never reverted: manifests and lockfiles (`go.mod`, `package.json`,
   `pnpm-lock.yaml`, `pyproject.toml`, ...), docs, CI config (reverting a
   manifest would fake a `BUILD_ONLY` and desync linked dependencies);
@@ -86,9 +92,9 @@ git in the clone (see [Safety and isolation](safety.md)).
 ## Line mutants
 
 After the coverage step, oxred mutates the changed lines themselves. It is a
-review-only pass beside the ladder, never a rung of it: it never changes the
-verdict or the exit code, and its findings gate only through an explicit
-`--fail-on surviving_mutant`.
+review-only pass beside the ladder, never a rung of it: its findings never
+change the verdict or the exit code, except through an explicit
+`--fail-on surviving_mutant`, which turns a RED into FLAGGED.
 
 Every mutation site is a node of a changed Go production file whose range
 starts on a changed line; four operator families are ported from go-mutants
@@ -128,8 +134,10 @@ targets it left without a result are retried one by one.
 A mutant that survives the diff-derived tests is rerun once with the whole
 package's tests (the `#full` run: the packages of the diff-derived tests plus
 the mutant's own package), in the same sandbox and inside the same
-`--timeout`: the pass has one absolute deadline, and every test command of it
-is ended at that deadline at the latest. A pre-existing test kills it only
+`--timeout`: the pass has one absolute deadline, and at it the termination
+of every test command still running begins (SIGTERM to the process group,
+then the cleanup grace before SIGKILL — docs/limits.md), so a slow command
+can end after it. A pre-existing test kills it only
 when it is not a diff-derived test, existed at the merge base (a top-level
 test function of that name in the package's merge-base `_test.go` files, so a
 test the PR adds that the diff parse missed never counts), passed in one

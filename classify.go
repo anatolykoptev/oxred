@@ -22,6 +22,7 @@ var (
 		"test": true, "tests": true, "__tests__": true, "__mocks__": true, "__snapshots__": true,
 		"testdata": true, "fixtures": true, "fixture": true, "golden": true, "goldens": true, "e2e": true,
 	}
+	// Rust `tests.rs` / `*_tests.rs` are test files by name alone: classification is path-only and the usual layout declares the test module in the parent file (`#[cfg(test)] mod tests;`), so the file itself carries no marker to read — a production module with such a name, when it is the only changed file, reads NO_PROD_CHANGE, not NO_TESTS.
 	testFileRe = regexp.MustCompile(`(Tests?\.(swift|kt|java|cs)$)|(_test\.(go|rs|dart)$)|(_tests\.rs$)|(^tests\.rs$)|(_spec\.rb$)|(Test\.php$)|(_test\.go$)|(^test_.*\.py$)|(_test\.py$)|(^conftest\.py$)|(\.(test|spec)\.[cm]?[jt]sx?$)|(\.snap$)|(\.golden$)`)
 	keptNames  = map[string]bool{
 		"go.mod": true, "go.sum": true, "go.work": true, "go.work.sum": true,

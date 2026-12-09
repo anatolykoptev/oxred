@@ -112,6 +112,9 @@ func key(unit, name string) string { return unit + "::" + name }
 
 func splitKey(k string) (unit, name string) {
 	i := strings.Index(k, "::")
+	if i < 0 {
+		return "", k
+	}
 	return k[:i], k[i+2:]
 }
 
