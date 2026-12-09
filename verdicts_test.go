@@ -688,6 +688,36 @@ func TestWriteHumanShowsHeadErrorDetail(t *testing.T) {
 	}
 }
 
+// Mutation: dropping the label from showErr (printing the bare message as
+// before) fails this test by assertion — neither "head:" nor "base v1:" appears.
+func TestWriteHumanLabelsHeadAndBaseErrors(t *testing.T) {
+	var buf bytes.Buffer
+	writeHuman(&buf, &report{
+		Verdict: "RED",
+		Tests: []*testReport{{
+			ID:      "pkg::TestValue",
+			Kind:    "new",
+			Verdict: vRed,
+			Reason:  "fails with the production change reverted",
+			Head:    []tres{{O: oError, Msg: "head build broke"}},
+			Base: []variantOutcome{
+				{Variant: "v1", tres: tres{O: oError, Msg: "base build broke"}},
+				{Variant: "v2", tres: tres{O: oError, Msg: "head build broke"}},
+			},
+		}},
+	})
+	out := buf.String()
+	if !strings.Contains(out, "\n    head:\n    head build broke\n") {
+		t.Errorf("head error not printed under a head: label: %s", out)
+	}
+	if !strings.Contains(out, "\n    base v1:\n    base build broke\n") {
+		t.Errorf("base error not printed under a base v1: label: %s", out)
+	}
+	if strings.Count(out, "head build broke") != 1 {
+		t.Errorf("shared head/base error printed more than once: %s", out)
+	}
+}
+
 func TestWriteHumanEscapesTerminalControl(t *testing.T) {
 	var buf bytes.Buffer
 	writeHuman(&buf, &report{
