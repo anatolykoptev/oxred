@@ -55,6 +55,33 @@ func TestPytestMissingProjectModuleHeadFails(t *testing.T) {
 	}
 }
 
+func TestPytestMissingProjectSubmoduleHeadFails(t *testing.T) {
+	stub := missingImportStub(t, "pkg.new")
+	// pkg is a package in the head tree: the missing pkg.new submodule is a
+	// collection failure of the code under test.
+	f := newFixture(t,
+		map[string]string{"lib.py": "def f(x):\n    return x\n"},
+		map[string]string{
+			"lib.py":            "def f(x):\n    return abs(x)\n",
+			"pkg/__init__.py":   "value = 1\n",
+			"tests/test_lib.py": "from lib import f\n\ndef test_abs():\n    assert f(-2) == 2\n",
+		})
+	r := f.run("--python", stub)
+	// Mutation: replacing `top, _, _ := strings.Cut(mod, ".")` with
+	// `top := mod` in execute.go makes the verdict INCONCLUSIVE and this
+	// test fails by assertion.
+	expect(t, r, "HEAD_FAILS", map[string]string{"test_abs": vHeadFails})
+	if r.ExitCode != 13 {
+		t.Errorf("exit %d, want 13", r.ExitCode)
+	}
+	if len(r.Tests) != 1 {
+		t.Fatalf("want one test report, got %d", len(r.Tests))
+	}
+	if want := "build/collection/setup error at head"; r.Tests[0].Reason != want {
+		t.Errorf("reason %q, want %q", r.Tests[0].Reason, want)
+	}
+}
+
 func TestPytestMissingProjectModuleAbsentInconclusive(t *testing.T) {
 	stub := missingImportStub(t, "psycopg")
 	// The head tree has psycopg_extras but not psycopg: whole-name
