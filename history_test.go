@@ -1,0 +1,336 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestNormalizeRemote(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		{"https://example.invalid/acme/widget.git", "acme/widget"},
+		{"https://user:tok@example.invalid/acme/widget", "acme/widget"},
+		{"git@example.invalid:acme/widget.git", "acme/widget"},
+		{"ssh://git@example.invalid:2222/acme/widget.git", "acme/widget"},
+		{"https://example.invalid/grp/sub/widget.git/", "sub/widget"},
+		{"/srv/git/widget.git", ""},
+		{"widget", ""},
+		{"https://example.invalid/widget", ""},
+	} {
+		if got := normalizeRemote(c.in); got != c.want {
+			t.Errorf("normalizeRemote(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestHistoryPathPrecedence(t *testing.T) {
+	t.Setenv("OXRED_HISTORY", "/env/h.jsonl")
+	t.Setenv("XDG_STATE_HOME", "/xdg")
+	if p, _ := historyPath("/flag/h.jsonl"); p != "/flag/h.jsonl" {
+		t.Errorf("flag lost: %s", p)
+	}
+	if p, _ := historyPath(""); p != "/env/h.jsonl" {
+		t.Errorf("env lost: %s", p)
+	}
+	t.Setenv("OXRED_HISTORY", "")
+	if p, _ := historyPath(""); p != "/xdg/oxred/history.jsonl" {
+		t.Errorf("XDG_STATE_HOME ignored: %s", p)
+	}
+	t.Setenv("XDG_STATE_HOME", "")
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	p, _ := historyPath("")
+	if !strings.HasPrefix(p, h+"/") || !strings.HasSuffix(p, "/oxred/history.jsonl") {
+		t.Errorf("OS default: %s", p)
+	}
+}
+
+// runHist runs oxred over a one-commit prod-only change and returns the exit
+// code and stderr.
+func runHist(t *testing.T, extra ...string) (int, string, string) {
+	t.Helper()
+	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
+	out := filepath.Join(t.TempDir(), "r.json")
+	var stderr bytes.Buffer
+	args := append([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--json", out}, extra...)
+	code := realMain(args, &bytes.Buffer{}, &stderr)
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("no JSON: %s", stderr.String())
+	}
+	var rep report
+	if err := json.Unmarshal(b, &rep); err != nil {
+		t.Fatal(err)
+	}
+	return code, rep.Verdict, stderr.String()
+}
+
+func TestRunAppendsOneRecord(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "sub", "h.jsonl")
+	code, verdict, _ := runHist(t, "--history", h)
+	recs, bad, err := readHistory(h)
+	if err != nil || bad != 0 || len(recs) != 1 {
+		t.Fatalf("records=%d bad=%d err=%v", len(recs), bad, err)
+	}
+	r := recs[0]
+	if r.Verdict != verdict || r.ExitCode != code || r.Head == "" || r.Repo == "" || r.V != historyVersion || r.Version == "" {
+		t.Errorf("record does not match the run: %+v (verdict %s code %d)", r, verdict, code)
+	}
+	if _, err := time.Parse(time.RFC3339, r.TS); err != nil {
+		t.Errorf("ts: %v", err)
+	}
+	if fi, _ := os.Stat(h); fi.Mode().Perm() != 0o600 {
+		t.Errorf("history mode %v, want 0600", fi.Mode().Perm())
+	}
+}
+
+func TestNoHistoryWritesNothing(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	runHist(t, "--history", h, "--no-history")
+	if _, err := os.Stat(h); !os.IsNotExist(err) {
+		t.Fatalf("--no-history still wrote %s (%v)", h, err)
+	}
+}
+
+// A history that cannot be written warns once and leaves the verdict and the
+// exit code exactly as a run without history gives them.
+func TestHistoryFailureKeepsVerdictAndExit(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(blocker, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantCode, wantVerdict, _ := runHist(t, "--no-history")
+	code, verdict, stderr := runHist(t, "--history", filepath.Join(blocker, "h.jsonl"))
+	if code != wantCode || verdict != wantVerdict {
+		t.Errorf("history failure changed the result: %d %s, want %d %s", code, verdict, wantCode, wantVerdict)
+	}
+	if n := strings.Count(stderr, "history not written"); n != 1 {
+		t.Errorf("want one warning, got %d:\n%s", n, stderr)
+	}
+}
+
+func rec(repo string, pr int, head, verdict, ts string) histRecord {
+	return histRecord{V: 1, TS: ts, Repo: repo, PR: pr, Head: head, Verdict: verdict}
+}
+
+func TestFlagsProblemFollowsVerdictTable(t *testing.T) {
+	want := map[string]bool{"NOT_RED": true, "PARTIAL": true, "BUILD_ONLY": true, "HEAD_FAILS": true, "NO_TESTS": true,
+		"HOLDOUT_FAILS": true, "REGRESSION": true, "FLAGGED": true}
+	for v := range exitCodes {
+		if got := flagsProblem(v); got != want[v] {
+			t.Errorf("flagsProblem(%s) = %v, want %v", v, got, want[v])
+		}
+	}
+	if flagsProblem("MADE_UP") {
+		t.Error("an unknown verdict must not count as flagged")
+	}
+}
+
+func TestComputeStats(t *testing.T) {
+	recs := []histRecord{
+		rec("o/a", 1, "h1", "PARTIAL", "2026-12-01T10:00:00Z"), // flagged, then fixed
+		rec("o/a", 1, "h2", "RED", "2026-12-01T11:00:00Z"),
+		rec("o/a", 2, "h3", "RED", "2026-12-02T10:00:00Z"),     // never flagged
+		rec("o/a", 2, "h4", "NOT_RED", "2026-12-03T10:00:00Z"), // flagged after RED: not a fix
+		rec("o/b", 7, "h5", "NOT_RED", "2026-12-09T10:00:00Z"), // flagged, no rerun
+		rec("o/b", 0, "h6", "ERROR", "2026-12-09T11:00:00Z"),
+		rec("o/b", 0, "h7", "NO_PROD_CHANGE", "2026-12-09T12:00:00Z"),
+	}
+	s := computeStats(recs, time.Time{}, "", "")
+	if s.Runs != 7 || s.Flagged != 3 {
+		t.Errorf("runs=%d flagged=%d", s.Runs, s.Flagged)
+	}
+	if s.PRs != (prStats{Distinct: 3, Rerun: 2, EverFlagged: 3, FlaggedThenRed: 1}) {
+		t.Errorf("prs = %+v", s.PRs)
+	}
+	if s.ByWeek["2026-W49"].Runs != 4 || s.ByWeek["2026-W50"].Runs != 3 {
+		t.Errorf("weeks = %+v", s.ByWeek)
+	}
+	if got := computeStats(recs, time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC), "O/B", ""); got.Runs != 3 || got.ByRepo["o/b"].Flagged != 1 {
+		t.Errorf("since+repo filter: %+v", got)
+	}
+}
+
+func writeSummary(t *testing.T, dir, name, verdict, head string, mod time.Time) {
+	t.Helper()
+	b, _ := json.Marshal(report{Tool: "oxred", Repo: "/scratch/checkout", Head: head, Verdict: verdict, ExitCode: exitCodes[verdict],
+		Tests: []*testReport{{Verdict: "NOT_RED"}}, Findings: []finding{{Detector: "weakened_assert"}}})
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, mod, mod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestImportDedups(t *testing.T) {
+	dir, h := t.TempDir(), filepath.Join(t.TempDir(), "h.jsonl")
+	mod := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	writeSummary(t, dir, "my-repo-12.json", "NOT_RED", "aaa", mod)
+	writeSummary(t, dir, "other-3.json", "RED", "bbb", mod)
+	old, _ := os.ReadFile(filepath.Join(dir, "other-3.json"))
+	os.WriteFile(filepath.Join(dir, "legacy-4.json"), bytes.Replace(old, []byte(`"tool":"oxred"`), []byte(`"tool":"red-check"`), 1), 0o644) // the tool's earlier name
+	os.WriteFile(filepath.Join(dir, "notes.json"), []byte(`{"x":1}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "run.log"), []byte("x"), 0o644)
+	added, skipped, dup, err := importSummaries(dir, h, "")
+	if err != nil || added != 3 || skipped != 1 || dup != 0 {
+		t.Fatalf("first import: added=%d skipped=%d dup=%d err=%v", added, skipped, dup, err)
+	}
+	added, _, dup, err = importSummaries(dir, h, "")
+	if err != nil || added != 0 || dup != 3 {
+		t.Fatalf("second import must add nothing: added=%d dup=%d err=%v", added, dup, err)
+	}
+	recs, _, _ := readHistory(h)
+	var got histRecord
+	for _, r := range recs {
+		if r.Repo == "my-repo" {
+			got = r
+		}
+	}
+	if got.PR != 12 || got.Source != "import" || got.TS != "2026-12-01T09:00:00Z" || got.Findings["weakened_assert"] != 1 || got.TestsByVerdict["NOT_RED"] != 1 {
+		t.Errorf("imported record: %+v", got)
+	}
+}
+
+// An imported bare name, a live owner/name record and a --repo filter all
+// resolve to one repo: one row, one PR, and the flagged-to-RED transition is
+// seen across the import and the live run.
+func TestImportedAndLiveRepoShareIdentity(t *testing.T) {
+	dir, h := t.TempDir(), filepath.Join(t.TempDir(), "h.jsonl")
+	writeSummary(t, dir, "widget-12.json", "NOT_RED", "aaa", time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	// A live run of the same head already recorded: the import must dedup it.
+	live := rec("Acme/Widget", 12, "aaa", "NOT_RED", "2026-12-01T09:00:00Z")
+	if err := appendHistory(h, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := appendHistory(h, rec("acme/widget", 12, "bbb", "RED", "2026-12-01T12:00:00Z")); err != nil {
+		t.Fatal(err)
+	}
+	added, _, dup, err := importSummaries(dir, h, "acme")
+	if err != nil || added != 0 || dup != 1 {
+		t.Fatalf("import vs live head: added=%d dup=%d err=%v", added, dup, err)
+	}
+	// A different head imports under acme/widget and joins the PR's sequence.
+	writeSummary(t, dir, "widget-12.json", "PARTIAL", "ccc", time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC))
+	if added, _, _, err = importSummaries(dir, h, "acme"); err != nil || added != 1 {
+		t.Fatalf("second head: added=%d err=%v", added, err)
+	}
+	recs, _, _ := readHistory(h)
+	for _, filter := range []string{"", "widget", "acme/widget", "ACME/Widget"} {
+		s := computeStats(recs, time.Time{}, filter, "acme")
+		if len(s.ByRepo) != 1 || s.PRs.Distinct != 1 || s.PRs.FlaggedThenRed != 1 || s.Runs != 3 {
+			t.Errorf("filter %q: repos=%v prs=%+v runs=%d", filter, s.ByRepo, s.PRs, s.Runs)
+		}
+	}
+	if s := computeStats(recs, time.Time{}, "other/widget", "acme"); s.Runs != 0 {
+		t.Errorf("other owner matched: %d runs", s.Runs)
+	}
+}
+
+// --json and the history file must not be the same file, by name or by link.
+func TestJSONAndHistoryCollisionIsUsageError(t *testing.T) {
+	dir := t.TempDir()
+	h := filepath.Join(dir, "h.jsonl")
+	if err := appendHistory(h, rec("o/a", 1, "x", "RED", "2026-12-01T09:00:00Z")); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(h)
+	link := filepath.Join(dir, "alias.json")
+	if err := os.Symlink(h, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, out := range []string{h, link} {
+		var stderr bytes.Buffer
+		code := realMain([]string{"--base", "a", "--head", "b", "--history", h, "--json", out}, &bytes.Buffer{}, &stderr)
+		if code != exitCodes["USAGE"] || !strings.Contains(stderr.String(), "same file") {
+			t.Errorf("--json %s: exit %d, stderr %q", out, code, stderr.String())
+		}
+	}
+	if after, _ := os.ReadFile(h); !bytes.Equal(before, after) {
+		t.Error("history was modified")
+	}
+}
+
+// Creating the history directory must not rescue a --json path in it: the
+// exit code is the one --no-history gives.
+func TestHistoryDoesNotChangeSummaryWriteOutcome(t *testing.T) {
+	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
+	run := func(extra ...string) int {
+		d := filepath.Join(t.TempDir(), "new-dir")
+		args := append([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--json", filepath.Join(d, "r.json")}, extra...)
+		return realMain(args, &bytes.Buffer{}, &bytes.Buffer{})
+	}
+	// h in the same absent directory as the summary.
+	d := filepath.Join(t.TempDir(), "new-dir")
+	withHist := realMain([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--json", filepath.Join(d, "r.json"), "--history", filepath.Join(d, "h.jsonl")}, &bytes.Buffer{}, &bytes.Buffer{})
+	if without := run("--no-history"); withHist != without || withHist != exitCodes["ERROR"] {
+		t.Errorf("exit with history %d, without %d, want both %d", withHist, without, exitCodes["ERROR"])
+	}
+}
+
+func TestAppendRepairsPartialTail(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	good := rec("o/a", 1, "x", "RED", "2026-12-01T09:00:00Z")
+	if err := appendHistory(h, good); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.OpenFile(h, os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString(`{"v":1,"ts":"2026-12-01T10:`) // a write cut short
+	f.Close()
+	if err := appendHistory(h, rec("o/a", 2, "y", "NOT_RED", "2026-12-01T11:00:00Z")); err != nil {
+		t.Fatal(err)
+	}
+	recs, bad, _ := readHistory(h)
+	if len(recs) != 2 || bad != 1 || recs[1].PR != 2 {
+		t.Fatalf("records=%d bad=%d: the record after a cut-off tail was lost", len(recs), bad)
+	}
+}
+
+func TestConcurrentAppendsStayWholeLines(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	var wg sync.WaitGroup
+	for i := 1; i <= 30; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if err := appendHistory(h, rec("o/a", i, "x", "RED", "2026-12-01T09:00:00Z")); err != nil {
+				t.Error(err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if recs, bad, _ := readHistory(h); len(recs) != 30 || bad != 0 {
+		t.Fatalf("records=%d bad=%d", len(recs), bad)
+	}
+}
+
+// Order is by instant, not by string: offsets and fractions both count.
+func TestStatsOrdersByInstant(t *testing.T) {
+	recs := []histRecord{
+		// 10:30+05:00 is 05:30Z, before 08:00Z although "10:30" > "08:00" as text.
+		rec("o/a", 1, "h1", "PARTIAL", "2026-12-01T10:30:00+05:00"),
+		rec("o/a", 1, "h2", "RED", "2026-12-01T08:00:00Z"),
+		// Same second, told apart by the fraction: RED came first, so no transition.
+		rec("o/a", 2, "h3", "RED", "2026-12-01T08:00:00.100Z"),
+		rec("o/a", 2, "h4", "NOT_RED", "2026-12-01T08:00:00.900Z"),
+	}
+	if s := computeStats(recs, time.Time{}, "", ""); s.PRs.FlaggedThenRed != 1 {
+		t.Errorf("flagged_then_red = %d, want 1 (PR 1 only)", s.PRs.FlaggedThenRed)
+	}
+}
+
+func TestReadHistoryCountsBadTimestamp(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	os.WriteFile(h, []byte(`{"v":1,"ts":"yesterday","repo":"o/a","verdict":"RED"}`+"\n"+`{"v":1,"ts":"2026-12-01T09:00:00Z","repo":"o/a","verdict":"RED"}`+"\n"), 0o600)
+	if recs, bad, _ := readHistory(h); len(recs) != 1 || bad != 1 {
+		t.Fatalf("records=%d bad=%d", len(recs), bad)
+	}
+}
