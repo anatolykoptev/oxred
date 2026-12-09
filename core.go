@@ -41,6 +41,9 @@ type runCtx struct {
 	// scaled from the measured head run (runLineMutants); 0 = the --timeout
 	// default. The process-group kill of those runs gets runGrace on top.
 	mutTimeout time.Duration
+	// passDeadline: the absolute end of the line mutant pass (start +
+	// --timeout); zero outside it. No test command of the pass outlives it.
+	passDeadline time.Time
 }
 
 func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }
@@ -86,11 +89,19 @@ func (rc *runCtx) goTimeout() time.Duration {
 // SIGKILL up to killGrace later) of one test command: --timeout, or for a
 // line mutant run its own go test -timeout plus runGrace. The line mutant
 // pass runs only when that fits in --timeout (lineMutants).
+//
+// Inside the line mutant pass the deadline is also clamped to the pass's
+// absolute end (passDeadline), never below one millisecond: a command
+// started near the end is ended by the same SIGTERM/SIGKILL path at it.
 func (rc *runCtx) procTimeout() time.Duration {
+	d := rc.opt.timeout
 	if rc.mutTimeout > 0 {
-		return rc.mutTimeout + runGrace
+		d = rc.mutTimeout + runGrace
 	}
-	return rc.opt.timeout
+	if !rc.passDeadline.IsZero() {
+		d = max(time.Millisecond, min(d, time.Until(rc.passDeadline)))
+	}
+	return d
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -161,15 +172,18 @@ type mutantReport struct {
 }
 
 // lineMutantReport counts the review-only line mutation pass: Generated is
-// before the cap, Tried the mutants actually run (killed + survived +
-// not_built). Separate from the single-unit `mutants` array; omitted when
-// the pass did not run.
+// before the cap, Tried the mutants actually run (killed +
+// killed_by_existing + survived + not_built + inconclusive). Separate from
+// the single-unit `mutants` array; omitted when the pass did not run.
 type lineMutantReport struct {
 	Generated int `json:"generated"`
 	Tried     int `json:"tried"`
 	Killed    int `json:"killed"`
-	Survived  int `json:"survived"`
-	NotBuilt  int `json:"not_built"`
+	// KilledByExisting: survivors of the diff-derived tests that a
+	// pre-existing test of the package killed in the whole-package recheck.
+	KilledByExisting int `json:"killed_by_existing"`
+	Survived         int `json:"survived"`
+	NotBuilt         int `json:"not_built"`
 	// Inconclusive: mutant runs that hit oxred's termination deadline, or
 	// whose targets could not run for a reason other than a compile error.
 	Inconclusive int `json:"inconclusive"`
