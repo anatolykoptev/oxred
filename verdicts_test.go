@@ -718,6 +718,39 @@ func TestWriteHumanLabelsHeadAndBaseErrors(t *testing.T) {
 	}
 }
 
+// Mutation: restoring the bare early return in showErr when shownErr[msg]
+// is set fails this test by assertion — the base fine_revert label disappears.
+func TestWriteHumanLabelsRepeatedBaseError(t *testing.T) {
+	var buf bytes.Buffer
+	writeHuman(&buf, &report{
+		Verdict: "RED",
+		Tests: []*testReport{{
+			ID:      "pkg::TestValue",
+			Kind:    "new",
+			Verdict: vRed,
+			Reason:  "fails with the production change reverted",
+			Base: []variantOutcome{
+				{Variant: "file_revert", tres: tres{O: oError, Msg: "shared base failure"}},
+				{Variant: "fine_revert", tres: tres{O: oError, Msg: "shared base failure"}},
+				{Variant: "full_revert", tres: tres{O: oError, Msg: "different base failure"}},
+			},
+		}},
+	})
+	out := buf.String()
+	if strings.Count(out, "shared base failure") != 1 {
+		t.Errorf("shared base error printed more than once: %s", out)
+	}
+	if !strings.Contains(out, "\n    base file_revert:\n    shared base failure\n") {
+		t.Errorf("first base error not printed under its label: %s", out)
+	}
+	if !strings.Contains(out, "\n    base fine_revert: same as above\n") {
+		t.Errorf("second base variant lost its label: %s", out)
+	}
+	if !strings.Contains(out, "\n    base full_revert:\n    different base failure\n") {
+		t.Errorf("different base error not printed under its label: %s", out)
+	}
+}
+
 func TestWriteHumanEscapesTerminalControl(t *testing.T) {
 	var buf bytes.Buffer
 	writeHuman(&buf, &report{
