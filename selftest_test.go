@@ -160,6 +160,49 @@ func TestGoBuildFailureDetail(t *testing.T) {
 	}
 }
 
+// Mutation: passing "" as runDir at the parseGoEvents call in goAdapter.run makes this fail by assertion.
+func TestGoBuildFailureDetailStripsRunDir(t *testing.T) {
+	// The fixture needs a working cgo toolchain; a gate without one must say so, not pass or fail on the wrong thing.
+	if _, err := exec.LookPath("cc"); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatal("cgo prerequisite missing in CI: no C compiler (cc) on PATH")
+		}
+		t.Skip("no C compiler (cc) on PATH")
+	}
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\n/* */\nimport \"C\"\n\nfunc Value() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\n/*\n#cgo LDFLAGS: ${SRCDIR}/missing.o\n*/\nimport \"C\"\n\nfunc Value() int { return 2 }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestValue(t *testing.T) {\n\tif Value() != 2 {\n\t\tt.Fatal(\"value\")\n\t}\n}\n",
+	})
+	r := f.run("--no-p2p", "--keep")
+	if r.RunDir == "" {
+		t.Fatal("--keep reported no run dir")
+	}
+	t.Cleanup(func() { _ = removeRunDir(r.RunDir) })
+	expect(t, r, "HEAD_FAILS", map[string]string{"TestValue": vHeadFails})
+	// The linker's wording differs (GNU ld, ld.lld, clang), so match the run-relative path itself: present, and not
+	// preceded by a separator (a stripped run dir that leaves "/wt/missing.o" behind is still a leak).
+	const want = "wt/missing.o"
+	found := false
+	for _, tr := range r.Tests {
+		for _, h := range tr.Head {
+			if strings.Contains(h.Msg, r.RunDir) {
+				t.Errorf("head msg contains the run dir: %q", h.Msg)
+			}
+			for _, line := range strings.Split(h.Msg, "\n") {
+				if strings.Contains(line, want) && !strings.Contains(line, "/"+want) {
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		t.Errorf("head msg has no linker line naming the run-relative path %q", want)
+	}
+}
+
 // The test calls only the new helper; the call site change is what matters.
 // File revert breaks the build; the finer revert keeps the helper and puts
 // the call site back, and the test still passes: NOT_RED.
