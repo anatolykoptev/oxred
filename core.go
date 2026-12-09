@@ -368,7 +368,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 		if unsupported {
 			if len(r.prod) == 0 {
-				return r.finish("NO_PROD_CHANGE", "the change touches no production file: a test-only or config-only change has nothing to guard"), nil
+				return r.finish("NO_PROD_CHANGE", noProdReason), nil
 			}
 			return r.finish("UNSUPPORTED", "the changed tests are in a language oxred has no adapter for (Swift, Rust, ...)"), nil
 		}
