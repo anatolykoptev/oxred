@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// mk is rec with the outcome-era fields.
+func mk(repo string, pr int, head, verdict, ts, agent string, args ...string) histRecord {
+	h := rec(repo, pr, head, verdict, ts)
+	h.Agent, h.Args = agent, args
+	if len(args) > 0 {
+		h.RepoDir = "/work/" + repo
+	}
+	return h
+}
+
+func outcomeRec(repo string, pr int, head, verdict, ts, state string) histRecord {
+	h := rec(repo, pr, head, verdict, ts)
+	h.Source, h.PRState, h.PRClosedAt = sourceOutcome, state, ts
+	return h
+}
+
+func TestAttemptNumbersIgnoreSameHeadReruns(t *testing.T) {
+	var runs []timedRec
+	for _, head := range []string{"h1", "h1", "h2", "h1", "h3", "h3"} {
+		runs = append(runs, timedRec{histRecord: rec("o/a", 1, head, "NOT_RED", "2026-12-01T10:00:00Z")})
+	}
+	if got, want := attemptNumbers(runs), []int{1, 1, 2, 1, 3, 3}; !reflect.DeepEqual(got, want) {
+		t.Errorf("attempt numbers = %v, want %v", got, want)
+	}
+}
+
+func TestOutcomeRowsOnFixtureHistory(t *testing.T) {
+	args := []string{"--pr", "1"}
+	recs := []histRecord{
+		// fixed, with several runs on the way: still one fixed PR
+		mk("o/a", 1, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		mk("o/a", 1, "h1", "NOT_RED", "2026-12-01T10:05:00Z", "", args...),
+		mk("o/a", 1, "h2", "RED", "2026-12-01T12:00:00Z", "", args...),
+		mk("o/a", 1, "h2", "RED", "2026-12-01T12:30:00Z", "", args...),
+		mk("o/a", 1, "h3", "RED", "2026-12-01T13:00:00Z", "", args...),
+		// fixed 4 h after its flag: the median of 2 h and 4 h is 3 h
+		mk("o/a", 8, "k1", "PARTIAL", "2026-12-02T10:00:00Z", "", args...),
+		mk("o/a", 8, "k2", "RED", "2026-12-02T14:00:00Z", "", args...),
+		// still flagged after a fix push
+		mk("o/a", 2, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		mk("o/a", 2, "h2", "BUILD_ONLY", "2026-12-01T11:00:00Z", "", args...),
+		// merged and closed with the flag standing
+		mk("o/a", 3, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		outcomeRec("o/a", 3, "h1", "NOT_RED", "2026-12-01T18:00:00Z", prMerged),
+		mk("o/a", 4, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		outcomeRec("o/a", 4, "h1", "NOT_RED", "2026-12-01T18:00:00Z", prClosed),
+		// open, flagged with args stored; and not followed, no args
+		mk("o/a", 5, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		mk("o/a", 6, "h1", "NOT_RED", "2026-12-01T10:00:00Z", ""),
+		// never flagged: in no outcome row
+		mk("o/a", 7, "h1", "RED", "2026-12-01T10:00:00Z", "", args...),
+	}
+	s := computeStats(recs, time.Time{}, "", "")
+	want := outcomeStats{Fixed: 2, StillFlagged: 1, Merged: 1, Closed: 1, Open: 1, NotFollowed: 1}
+	got := s.Outcomes
+	med := got.MedianFixSeconds
+	got.MedianFixSeconds = nil
+	if got != want {
+		t.Errorf("outcomes = %+v, want %+v", got, want)
+	}
+	if med == nil || *med != 3*3600 {
+		t.Errorf("median fix seconds = %v, want 10800", med)
+	}
+	if s.Runs != 12+2 || s.PRs.Distinct != 8 {
+		// the two outcome records are not runs
+		t.Errorf("runs=%d prs=%d, want 14 runs over 8 PRs", s.Runs, s.PRs.Distinct)
+	}
+	if s.ByWeek["2026-W49"].Fixed != 2 {
+		t.Errorf("by_week fixed = %+v", s.ByWeek)
+	}
+}
+
+func TestAttemptBucketsPerAgent(t *testing.T) {
+	a := []string{"--pr", "1"}
+	recs := []histRecord{
+		// devin: clean on attempt 1
+		mk("o/a", 1, "h1", "RED", "2026-12-01T10:00:00Z", "devin", a...),
+		// devin: flagged twice on the same head, clean on attempt 2
+		mk("o/a", 2, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "devin", a...),
+		mk("o/a", 2, "h1", "NOT_RED", "2026-12-01T10:10:00Z", "devin", a...),
+		mk("o/a", 2, "h2", "RED", "2026-12-01T11:00:00Z", "devin", a...),
+		// opus: clean on attempt 4; and one never clean
+		mk("o/a", 3, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "opus", a...),
+		mk("o/a", 3, "h2", "NOT_RED", "2026-12-01T11:00:00Z", "opus", a...),
+		mk("o/a", 3, "h3", "NOT_RED", "2026-12-01T12:00:00Z", "opus", a...),
+		mk("o/a", 3, "h4", "RED", "2026-12-01T13:00:00Z", "opus", a...),
+		mk("o/a", 4, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "opus", a...),
+		// no agent: clean on attempt 3; an ERROR run is not a clean bill
+		mk("o/a", 5, "h1", "ERROR", "2026-12-01T10:00:00Z", ""),
+		mk("o/a", 5, "h2", "NOT_RED", "2026-12-01T11:00:00Z", ""),
+		mk("o/a", 5, "h3", "RED", "2026-12-01T12:00:00Z", ""),
+	}
+	s := computeStats(recs, time.Time{}, "", "")
+	wantAll := attemptStats{PRs: 5, Clean1: 1, Clean2: 1, Clean3: 1, Clean4Plus: 1, Never: 1, MeanAttempts: (1.0 + 2 + 4 + 3) / 4}
+	if s.Attempts != wantAll {
+		t.Errorf("attempts = %+v, want %+v", s.Attempts, wantAll)
+	}
+	want := map[string]attemptStats{
+		"devin":   {PRs: 2, Clean1: 1, Clean2: 1, MeanAttempts: 1.5},
+		"opus":    {PRs: 2, Clean4Plus: 1, Never: 1, MeanAttempts: 4},
+		agentNone: {PRs: 1, Clean3: 1, MeanAttempts: 3},
+	}
+	if !reflect.DeepEqual(s.ByAgent, want) {
+		t.Errorf("by_agent = %+v, want %+v", s.ByAgent, want)
+	}
+	var out bytes.Buffer
+	writeStats(&out, s)
+	for _, w := range []string{"AGENT", "devin", "CLEAN #3+", "ATTEMPTS TO COME CLEAN", "OUTCOMES OF FLAGGED PRS"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("human output lacks %q:\n%s", w, out.String())
+		}
+	}
+}
+
+func TestStatsAgentFilter(t *testing.T) {
+	recs := []histRecord{
+		mk("o/a", 1, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "devin"),
+		mk("o/a", 2, "h1", "RED", "2026-12-01T10:00:00Z", "Qwen4"),
+		mk("o/a", 3, "h1", "NOT_RED", "2026-12-01T10:00:00Z", ""),
+	}
+	for filter, want := range map[string]int{"DEVIN": 1, "qwen4": 1, agentNone: 1, "nobody": 0, "": 3} {
+		s := computeStatsOpts(recs, statsOpts{Agent: filter})
+		if s.Runs != want || s.PRs.Distinct != want {
+			t.Errorf("--agent %q: runs=%d prs=%d, want %d", filter, s.Runs, s.PRs.Distinct, want)
+		}
+	}
+}
+
+func TestTrendKeepsLastEightWeeks(t *testing.T) {
+	var recs []histRecord
+	start := time.Date(2026, 10, 5, 10, 0, 0, 0, time.UTC) // a Monday
+	for i := 0; i < 10; i++ {
+		ts := start.AddDate(0, 0, 7*i).Format(time.RFC3339)
+		recs = append(recs, mk("o/a", 100+i, "h1", "NOT_RED", ts, ""), mk("o/a", 100+i, "h2", "RED", ts, ""))
+	}
+	s := computeStats(recs, time.Time{}, "", "")
+	if len(s.Trend) != trendWeeks || s.Trend[0].Week != "2026-W43" || s.Trend[trendWeeks-1].Week != "2026-W50" {
+		t.Fatalf("trend = %+v", s.Trend)
+	}
+	if last := s.Trend[trendWeeks-1]; last.Runs != 2 || last.Flagged != 1 || last.Fixed != 1 {
+		t.Errorf("last week = %+v", last)
+	}
+	var out bytes.Buffer
+	writeStats(&out, s)
+	if !strings.Contains(out.String(), "trend (runs/flagged/fixed per week): 2026-W43 2/1/1") {
+		t.Errorf("trend line missing:\n%s", out.String())
+	}
+}
+
+func TestPRTimelineOrderAttemptAndAgent(t *testing.T) {
+	a := []string{"--pr", "9"}
+	r2 := mk("o/a", 9, "bbbbbbbbbbbb", "RED", "2026-12-01T12:00:00Z", "devin", a...)
+	r2.Trigger, r2.PrevHead = triggerRecheck, "aaaaaaaaaaaa"
+	r1 := mk("o/a", 9, "aaaaaaaaaaaa", "NOT_RED", "2026-12-01T10:00:00Z", "devin", a...)
+	r1.TestsByVerdict = map[string]int{"NOT_RED": 2, "RED": 1}
+	r1b := mk("o/a", 9, "aaaaaaaaaaaa", "NOT_RED", "2026-12-01T10:30:00Z", "devin", a...)
+	// file order is not time order: the timeline sorts
+	recs := []histRecord{r2, outcomeRec("o/a", 9, "bbbbbbbbbbbb", "RED", "2026-12-02T09:00:00Z", prMerged), r1b, r1, mk("o/a", 10, "x", "RED", "2026-12-01T10:00:00Z", "")}
+	tl := prTimeline(recs, statsOpts{}, "O/A", 9)
+	var order []string
+	for _, l := range tl.Timeline {
+		order = append(order, fmt.Sprintf("%s:%s:%d:%s", l.Kind, l.Head[:1], l.Attempt, l.Agent))
+	}
+	want := []string{"run:a:1:devin", "run:a:1:devin", "run:b:2:devin", "outcome:b:0:" + agentNone}
+	if !reflect.DeepEqual(order, want) {
+		t.Errorf("timeline = %v, want %v", order, want)
+	}
+	if tl.Outcome != outFixed {
+		t.Errorf("outcome = %q", tl.Outcome)
+	}
+	var out bytes.Buffer
+	writeTimeline(&out, tl)
+	for _, w := range []string{"attempt 2  agent devin  head bbbbbbb  recheck  RED", "head aaaaaaa  manual  NOT_RED  tests: NOT_RED=2 RED=1", "outcome: merged", "outcome: fixed"} {
+		if !strings.Contains(out.String(), w) {
+			t.Errorf("timeline output lacks %q:\n%s", w, out.String())
+		}
+	}
+	if got := prTimeline(recs, statsOpts{}, "o/a", 77); got.Outcome != outNotFlagged || len(got.Timeline) != 0 {
+		t.Errorf("unknown PR: %+v", got)
+	}
+}
+
+func TestStatsMainPRFlag(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	if err := appendHistory(h, mk("o/a", 9, "aaaaaaaa", "NOT_RED", "2026-12-01T10:00:00Z", "devin")); err != nil {
+		t.Fatal(err)
+	}
+	var out, errb bytes.Buffer
+	if code := statsMain([]string{"--history", h, "--pr", "o/a#9"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "attempt 1  agent devin") {
+		t.Errorf("code=%d out=%q err=%q", code, out.String(), errb.String())
+	}
+	if code := statsMain([]string{"--history", h, "--pr", "nonsense"}, &out, &errb); code != exitCodes["USAGE"] {
+		t.Errorf("bad --pr: code %d", code)
+	}
+	out.Reset()
+	if code := statsMain([]string{"--history", h, "--agent", "devin", "--json"}, &out, &errb); code != 0 || !strings.Contains(out.String(), `"by_agent"`) || !strings.Contains(out.String(), `"agent": "devin"`) {
+		t.Errorf("code=%d json=%s", code, out.String())
+	}
+}
+
+// oxred takes no secret today. This lists its flags from the usage text so a
+// future credential-like flag fails here instead of landing in the history's
+// stored argv.
+func TestRunFlagsCarryNoSecret(t *testing.T) {
+	var stderr bytes.Buffer
+	realMain([]string{"-h"}, &bytes.Buffer{}, &stderr)
+	var flags []string
+	for _, ln := range strings.Split(stderr.String(), "\n") {
+		if strings.HasPrefix(ln, "  -") {
+			flags = append(flags, strings.Fields(ln)[0])
+		}
+	}
+	if len(flags) < 15 {
+		t.Fatalf("parsed only %d flags from the usage text:\n%s", len(flags), stderr.String())
+	}
+	for _, f := range flags {
+		for _, bad := range []string{"token", "secret", "password", "passwd", "key", "auth", "cred", "bearer"} {
+			if strings.Contains(strings.ToLower(f), bad) {
+				t.Errorf("flag %s looks secret-bearing: its value would be stored in the history's args", f)
+			}
+		}
+	}
+}
+
+// The args, repo_dir, agent and trigger of a run reach its history record.
+func TestRunRecordsArgsAgentAndRecheckMeta(t *testing.T) {
+	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	args := []string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--history", h, "--agent", "devin", "--no-coverage", "--no-line-mutants", "--json", filepath.Join(t.TempDir(), "r.json")}
+	var stderr bytes.Buffer
+	runMain(args, &bytes.Buffer{}, &stderr, runMeta{})
+	runMain(args, &bytes.Buffer{}, &stderr, runMeta{trigger: triggerRecheck, prevHead: "oldhead"})
+	recs, _, err := readHistory(h)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("records=%d err=%v stderr=%s", len(recs), err, stderr.String())
+	}
+	if r := recs[0]; r.Trigger != triggerManual || r.PrevHead != "" || r.Agent != "devin" || !reflect.DeepEqual(r.Args, args) || !samePath(r.RepoDir, f.dir) {
+		t.Errorf("manual record = %+v", r)
+	}
+	if r := recs[1]; r.Trigger != triggerRecheck || r.PrevHead != "oldhead" || r.Agent != "devin" {
+		t.Errorf("recheck record = %+v", r)
+	}
+	if _, err := os.Stat(h); err != nil {
+		t.Fatal(err)
+	}
+}

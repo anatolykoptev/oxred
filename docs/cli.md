@@ -26,6 +26,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--go-tags TAGS` | build tags for `go test` |
 | `--timeout D` | timeout per test command (default 10m): SIGTERM to the whole process group, SIGKILL 30 s later |
 | `--max-mutants N` | cap on single-unit reverts in the last fallback and, separately, on the line mutants of the changed Go lines (default 16; each pass capped separately) |
+| `--agent NAME` | who wrote the PR, free text (`qwen4`, `devin`, `sonnet`, `opus`, `human`): recorded in the [history](history.md) as `agent`; `stats --agent` filters on it, and `recheck` re-runs with it because it is part of the stored arguments |
 | `--json FILE` | write the JSON summary there instead of stdout |
 | `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error, and so is the advisory-only `possibly_duplicate_test` |
 | `--no-p2p` | skip the merge-base PASS_TO_PASS run (PASS_TO_PASS means pre-existing tests passing at the merge-base and at head). This turns off two gates, REGRESSION and the unidentified-test check; the JSON says `"gates": "off: ..."` and the text report prints it |
@@ -54,7 +55,44 @@ git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
 ## `oxred stats`
 
 ```
-oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR] [--import-owner OWNER]
+oxred stats [--history PATH] [--since DATE] [--repo R] [--agent NAME] [--pr OWNER/NAME#N] [--json] [--import DIR] [--import-owner OWNER]
 ```
 
-Reads the [run history](history.md) and prints runs per verdict, per repo and per ISO week, how many runs flagged a problem, and how many pull requests went from a flagged verdict to `RED` in a later run. `--since` takes `YYYY-MM-DD` or RFC 3339; `--repo` takes `owner/name` (a bare name takes `--import-owner`); `--json` prints the same numbers as JSON. `--import DIR` first backfills the history from the summary files in DIR (what `--json FILE` wrote), skipping runs already recorded; `--import-owner OWNER` is the owner given to bare repo names (default: the owner of the current directory's `origin`). See [Run history](history.md#repo-identity).
+Reads the [run history](history.md) and answers how often oxred is useful: how many runs flagged a problem, and what became of each flagged PR. `--since` takes `YYYY-MM-DD` or RFC 3339; `--repo` takes `owner/name` (a bare name takes `--import-owner`); `--agent` keeps the PRs whose runs carry that `--agent` (`unspecified` for runs without one); `--json` prints the same numbers as JSON. The three filters apply to every number below. `--import DIR` first backfills the history from the summary files in DIR (what `--json FILE` wrote), skipping runs already recorded; `--import-owner OWNER` is the owner given to bare repo names (default: the owner of the current directory's `origin`). See [Run history](history.md#repo-identity).
+
+The output has, in order: the totals, a one-line trend (runs/flagged/fixed per ISO week for the last 8 weeks; `trend` in the JSON), then these blocks.
+
+**Outcomes of flagged PRs** (`outcomes`): each PR that was flagged at least once is in exactly one row.
+
+| Row | Meaning |
+|---|---|
+| `fixed` | a later run on a new head did not flag a problem (not `ERROR` or `USAGE`, which judge nothing) |
+| `still flagged after fix push` | a later run on a new head still flags a problem |
+| `merged as flagged` | an outcome record says merged, and no later clean run exists |
+| `closed` | an outcome record says closed |
+| `open, no new push` | none of the above, and the run stored its arguments so `recheck` can follow it |
+| `not followed` | the run stored no arguments (it predates `recheck`) |
+
+A flagged PR that `recheck` has not looked at yet reads `open, no new push` until it has. `median_fix_seconds` is the median time from a fixed PR's first flag to the run that fixed it.
+
+**Attempts** (`attempts`, per agent in `by_agent`): per PR, runs on distinct heads are numbered 1, 2, 3, ... in time order, and a run repeated on the same head is not a new attempt. The table says how many PRs came clean (a run that does not flag a problem) on attempt 1, 2, 3 and 4 or more (`3+` in the per-agent table), how many have not come clean yet, and the mean attempts to clean over those that did. A PR's agent is the first `--agent` seen on its runs. This is the model-effectiveness view.
+
+**One PR** (`--pr owner/name#N`): prints only that PR's timeline, one line per run in time order (timestamp, attempt number, agent, `head[:7]`, trigger `manual` or `recheck`, verdict, tests by verdict), the outcome records, and its outcome row; with `--json`, the same as `timeline` and `outcome`.
+
+## `oxred recheck`
+
+```
+oxred recheck [--history PATH] [--since DATE] [--repo R] [--max N] [--dry-run] [--json]
+```
+
+Follows the PRs whose latest run flagged a problem (the same flagged set `stats` uses), so that `stats` can say what happened to each. For every such PR it asks `gh pr view N -R owner/name --json state,headRefOid,mergedAt,closedAt` and acts on the answer:
+
+| What GitHub says | What recheck does |
+|---|---|
+| head unchanged, PR open | nothing: "waiting for a fix push" |
+| head changed (open or merged) | re-runs oxred in the stored `repo_dir` with the stored `args`; the run is recorded with `trigger: recheck` and `prev_head` |
+| merged or closed, head unchanged | appends one outcome record (`source: outcome`, `pr_state`, `pr_closed_at`); a PR and head that already have one are skipped |
+
+A run recorded before `args` existed cannot be re-run and is listed as skipped with that reason. The re-run keeps the stored arguments and pins the checkout, the history file and, for a `--base/--head` run, the head after them; a `--pr` run lets `gh` resolve the PR's current head. `--max N` (default 3) caps the re-runs of one call, run one after another; the rest are listed as deferred. `--dry-run` prints the plan and writes nothing. There is no daemon: an orchestrator calls `oxred recheck` on its tick.
+
+Exit codes: `0` on success (whatever the re-runs found), `2` for bad flags, `21` (`GH_UNAVAILABLE`) when `gh` is missing or not authenticated.

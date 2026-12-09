@@ -37,6 +37,8 @@ oxred --repo PATH --base BASE --head HEAD
 `--base` and `--head` may be any commits. oxred always compares `merge-base(BASE, HEAD)` with `HEAD`, so passing the base branch tip is fine.
 The JSON summary goes to stdout (or to `--json`), and a short human report goes to stderr.
 
+`oxred recheck` re-runs the PRs that were flagged after a fix push and records what became of the rest; `oxred stats` then reports how each flagged PR ended and on which attempt each came clean (see the [CLI reference](docs/cli.md#oxred-recheck)).
+
 An exit code of 0 is the `RED` verdict: every non-exempt diff-derived test failed on the reverted production code, twice, by a real test failure. Every other verdict is nonzero; read the [verdict reference](docs/verdicts.md) before automating around it.
 
 ## Documentation

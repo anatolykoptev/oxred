@@ -28,6 +28,9 @@ type options struct {
 	noLineMutants             bool
 	loopbackPorts             []int
 	failOn                    map[string]bool
+	// history metadata (see histRecord): argv, author lane, and the recheck link
+	args                     []string
+	agent, trigger, prevHead string
 }
 
 type runCtx struct {
@@ -572,5 +575,5 @@ func (r *runner) finish(verdict, reason string) *report {
 var exitCodes = map[string]int{
 	"RED": 0, "NOT_RED": 10, "PARTIAL": 11, "BUILD_ONLY": 12, "HEAD_FAILS": 13,
 	"NO_TESTS": 14, "UNSUPPORTED": 15, "HOLDOUT_FAILS": 16, "REGRESSION": 17, "FLAGGED": 18,
-	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "USAGE": 2, "ERROR": 3,
+	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "GH_UNAVAILABLE": 21, "USAGE": 2, "ERROR": 3,
 }

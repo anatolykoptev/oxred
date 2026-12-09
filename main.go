@@ -30,7 +30,8 @@ func (m *multi) Set(v string) error { *m = append(*m, v); return nil }
 const usageText = `oxred: do a change's new tests fail on the code before the change?
 
 usage: oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
-       oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR] [--import-owner OWNER]
+       oxred stats [--history PATH] [--since DATE] [--repo R] [--agent NAME] [--pr OWNER/NAME#N] [--json] [--import DIR] [--import-owner OWNER]
+       oxred recheck [--history PATH] [--since DATE] [--repo R] [--max N] [--dry-run] [--json]
 
 Revisions: --base and --head are any commits; the check runs from
 merge-base(base, head) to head. --pr N asks gh for the PR's base and head.
@@ -42,6 +43,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == goCacheProgCmd { // see gocacheprog.go
 		os.Exit(goCacheProg(os.Args[2:], os.Stdin, os.Stdout))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "recheck" {
+		os.Exit(recheckMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	if len(os.Args) > 1 && os.Args[1] == "stats" {
 		os.Exit(statsMain(os.Args[2:], os.Stdout, os.Stderr))
 	}
@@ -49,7 +53,15 @@ func main() {
 }
 
 func realMain(args []string, stdout, stderr io.Writer) int {
-	o := &options{}
+	return runMain(args, stdout, stderr, runMeta{})
+}
+
+// runMeta is history metadata a caller other than the command line sets: the
+// recheck link of a re-run.
+type runMeta struct{ trigger, prevHead string }
+
+func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
+	o := &options{args: append([]string(nil), args...), trigger: meta.trigger, prevHead: meta.prevHead}
 	fs := flag.NewFlagSet("oxred", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() { fmt.Fprint(stderr, usageText); fs.PrintDefaults() }
@@ -78,6 +90,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	var historyFile string
 	var noHistory bool
 	fs.StringVar(&historyFile, "history", "", "append a one-line record of this run to this JSONL file (default: $OXRED_HISTORY, else the OS state directory); read it with `oxred stats`")
+	fs.StringVar(&o.agent, "agent", "", "who wrote the PR (free text, e.g. qwen4, devin, opus, human): recorded in the history; `oxred stats --agent` filters on it")
 	fs.BoolVar(&noHistory, "no-history", false, "do not record this run in the history")
 	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
 	if err := fs.Parse(args); err != nil {

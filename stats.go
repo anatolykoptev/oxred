@@ -26,7 +26,7 @@ import (
 // exitCodes table, so a new verdict is "flagged" unless listed here.
 var notFlagging = map[string]bool{
 	"RED": true, "NO_PROD_CHANGE": true, "UNSUPPORTED": true, "INCONCLUSIVE": true,
-	"USAGE": true, "ERROR": true,
+	"USAGE": true, "ERROR": true, "GH_UNAVAILABLE": true,
 }
 
 func flagsProblem(verdict string) bool {
@@ -35,23 +35,36 @@ func flagsProblem(verdict string) bool {
 }
 
 type statsOut struct {
-	History      string              `json:"history"`
-	Since        string              `json:"since,omitempty"`
-	Repo         string              `json:"repo,omitempty"`
-	SkippedLines int                 `json:"skipped_lines,omitempty"`
-	Runs         int                 `json:"runs"`
-	Flagged      int                 `json:"flagged_runs"`
-	FlaggedPct   float64             `json:"flagged_pct"`
-	ByVerdict    map[string]int      `json:"by_verdict"`
-	ByRepo       map[string]repoStat `json:"by_repo"`
-	ByWeek       map[string]repoStat `json:"by_week"`
-	PRs          prStats             `json:"prs"`
+	History      string                  `json:"history"`
+	Since        string                  `json:"since,omitempty"`
+	Repo         string                  `json:"repo,omitempty"`
+	Agent        string                  `json:"agent,omitempty"`
+	SkippedLines int                     `json:"skipped_lines,omitempty"`
+	Runs         int                     `json:"runs"`
+	Flagged      int                     `json:"flagged_runs"`
+	FlaggedPct   float64                 `json:"flagged_pct"`
+	ByVerdict    map[string]int          `json:"by_verdict"`
+	ByRepo       map[string]repoStat     `json:"by_repo"`
+	ByWeek       map[string]repoStat     `json:"by_week"`
+	Trend        []weekStat              `json:"trend"` // the last trendWeeks weeks of by_week, oldest first
+	PRs          prStats                 `json:"prs"`
+	Outcomes     outcomeStats            `json:"outcomes"`
+	Attempts     attemptStats            `json:"attempts"`
+	ByAgent      map[string]attemptStats `json:"by_agent"`
 }
 
 type repoStat struct {
 	Runs    int `json:"runs"`
 	Flagged int `json:"flagged"`
+	Fixed   int `json:"fixed,omitempty"` // by_week only: PRs whose fixing run fell in the week
 }
+
+type weekStat struct {
+	Week string `json:"week"`
+	repoStat
+}
+
+const trendWeeks = 8
 
 // prStats follows each (repo, pr) across its runs in time order.
 type prStats struct {
@@ -62,79 +75,35 @@ type prStats struct {
 }
 
 func computeStats(recs []histRecord, since time.Time, repo, owner string) statsOut {
-	s := statsOut{ByVerdict: map[string]int{}, ByRepo: map[string]repoStat{}, ByWeek: map[string]repoStat{}}
-	type key struct {
-		repo string
-		pr   int
-	}
-	type timed struct {
-		histRecord
-		at time.Time
-	}
-	seq := map[key][]timed{}
-	want := canonRepo(repo, owner)
-	for _, h := range recs {
-		ts, err := time.Parse(time.RFC3339Nano, h.TS)
-		if err != nil || ts.Before(since) {
+	return computeStatsOpts(recs, statsOpts{Since: since, Repo: repo, Owner: owner})
+}
+
+func computeStatsOpts(recs []histRecord, o statsOpts) statsOut {
+	s := statsOut{ByVerdict: map[string]int{}, ByRepo: map[string]repoStat{}, ByWeek: map[string]repoStat{}, ByAgent: map[string]attemptStats{}}
+	filtered := filterRecords(recs, o)
+	for _, r := range filtered {
+		if r.Source == sourceOutcome { // an outcome record is not a run
 			continue
 		}
-		h.Repo = canonRepo(h.Repo, owner)
-		if want != "" && h.Repo != want {
-			continue
-		}
-		fl := flagsProblem(h.Verdict)
 		s.Runs++
-		s.ByVerdict[h.Verdict]++
-		y, w := ts.UTC().ISOWeek()
-		wk := fmt.Sprintf("%d-W%02d", y, w)
-		rs, ws := s.ByRepo[h.Repo], s.ByWeek[wk]
+		s.ByVerdict[r.Verdict]++
+		wk := isoWeek(r.at)
+		rs, ws := s.ByRepo[r.Repo], s.ByWeek[wk]
 		rs.Runs++
 		ws.Runs++
-		if fl {
+		if flagsProblem(r.Verdict) {
 			s.Flagged++
 			rs.Flagged++
 			ws.Flagged++
 		}
-		s.ByRepo[h.Repo], s.ByWeek[wk] = rs, ws
-		if h.PR > 0 {
-			k := key{h.Repo, h.PR}
-			seq[k] = append(seq[k], timed{h, ts})
-		}
+		s.ByRepo[r.Repo], s.ByWeek[wk] = rs, ws
 	}
 	if s.Runs > 0 {
 		s.FlaggedPct = float64(s.Flagged) * 100 / float64(s.Runs)
 	}
-	for _, rs := range seq {
-		sort.SliceStable(rs, func(i, j int) bool { return rs[i].at.Before(rs[j].at) })
-		s.PRs.Distinct++
-		if len(rs) > 1 {
-			s.PRs.Rerun++
-		}
-		flagged := false
-		for _, h := range rs {
-			if flagged && h.Verdict == "RED" {
-				s.PRs.FlaggedThenRed++
-				break
-			}
-			flagged = flagged || flagsProblem(h.Verdict)
-		}
-		for _, h := range rs {
-			if flagsProblem(h.Verdict) {
-				s.PRs.EverFlagged++
-				break
-			}
-		}
-	}
+	followPRs(&s, groupPRs(filtered))
+	s.Trend = trendOf(s.ByWeek)
 	return s
-}
-
-func sortedKeys[V any](m map[string]V) []string {
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	sort.Strings(ks)
-	return ks
 }
 
 func writeStats(w io.Writer, s statsOut) {
@@ -143,9 +112,12 @@ func writeStats(w io.Writer, s statsOut) {
 		fmt.Fprintf(w, "skipped %d unreadable lines\n", s.SkippedLines)
 	}
 	fmt.Fprintf(w, "runs: %d   flagged a problem: %d (%.1f%%)\n", s.Runs, s.Flagged, s.FlaggedPct)
-	fmt.Fprintf(w, "PRs: %d seen, %d with several runs, %d flagged at least once, %d went from flagged to RED in a later run\n\n",
+	fmt.Fprintf(w, "PRs: %d seen, %d with several runs, %d flagged at least once, %d went from flagged to RED in a later run\n",
 		s.PRs.Distinct, s.PRs.Rerun, s.PRs.EverFlagged, s.PRs.FlaggedThenRed)
+	writeTrend(w, s.Trend)
+	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
+	writeOutcomes(tw, s)
 	fmt.Fprintln(tw, "VERDICT\tRUNS\tFLAGS")
 	vs := sortedKeys(s.ByVerdict)
 	sort.SliceStable(vs, func(i, j int) bool { return s.ByVerdict[vs[i]] > s.ByVerdict[vs[j]] })
@@ -162,11 +134,20 @@ func writeStats(w io.Writer, s statsOut) {
 		fmt.Fprintf(tw, "%s\t%d\t%d\n", k, s.ByRepo[k].Runs, s.ByRepo[k].Flagged)
 	}
 	fmt.Fprintln(tw)
-	fmt.Fprintln(tw, "WEEK\tRUNS\tFLAGGED")
+	fmt.Fprintln(tw, "WEEK\tRUNS\tFLAGGED\tFIXED")
 	for _, k := range sortedKeys(s.ByWeek) {
-		fmt.Fprintf(tw, "%s\t%d\t%d\n", k, s.ByWeek[k].Runs, s.ByWeek[k].Flagged)
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", k, s.ByWeek[k].Runs, s.ByWeek[k].Flagged, s.ByWeek[k].Fixed)
 	}
 	tw.Flush()
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	ks := make([]string, 0, len(m))
+	for k := range m {
+		ks = append(ks, k)
+	}
+	sort.Strings(ks)
+	return ks
 }
 
 // statsMain implements `oxred stats`.
@@ -177,6 +158,8 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 	since := fs.String("since", "", "only runs on or after this date (YYYY-MM-DD or RFC 3339)")
 	repo := fs.String("repo", "", "only this repo (owner/name; a bare name takes the --import-owner owner)")
 	owner := fs.String("import-owner", "", "owner for bare repo names (imports, older records, --repo); default: the owner of this directory's origin remote")
+	agent := fs.String("agent", "", "only PRs written by this agent (the --agent of the runs; \"unspecified\" for runs without one)")
+	prFlag := fs.String("pr", "", "print the timeline of one PR, owner/name#N, instead of the totals")
 	asJSON := fs.Bool("json", false, "print JSON")
 	imp := fs.String("import", "", "backfill the history from the summary JSON files in this directory, then print the stats")
 	if err := fs.Parse(args); err != nil {
@@ -226,8 +209,24 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "oxred stats:", err)
 		return exitCodes["ERROR"]
 	}
-	s := computeStats(recs, sinceT, *repo, *owner)
-	s.History, s.Repo, s.SkippedLines = path, *repo, bad
+	opts := statsOpts{Since: sinceT, Repo: *repo, Owner: *owner, Agent: *agent}
+	if *prFlag != "" {
+		r, n, ok := parsePRRef(*prFlag)
+		if !ok {
+			fmt.Fprintf(stderr, "oxred stats: --pr %q: use owner/name#N\n", *prFlag)
+			return exitCodes["USAGE"]
+		}
+		t := prTimeline(recs, opts, r, n)
+		if *asJSON {
+			b, _ := json.MarshalIndent(t, "", "  ")
+			fmt.Fprintln(stdout, string(b))
+		} else {
+			writeTimeline(stdout, t)
+		}
+		return 0
+	}
+	s := computeStatsOpts(recs, opts)
+	s.History, s.Repo, s.Agent, s.SkippedLines = path, *repo, *agent, bad
 	if *since != "" {
 		s.Since = *since
 	}
@@ -238,6 +237,21 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 		writeStats(stdout, s)
 	}
 	return 0
+}
+
+var prRef = regexp.MustCompile(`^(.+)#(\d+)$`)
+
+// parsePRRef splits owner/name#N.
+func parsePRRef(s string) (repo string, pr int, ok bool) {
+	m := prRef.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(m[2])
+	if err != nil || n <= 0 {
+		return "", 0, false
+	}
+	return m[1], n, true
 }
 
 var summaryName = regexp.MustCompile(`^(.+)-(\d+)\.json$`)

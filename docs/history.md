@@ -15,7 +15,7 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | `v` | record format version (`1`) |
 | `ts` | UTC time the run finished, RFC 3339 |
 | `version` | oxred module version, `devel` for an unversioned build, `import` for backfilled records |
-| `source` | `import` for backfilled records, absent otherwise |
+| `source` | `import` for backfilled records, `outcome` for the records `recheck` appends, absent otherwise |
 | `repo` | the checkout's `origin` remote as `owner/name`; the directory's base name when there is no usable remote |
 | `pr` | the `--pr` number, absent for `--base/--head` runs |
 | `base`, `head`, `merge_base` | commit SHAs |
@@ -26,6 +26,14 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | `line_mutants_tried`, `line_mutants_survived` | the review-only line mutant pass |
 | `findings` | detector name to hit count |
 | `duration_s` | wall time of the run |
+| `repo_dir` | absolute path of the checkout the run used |
+| `args` | the run's argv after the binary name, verbatim, so `recheck` can run it again; records without it cannot be re-run. oxred takes no secret as an argument (a test over the flag set keeps it so) |
+| `trigger` | `manual` (a run someone started) or `recheck` |
+| `prev_head` | on a `recheck` run, the head of the run it follows |
+| `agent` | the `--agent` of the run; absent when not given |
+| `pr_state`, `pr_closed_at` | outcome records only: `merged` or `closed`, and when |
+
+An outcome record (`source: outcome`) is the same record type: `verdict` is the last run's verdict, `head` the head that stayed, and `trigger` is `recheck`. It is not a run and `stats` does not count it as one.
 
 Zero-valued counters are omitted.
 
@@ -37,7 +45,7 @@ For a pull request with several runs (same repo and `pr`, ordered by time), `sta
 
 ## `oxred stats`
 
-See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `by_verdict`, `by_repo`, `by_week` and a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`). Lines that are not valid records are skipped and counted in `skipped_lines`.
+See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `by_verdict`, `by_repo`, `by_week` (with `fixed`), `trend`, a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`), `outcomes`, `attempts` and `by_agent`. Lines that are not valid records are skipped and counted in `skipped_lines`.
 
 ## Repo identity
 

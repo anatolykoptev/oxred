@@ -32,7 +32,7 @@ type histRecord struct {
 	V         int      `json:"v"`
 	TS        string   `json:"ts"`
 	Version   string   `json:"version"`
-	Source    string   `json:"source,omitempty"` // "import" for backfilled records
+	Source    string   `json:"source,omitempty"` // "import" for backfilled records, "outcome" for recheck outcomes
 	Repo      string   `json:"repo"`
 	PR        int      `json:"pr,omitempty"`
 	Base      string   `json:"base,omitempty"`
@@ -53,7 +53,31 @@ type histRecord struct {
 	LineMutantsSurvived int            `json:"line_mutants_survived,omitempty"`
 	Findings            map[string]int `json:"findings,omitempty"` // detector -> hits
 	DurationS           float64        `json:"duration_s"`
+	// RepoDir and Args let `oxred recheck` re-run the same check later: the
+	// absolute checkout path and the run's argv after the binary name, verbatim.
+	// Args holds no secret: oxred has no secret-bearing flag (a test over the
+	// flag set keeps it so). Records written before these fields existed have no
+	// Args and cannot be re-run.
+	RepoDir string   `json:"repo_dir,omitempty"`
+	Args    []string `json:"args,omitempty"`
+	// Trigger is "manual" for a run someone started and "recheck" for one
+	// `oxred recheck` started; PrevHead is the head of the run it follows.
+	Trigger  string `json:"trigger,omitempty"`
+	PrevHead string `json:"prev_head,omitempty"`
+	// Agent names who wrote the PR (--agent); free text, empty when not given.
+	Agent string `json:"agent,omitempty"`
+	// PRState ("merged" or "closed") and PRClosedAt are set on the records with
+	// Source "outcome", which `recheck` appends when a flagged PR ended with no
+	// new head. Verdict is then the last run's verdict.
+	PRState    string `json:"pr_state,omitempty"`
+	PRClosedAt string `json:"pr_closed_at,omitempty"`
 }
+
+const (
+	sourceOutcome  = "outcome"
+	triggerManual  = "manual"
+	triggerRecheck = "recheck"
+)
 
 // recordOf turns a finished report into a history record (repo, pr and ts are
 // the caller's).
@@ -203,6 +227,11 @@ func recordRun(stderr io.Writer, flagPath string, o *options, rep *report) {
 		h.TS = time.Now().UTC().Format(time.RFC3339Nano)
 		h.Version = oxredVersion()
 		h.PR = o.pr
+		h.RepoDir, h.Args, h.Agent, h.PrevHead = o.repo, o.args, o.agent, o.prevHead
+		h.Trigger = triggerManual
+		if o.trigger != "" {
+			h.Trigger = o.trigger
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		h.Repo = repoName(ctx, o.repo)
 		cancel()
