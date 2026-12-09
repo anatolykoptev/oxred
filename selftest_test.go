@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -157,6 +158,43 @@ func TestGoBuildFailureDetail(t *testing.T) {
 				t.Errorf("head msg lacks the compiler output: %q", h.Msg)
 			}
 		}
+	}
+}
+
+// Mutation: passing "" as runDir at the parseGoEvents call in goAdapter.run makes this fail by assertion.
+func TestGoBuildFailureDetailStripsRunDir(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\n/* */\nimport \"C\"\n\nfunc Value() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\n/*\n#cgo LDFLAGS: ${SRCDIR}/missing.o\n*/\nimport \"C\"\n\nfunc Value() int { return 2 }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestValue(t *testing.T) {\n\tif Value() != 2 {\n\t\tt.Fatal(\"value\")\n\t}\n}\n",
+	})
+	r := f.run("--no-p2p", "--keep")
+	if r.RunDir == "" {
+		t.Fatal("--keep reported no run dir")
+	}
+	t.Cleanup(func() { _ = removeRunDir(r.RunDir) })
+	expect(t, r, "HEAD_FAILS", map[string]string{"TestValue": vHeadFails})
+	want := "/usr/bin/ld: cannot find wt/missing.o: No such file or directory"
+	if runtime.GOOS == "darwin" {
+		want = "clang: error: no such file or directory: 'wt/missing.o'"
+	}
+	found := false
+	for _, tr := range r.Tests {
+		for _, h := range tr.Head {
+			if strings.Contains(h.Msg, r.RunDir) {
+				t.Errorf("head msg contains the run dir: %q", h.Msg)
+			}
+			for _, line := range strings.Split(h.Msg, "\n") {
+				if line == want {
+					found = true
+				}
+			}
+		}
+	}
+	if !found {
+		t.Errorf("head msg lacks the exact run-relative linker line %q", want)
 	}
 }
 
