@@ -235,22 +235,24 @@ func vitestEnvReason(rc *runCtx, unit, msg string) string {
 	} else {
 		return ""
 	}
-	// A relative or absolute tsconfig `extends`, and an alias-style target
-	// ($app/tsconfig) with no package to look for, have no positive
-	// resolution evidence: linking dependencies cannot be shown to repair
-	// them, so they stay HEAD_FAILS.
+	// A relative or absolute tsconfig `extends` has no positive resolution
+	// evidence (linking cannot repair a path the code got wrong): HEAD_FAILS.
+	// An alias-style target ($app/tsconfig) names no package: it is
+	// INCONCLUSIVE only on the gross gap below, HEAD_FAILS otherwise.
 	pkg := jsPackageName(spec)
-	if pkg == "" {
+	alias := tsconfig && pkg == "" && (strings.ContainsAny(spec[:1], "$~#") || strings.HasPrefix(spec, "@/"))
+	if pkg == "" && !alias {
 		return ""
 	}
-	// resolves: the module's package dir, or the FULL tsconfig target (with
-	// the extensions tsconfig resolution tries), exists under nm.
+	// resolves: the module's package dir, or the FULL tsconfig target as a
+	// regular file (with the extensions tsconfig resolution tries), exists
+	// under nm.
 	resolves := func(nm string) bool {
 		if !tsconfig {
 			return dirExists(filepath.Join(nm, filepath.FromSlash(pkg)))
 		}
 		for _, c := range []string{spec, spec + ".json", spec + "/tsconfig.json"} {
-			if fileExists(filepath.Join(nm, filepath.FromSlash(c))) {
+			if regularFile(filepath.Join(nm, filepath.FromSlash(c))) {
 				return true
 			}
 		}
@@ -261,17 +263,26 @@ func vitestEnvReason(rc *runCtx, unit, msg string) string {
 		if !fileExists(filepath.Join(rc.wt, d, "package.json")) {
 			continue
 		}
-		if resolves(filepath.Join(rc.wt, d, "node_modules")) {
+		cloneNM, callerNM := filepath.Join(rc.wt, d, "node_modules"), filepath.Join(rc.repo, d, "node_modules")
+		if alias {
+			// no package to look for: the evidence is the gross gap, the
+			// caller has node_modules here and the clone has none (not
+			// linked, not present)
+			if dirExists(callerNM) && !dirExists(cloneNM) {
+				gaps = append(gaps, d)
+			}
+			continue
+		}
+		if resolves(cloneNM) {
 			return "" // resolves in the clone: not an environment gap
 		}
-		if resolves(filepath.Join(rc.repo, d, "node_modules")) && !rc.linksNodeModules(d) {
-			gaps = append(gaps, d)
+		if resolves(callerNM) {
+			gaps = append(gaps, d) // kept even when --link names it: the hint decides how to say it
 		}
 	}
 	if len(gaps) == 0 {
 		// the caller's checkout does not resolve it either (mistyped or
-		// undeclared), or the --link already given is the one that was
-		// needed: the code's own defect or a link no hint can improve
+		// undeclared), or an alias with no gross gap: the code's own defect
 		return ""
 	}
 	what := fmt.Sprintf("package %q", pkg)
@@ -280,10 +291,20 @@ func vitestEnvReason(rc *runCtx, unit, msg string) string {
 	}
 	var links []string
 	for _, d := range gaps {
-		links = append(links, "--link "+nodeModulesName(d)+"[=SRC]")
+		name := nodeModulesName(d)
+		if rc.linksNodeModules(d) {
+			// the caller linked it already: the gap is in that link's source
+			links = append(links, "replace the source of your --link "+name+" (it lacks this)")
+			continue
+		}
+		links = append(links, "pass --link "+name+"[=SRC]")
 	}
-	return fmt.Sprintf("vitest at head cannot resolve %s in the clone (an environment failure, not a test failure): it resolves in the caller's checkout under %s but the clone lacks it: pass %s",
-		what, strings.Join(gaps, ", "), strings.Join(links, " "))
+	why := "it resolves in the caller's checkout under %s but the clone lacks it"
+	if alias {
+		why = "the clone has no node_modules under %s while the caller's checkout does"
+	}
+	return fmt.Sprintf("vitest at head cannot resolve %s in the clone (an environment failure, not a test failure): "+why+": %s",
+		what, strings.Join(gaps, ", "), strings.Join(links, "; "))
 }
 
 // nodeModulesName is the --link name of dir d's node_modules.
@@ -303,6 +324,12 @@ func (rc *runCtx) linksNodeModules(d string) bool {
 		}
 	}
 	return false
+}
+
+// regularFile: a regular file (a directory of the same name is no config).
+func regularFile(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 func dirExists(p string) bool {
