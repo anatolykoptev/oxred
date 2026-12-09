@@ -33,11 +33,14 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--no-line-mutants` | skip the review-only line mutant pass of the changed Go production lines |
 | `--loopback-port N` | under the sandbox, let test code reach this loopback port even though something on the host listens there (repeatable, comma list). By default loopback ports without a host listener are open so tests can use their own servers |
 | `--no-sandbox` | run test code without `sandbox-exec` on macOS (the JSON records `sandbox: off`) |
+| `--history PATH` | append a one-line record of this run to PATH (see [Run history](history.md)); default `OXRED_HISTORY`, else the OS state directory |
+| `--no-history` | do not record this run |
 | `--keep` | keep the run directory (clone, outputs, private HOME) and print it as `run_dir` for debugging |
 
 ## Environment
 
 - `OXRED_LOCK` — lock file path. By default the lock lives under the user cache directory.
+- `OXRED_HISTORY` — history file path (below `--history`, above the default `$XDG_STATE_HOME/oxred/history.jsonl`; on macOS without `XDG_STATE_HOME`, `~/Library/Application Support/oxred/history.jsonl`; elsewhere `~/.local/state/oxred/history.jsonl`).
 - `OXRED_LOCK_WAIT` — how long to wait for another oxred run, as a Go duration. Default `30m`.
 
 Resolving a pull request by hand:
@@ -47,3 +50,11 @@ gh pr view N --json baseRefOid,headRefOid          # BASE = baseRefOid, HEAD = h
 git fetch origin <baseRefOid> <headRefOid>         # oxred also fetches a missing commit itself
 git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
 ```
+
+## `oxred stats`
+
+```
+oxred stats [--history PATH] [--since DATE] [--repo R] [--json] [--import DIR] [--import-owner OWNER]
+```
+
+Reads the [run history](history.md) and prints runs per verdict, per repo and per ISO week, how many runs flagged a problem, and how many pull requests went from a flagged verdict to `RED` in a later run. `--since` takes `YYYY-MM-DD` or RFC 3339; `--repo` takes `owner/name` (a bare name takes `--import-owner`); `--json` prints the same numbers as JSON. `--import DIR` first backfills the history from the summary files in DIR (what `--json FILE` wrote), skipping runs already recorded; `--import-owner OWNER` is the owner given to bare repo names (default: the owner of the current directory's `origin`). See [Run history](history.md#repo-identity).
