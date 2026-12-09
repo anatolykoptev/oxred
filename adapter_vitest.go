@@ -174,3 +174,101 @@ func (v vitestAdapter) run(ctx context.Context, rc *runCtx, units []string, _ []
 	}
 	return res, nil
 }
+
+// jsModuleMiss and jsTsconfigMiss: the collection errors vitest/vite print when
+// a dependency or a tsconfig it extends cannot be resolved. Captures are
+// strict, so a reason built from them quotes the package name only.
+var (
+	jsModuleMiss   = regexp.MustCompile(`(?:Failed to resolve import|Cannot find (?:module|package)) ['"]([@A-Za-z0-9._/$~#:-]+)['"]`)
+	jsTsconfigMiss = regexp.MustCompile(`Tsconfig not found`)
+)
+
+// jsPackageName is the npm package a bare import specifier names ("" for a
+// relative, absolute, alias ($lib, ~/, #x, @/x) or builtin specifier: those
+// are project paths or runtime features, never a missing dependency).
+func jsPackageName(spec string) string {
+	if spec == "" || strings.ContainsAny(spec[:1], "./$~#") || strings.HasPrefix(spec, "@/") || strings.Contains(spec, ":") {
+		return ""
+	}
+	parts := strings.Split(spec, "/")
+	if strings.HasPrefix(spec, "@") {
+		if len(parts) < 2 {
+			return ""
+		}
+		return parts[0] + "/" + parts[1]
+	}
+	return parts[0]
+}
+
+// vitestEnvReason decides whether a vitest collection error of unit msg is an
+// environment failure: a dependency (or the tsconfig of one) that cannot be
+// resolved because the clone lacks the node_modules of the test's package. It
+// returns the fixed reason (package name and --link hint only, never runner
+// output), or "" when the failure is the code's own (a relative import, an
+// alias, a package that is installed, a tsconfig error with every
+// node_modules present).
+// Mutation: make this return "" and TestVitestMissingDepsInconclusive and
+// TestVitestWorkspacePackageLink fail by assertion (HEAD_FAILS).
+func vitestEnvReason(rc *runCtx, unit, msg string) string {
+	// chain: the dirs from the test file's own up to the repo root; each with
+	// a package.json in the clone is a package that resolves from its own
+	// node_modules (pnpm workspaces keep one per package).
+	var chain []string
+	for d := filepath.Dir(unit); ; d = filepath.Dir(d) {
+		chain = append(chain, d)
+		if d == "." || d == "/" {
+			break
+		}
+	}
+	pkg, tsconfig := "", false
+	if m := jsModuleMiss.FindStringSubmatch(msg); m != nil {
+		if pkg = jsPackageName(m[1]); pkg == "" {
+			return ""
+		}
+	} else if jsTsconfigMiss.MatchString(msg) {
+		tsconfig = true
+	} else {
+		return ""
+	}
+	var missing []string // package dirs whose node_modules the clone lacks
+	for _, d := range chain {
+		if !fileExists(filepath.Join(rc.wt, d, "package.json")) {
+			continue
+		}
+		if !dirExists(filepath.Join(rc.wt, d, "node_modules")) {
+			missing = append(missing, d)
+		}
+		if pkg != "" && dirExists(filepath.Join(rc.wt, d, "node_modules", filepath.FromSlash(pkg))) {
+			return "" // installed in the clone: not an environment gap
+		}
+	}
+	if tsconfig && len(missing) == 0 {
+		return ""
+	}
+	what := "a tsconfig it extends"
+	if pkg != "" {
+		what = fmt.Sprintf("package %q", pkg)
+	}
+	hint := "install the dependencies and pass --link node_modules[=SRC]"
+	if len(missing) > 0 {
+		var links []string
+		for _, d := range missing {
+			name := "node_modules"
+			if d != "." {
+				name = d + "/node_modules"
+			}
+			src := ""
+			if dirExists(filepath.Join(rc.repo, d, "node_modules")) {
+				src = "[=SRC]"
+			}
+			links = append(links, "--link "+name+src)
+		}
+		hint = "the clone has no node_modules for " + strings.Join(missing, ", ") + ": pass " + strings.Join(links, " ")
+	}
+	return fmt.Sprintf("vitest at head cannot resolve %s in the clone (an environment failure, not a test failure): %s", what, hint)
+}
+
+func dirExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}

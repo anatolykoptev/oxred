@@ -588,8 +588,17 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 					}
 				}
 			}
+			envReason := ""
 			if mod != "" {
-				tg.tr.Verdict, tg.tr.Reason = vInconclusive, pytestImportReason(mod, r.rc.python())
+				envReason = pytestImportReason(mod, r.rc.python())
+			} else if tg.ad.name() == "vitest" {
+				// Mutation: see vitestEnvReason.
+				if envReason = vitestEnvReason(r.rc, tg.unit, a.Msg); envReason == "" {
+					envReason = vitestEnvReason(r.rc, tg.unit, b.Msg)
+				}
+			}
+			if envReason != "" {
+				tg.tr.Verdict, tg.tr.Reason = vInconclusive, envReason
 			} else {
 				tg.tr.Verdict, tg.tr.Reason = vHeadFails, "build/collection/setup error at head"
 			}
