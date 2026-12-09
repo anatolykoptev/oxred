@@ -271,9 +271,15 @@ func writeHuman(out io.Writer, r *report) {
 			ex = " [exempt]"
 		}
 		fmt.Fprintf(w, "  %-16s %s (%s)%s: %s\n", t.Verdict, t.ID, t.Kind, ex, t.Reason)
-		for _, h := range t.Head {
+		for i, h := range t.Head {
 			if h.O == oError {
-				showErr("head", h.Msg)
+				// two head runs are two diagnostics: a repeat must name the
+				// run it repeats, so each gets its own label
+				label := "head"
+				if len(t.Head) > 1 {
+					label = fmt.Sprintf("head run %d", i+1)
+				}
+				showErr(label, h.Msg)
 			}
 		}
 		for _, b := range t.Base {

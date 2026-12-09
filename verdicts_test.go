@@ -802,3 +802,27 @@ func TestCToolchainEnv(t *testing.T) {
 		t.Errorf("SDKROOT not resolved: %s", env)
 	}
 }
+
+// Two head runs with different errors A and B, then a later test repeating A:
+// "same as head" would name two diagnostics. Each head run has its own label.
+// Mutation: label both runs "head" again and this fails by assertion.
+func TestWriteHumanHeadRunsHaveOwnLabels(t *testing.T) {
+	var buf bytes.Buffer
+	writeHuman(&buf, &report{Verdict: "HEAD_FAILS", Tests: []*testReport{
+		{ID: "pkg::TestOne", Kind: "new", Verdict: vHeadFails, Reason: "r",
+			Head: []tres{{O: oError, Msg: "error A"}, {O: oError, Msg: "error B"}}},
+		{ID: "pkg::TestTwo", Kind: "new", Verdict: vHeadFails, Reason: "r",
+			Head: []tres{{O: oError, Msg: "error A"}, {O: oError, Msg: "error B"}}},
+	}})
+	out := buf.String()
+	for _, want := range []string{
+		"\n    head run 1:\n    error A\n",
+		"\n    head run 2:\n    error B\n",
+		"\n    head run 1: same as head run 1 of pkg::TestOne\n",
+		"\n    head run 2: same as head run 2 of pkg::TestOne\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in: %s", want, out)
+		}
+	}
+}
