@@ -27,6 +27,10 @@ import (
 
 const defaultRecheckMax = 3
 
+// recheckPRTimeout bounds the GitHub and checkout lookups of ONE PR, so a slow
+// PR cannot expire the deadline of the PRs after it.
+const recheckPRTimeout = 2 * time.Minute
+
 // recheckEnv is what recheck reaches outside the process through, so a test
 // can fake GitHub, the re-run and the checkout's identity.
 type recheckEnv struct {
@@ -73,9 +77,12 @@ type recheckItem struct {
 }
 
 type recheckOut struct {
-	History string        `json:"history"`
-	DryRun  bool          `json:"dry_run"`
-	Items   []recheckItem `json:"items"`
+	History string `json:"history"`
+	DryRun  bool   `json:"dry_run"`
+	// LookupFailed counts the PRs whose lookup failed (gh error, timeout): they
+	// were not rechecked in this call.
+	LookupFailed int           `json:"lookup_failed"`
+	Items        []recheckItem `json:"items"`
 }
 
 type ghPR struct {
@@ -131,9 +138,10 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 		fmt.Fprintln(stderr, "oxred recheck:", err)
 		return exitCodes["ERROR"]
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	if _, err := env.gh(ctx, "--version"); err != nil {
+	vctx, vcancel := context.WithTimeout(context.Background(), recheckPRTimeout)
+	_, verr := env.gh(vctx, "--version")
+	vcancel()
+	if err := verr; err != nil {
 		fmt.Fprintf(stderr, "oxred recheck: gh is not usable: %v (install gh and authenticate it)\n", err)
 		return exitCodes["GH_UNAVAILABLE"]
 	}
@@ -143,7 +151,17 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 	for k := range groups {
 		keys = append(keys, k)
 	}
+	// PRs whose last re-run attempt is oldest (or that were never re-run) go
+	// first, so a PR whose replay keeps failing cannot take every --max slot
+	// call after call and starve the PRs behind it.
+	attempted := map[prKey]time.Time{}
+	for k, g := range groups {
+		attempted[k] = lastRecheckAttempt(g)
+	}
 	sort.Slice(keys, func(i, j int) bool {
+		if ai, aj := attempted[keys[i]], attempted[keys[j]]; !ai.Equal(aj) {
+			return ai.Before(aj)
+		}
 		if keys[i].repo != keys[j].repo {
 			return keys[i].repo < keys[j].repo
 		}
@@ -157,7 +175,12 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 			continue
 		}
 		last := g.runs[li]
-		it := planRecheck(ctx, env, g, last)
+		pctx, pcancel := context.WithTimeout(context.Background(), recheckPRTimeout)
+		it := planRecheck(pctx, env, g, last)
+		pcancel()
+		if strings.HasPrefix(it.Reason, "gh:") {
+			out.LookupFailed++
+		}
 		if strings.HasPrefix(it.Reason, "gh:") && ghUnauthenticated(it.Reason) {
 			fmt.Fprintf(stderr, "oxred recheck: gh is not authenticated: %s\n", it.Reason)
 			return exitCodes["GH_UNAVAILABLE"]
@@ -191,6 +214,9 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 		}
 		out.Items = append(out.Items, it)
 	}
+	if out.LookupFailed > 0 {
+		fmt.Fprintf(stderr, "oxred recheck: warning: %d PR(s) could not be looked up and were not rechecked\n", out.LookupFailed)
+	}
 	if *asJSON {
 		b, _ := json.MarshalIndent(out, "", "  ")
 		fmt.Fprintln(stdout, string(b))
@@ -198,6 +224,20 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 		writeRecheck(stdout, out)
 	}
 	return 0
+}
+
+// lastRecheckAttempt is the newest record recheck wrote for the PR (a re-run
+// or a lookup), zero when it never touched it.
+func lastRecheckAttempt(g *prGroup) time.Time {
+	var t time.Time
+	for _, rs := range [][]timedRec{g.runs, g.states} {
+		for _, r := range rs {
+			if r.Trigger == triggerRecheck && r.at.After(t) {
+				t = r.at
+			}
+		}
+	}
+	return t
 }
 
 func ghUnauthenticated(msg string) bool {
@@ -231,6 +271,14 @@ func planRecheck(ctx context.Context, env recheckEnv, g *prGroup, last timedRec)
 		return it
 	}
 	it.PRState, it.NewHead, it.base = strings.ToLower(v.State), v.HeadRefOid, v.BaseRefOid
+	// the end time belongs to the observation whatever the replay decision is:
+	// a PR that closes on a new head must not lose when it ended
+	switch v.State {
+	case "MERGED":
+		it.closedAt = v.MergedAt
+	case "CLOSED":
+		it.closedAt = v.ClosedAt
+	}
 	switch {
 	case v.HeadRefOid != "" && v.HeadRefOid != last.Head:
 		if v.BaseRefOid == "" {
@@ -243,10 +291,6 @@ func planRecheck(ctx context.Context, env recheckEnv, g *prGroup, last timedRec)
 	case v.State == "MERGED" || v.State == "CLOSED":
 		it.NewHead = ""
 		it.Action, it.Reason = "outcome", "PR "+it.PRState+" with no new head"
-		it.closedAt = v.ClosedAt
-		if v.State == "MERGED" {
-			it.closedAt = v.MergedAt
-		}
 	default:
 		it.PRState, it.Reason = "", "unknown PR state "+v.State
 	}
@@ -267,8 +311,8 @@ func stateRecord(now time.Time, source string, last timedRec, it recheckItem) hi
 }
 
 // appendStateIfChanged appends the observation unless the PR's newest state
-// record already says the same (head and state): a repeat lookup writes
-// nothing, while a reopened PR or a new push is a change and is recorded. The
+// record already says the same (source, head and state): a repeat lookup writes
+// nothing, an outcome after an observation of the same head is still written, while a reopened PR or a new push is a change and is recorded. The
 // check and the append are one step under the history lock.
 func appendStateIfChanged(path string, h histRecord) (bool, error) {
 	added := false
@@ -282,7 +326,7 @@ func appendStateIfChanged(path string, h histRecord) (bool, error) {
 			if !isStateSource(e.Source) || e.PR != h.PR || canonRepo(e.Repo, "") != canonRepo(h.Repo, "") {
 				continue
 			}
-			if e.Head == h.Head && e.PRState == h.PRState {
+			if e.Head == h.Head && e.PRState == h.PRState && e.Source == h.Source {
 				return nil
 			}
 			break

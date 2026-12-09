@@ -21,6 +21,7 @@ const (
 	outStillFlagged = "still flagged after fix push"
 	outMerged       = "merged as flagged"
 	outClosed       = "closed"
+	outPending      = "new head, rerun pending"
 	outOpen         = "open, no new push"
 	outNotFollowed  = "not followed"
 	outNotFlagged   = "not flagged"
@@ -34,6 +35,7 @@ type outcomeStats struct {
 	StillFlagged     int      `json:"still_flagged_after_fix_push"`
 	Merged           int      `json:"merged_as_flagged"`
 	Closed           int      `json:"closed"`
+	Pending          int      `json:"new_head_rerun_pending"`
 	Open             int      `json:"open_no_new_push"`
 	NotFollowed      int      `json:"not_followed"`
 	MedianFixSeconds *float64 `json:"median_fix_seconds,omitempty"`
@@ -206,11 +208,13 @@ func attemptNumbers(runs []timedRec) []int {
 
 // fixedRun returns the index of the run that fixed the PR and the index of
 // the first flagged run (-1 when none). Only conclusive runs count. A run is
-// the fix when it is clean and the conclusive run before it was flagged on a
-// different head: a repeat on the same head is not a fix push, and an ERROR in
-// between is neither a finding nor a fix.
+// the fix when it is clean on a head other than the unresolved flagged one: a
+// clean repeat on the flagged head is not a fix push, and it does not clear
+// the finding either (a flaky pass must not hide the flag from a later clean
+// head), and an ERROR in between is neither a finding nor a fix.
 func fixedRun(g *prGroup) (fix, firstFlag int, ok bool) {
-	firstFlag, prev := -1, -1
+	firstFlag = -1
+	flaggedHead := "" // head of the newest flagged run, until a fix push clears it
 	for i, r := range g.runs {
 		if !conclusive(r.Verdict) {
 			continue
@@ -219,10 +223,10 @@ func fixedRun(g *prGroup) (fix, firstFlag int, ok bool) {
 			if firstFlag < 0 {
 				firstFlag = i
 			}
-		} else if prev >= 0 && flagsProblem(g.runs[prev].Verdict) && headKey(g.runs[prev].histRecord) != headKey(r.histRecord) {
+			flaggedHead = headKey(r.histRecord)
+		} else if flaggedHead != "" && headKey(r.histRecord) != flaggedHead {
 			return i, firstFlag, true
 		}
-		prev = i
 	}
 	return 0, firstFlag, false
 }
@@ -239,7 +243,9 @@ func latestState(g *prGroup) *timedRec {
 // classifyOutcome returns the outcome row of a PR, or "" when it was never
 // flagged. "open, no new push" is an observed open PR; a PR recheck never
 // observed, or that stored no args, is "not followed". The newest observation
-// wins, so a reopened PR is open again.
+// wins, so a reopened PR is open again. An observation of a head no
+// conclusive run has judged (recheck saw the push but has not re-run yet, e.g.
+// deferred by --max) says nothing about that head: "new head, rerun pending".
 func classifyOutcome(g *prGroup) string {
 	_, firstFlag, fixed := fixedRun(g)
 	if firstFlag < 0 {
@@ -249,6 +255,9 @@ func classifyOutcome(g *prGroup) string {
 		return outFixed
 	}
 	st := latestState(g)
+	if st != nil && st.Head != "" && !judgedHead(g, st.Head) {
+		return outPending
+	}
 	if st != nil {
 		switch st.PRState {
 		case prMerged:
@@ -270,6 +279,16 @@ func classifyOutcome(g *prGroup) string {
 		return outNotFollowed
 	}
 	return outOpen
+}
+
+// judgedHead: a conclusive run was made on this head.
+func judgedHead(g *prGroup, head string) bool {
+	for _, r := range g.runs {
+		if conclusive(r.Verdict) && r.Head == head {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -367,6 +386,8 @@ func followPRs(s *statsOut, groups map[prKey]*prGroup) {
 			s.Outcomes.Merged++
 		case outClosed:
 			s.Outcomes.Closed++
+		case outPending:
+			s.Outcomes.Pending++
 		case outOpen:
 			s.Outcomes.Open++
 		case outNotFollowed:
@@ -415,7 +436,7 @@ func writeOutcomes(tw *tabwriter.Writer, s statsOut) {
 		name string
 		n    int
 	}{{outFixed, s.Outcomes.Fixed}, {outStillFlagged, s.Outcomes.StillFlagged}, {outMerged, s.Outcomes.Merged},
-		{outClosed, s.Outcomes.Closed}, {outOpen, s.Outcomes.Open}, {outNotFollowed, s.Outcomes.NotFollowed}} {
+		{outClosed, s.Outcomes.Closed}, {outPending, s.Outcomes.Pending}, {outOpen, s.Outcomes.Open}, {outNotFollowed, s.Outcomes.NotFollowed}} {
 		fmt.Fprintf(tw, "%s\t%d\n", r.name, r.n)
 	}
 	if m := s.Outcomes.MedianFixSeconds; m != nil {

@@ -400,3 +400,91 @@ func TestRecheckGhMissingOrUnauthenticated(t *testing.T) {
 		t.Error("a missing gh is a tool outcome, not a finding")
 	}
 }
+
+// A PR that closes on a new head keeps its close time in the observation, and
+// an outcome after an observation of the same head and state is still written.
+func TestRecheckClosedOnNewHeadKeepsTheCloseTime(t *testing.T) {
+	h := recheckHistory(t, flaggedWithArgs("acme/widget", 5, "old1"))
+	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("MERGED", "new2", "2026-12-04T09:00:00Z", "2026-12-04T09:00:00Z")}}
+	rr := &fakeRerun{}
+	recheck(t, gh, rr, h)
+	st := stateRecs(t, h)
+	if len(rr.args) != 1 || len(st) != 1 || st[0].Head != "new2" || st[0].PRState != prMerged || st[0].PRClosedAt != "2026-12-04T09:00:00Z" {
+		t.Fatalf("reruns=%d states=%+v", len(rr.args), st)
+	}
+	outcome := stateRecord(recheckNow, sourceOutcome, timedRec{histRecord: flaggedWithArgs("acme/widget", 5, "old1")}, recheckItem{NewHead: "new2", PRState: prMerged, closedAt: "2026-12-04T09:00:00Z"})
+	if added, err := appendStateIfChanged(h, outcome); err != nil || !added {
+		t.Errorf("an outcome after an observation of the same head and state must be recorded: added=%v err=%v", added, err)
+	}
+	if added, _ := appendStateIfChanged(h, outcome); added {
+		t.Error("the same outcome twice must write once")
+	}
+}
+
+// A new head the --max budget deferred is reported as pending, not as an
+// outcome of the old head.
+func TestRecheckDeferredHeadReadsPending(t *testing.T) {
+	h := recheckHistory(t, flaggedWithArgs("acme/widget", 1, "old"), flaggedWithArgs("acme/widget", 2, "old"))
+	gh := &fakeGH{prs: map[string]string{
+		"acme/widget#1": ghJSON("OPEN", "new", "", ""),
+		"acme/widget#2": ghJSON("MERGED", "new", "2026-12-04T09:00:00Z", "2026-12-04T09:00:00Z"),
+	}}
+	recheck(t, gh, &fakeRerun{}, h, "--max", "1")
+	recs, _, _ := readHistory(h)
+	if s := computeStats(recs, time.Time{}, "", ""); s.Outcomes.Pending != 2 || s.Outcomes.Merged != 0 || s.Outcomes.Open != 0 {
+		t.Errorf("outcomes = %+v, want both PRs pending a re-run", s.Outcomes)
+	}
+}
+
+// Each PR gets its own lookup deadline, a failed lookup is counted and does
+// not stop the PRs after it.
+func TestRecheckPerPRDeadlineAndLookupFailureCount(t *testing.T) {
+	h := recheckHistory(t, flaggedWithArgs("acme/widget", 1, "old"), flaggedWithArgs("acme/widget", 2, "old"), flaggedWithArgs("acme/widget", 3, "old"))
+	gh := &fakeGH{prs: map[string]string{
+		"acme/widget#2": ghJSON("OPEN", "old", "", ""),
+		"acme/widget#3": ghJSON("OPEN", "old", "", ""),
+	}} // #1 has no answer: a lookup failure
+	var deadlines []time.Time
+	env := recheckEnvOf(gh, &fakeRerun{})
+	env.gh = func(ctx context.Context, args ...string) ([]byte, error) {
+		if len(args) > 1 && args[0] == "pr" {
+			d, ok := ctx.Deadline()
+			if !ok {
+				t.Error("a PR lookup must run under a deadline")
+			}
+			deadlines = append(deadlines, d)
+		}
+		return gh.run(ctx, args...)
+	}
+	var out, errb bytes.Buffer
+	if code := recheckRun([]string{"--history", h, "--json"}, &out, &errb, env); code != 0 {
+		t.Fatalf("code %d: %s", code, errb.String())
+	}
+	var res recheckOut
+	if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(deadlines) != 3 || !deadlines[1].After(deadlines[0]) || !deadlines[2].After(deadlines[1]) {
+		t.Errorf("each PR needs its own deadline, got %v", deadlines)
+	}
+	if res.LookupFailed != 1 || len(res.Items) != 3 || !strings.Contains(errb.String(), "1 PR(s) could not be looked up") {
+		t.Errorf("lookup_failed=%d items=%d stderr=%q", res.LookupFailed, len(res.Items), errb.String())
+	}
+}
+
+// A PR whose re-run already ran (and failed) goes behind the PRs that never
+// had a turn, so it cannot hold the --max slot forever.
+func TestRecheckRotatesPastAFailedReplay(t *testing.T) {
+	failed := mk("acme/widget", 1, "old", "ERROR", "2026-12-02T10:00:00Z", "devin", "--repo", "/work/x", "--pr", "1")
+	failed.Cwd, failed.Trigger = "/orch", triggerRecheck
+	h := recheckHistory(t, flaggedWithArgs("acme/widget", 1, "old"), flaggedWithArgs("acme/widget", 2, "old"), failed)
+	gh := &fakeGH{prs: map[string]string{
+		"acme/widget#1": ghJSON("OPEN", "new", "", ""),
+		"acme/widget#2": ghJSON("OPEN", "new", "", ""),
+	}}
+	rr := &fakeRerun{}
+	recheck(t, gh, rr, h, "--max", "1")
+	if len(rr.metas) != 1 || rr.metas[0].pr != 2 {
+		t.Errorf("the PR with no earlier attempt must go first, metas=%+v", rr.metas)
+	}
+}

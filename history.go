@@ -239,6 +239,8 @@ func recordRun(stderr io.Writer, flagPath string, o *options, rep *report) {
 		}
 		if o.recordRepo != "" { // a re-run records the identity recheck planned it under
 			h.Repo, h.PR = o.recordRepo, o.recordPR
+		} else if o.prRepo != "" { // the repo gh resolved the PR against, not the checkout's origin
+			h.Repo = canonRepo(o.prRepo, "")
 		} else {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			h.Repo = repoName(ctx, o.repo)

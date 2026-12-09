@@ -27,16 +27,16 @@ const (
 	argPath
 	// argLink: NAME[=SRC], SRC resolved against the cwd.
 	argLink
-	// argInterp: a command name or a path; resolved against the cwd when it has
-	// a directory part.
-	argInterp
 )
 
 var runFlagClass = map[string]argClass{
 	"repo": argReplaced, "pr": argReplaced, "base": argReplaced, "head": argReplaced,
 	"json": argReplaced, "history": argReplaced, "no-history": argReplaced,
 	"prod": argVerbatim, "link": argLink, "holdout": argPath, "exempt": argVerbatim,
-	"vitest-arg": argVerbatim, "python": argInterp, "go-tags": argVerbatim,
+	// --python stays verbatim: oxred resolves a relative interpreter inside the
+	// clone (where it rewrites editable installs), so rebasing it onto the
+	// caller's cwd would run the tests against the caller's virtualenv.
+	"vitest-arg": argVerbatim, "python": argVerbatim, "go-tags": argVerbatim,
 	"js-root": argVerbatim, "timeout": argVerbatim, "max-mutants": argVerbatim,
 	"fail-on": argVerbatim, "no-p2p": argVerbatim, "no-coverage": argVerbatim,
 	"no-line-mutants": argVerbatim, "loopback-port": argVerbatim, "no-sandbox": argVerbatim,
@@ -57,10 +57,6 @@ func resolveArg(c argClass, cwd, v string) string {
 	case argLink:
 		if name, src, ok := strings.Cut(v, "="); ok {
 			return name + "=" + absAgainst(cwd, src)
-		}
-	case argInterp:
-		if strings.Contains(v, "/") {
-			return absAgainst(cwd, v)
 		}
 	}
 	return v

@@ -308,6 +308,9 @@ func importSummaries(dir, path, owner string) (added, skipped, dup int, err erro
 		}
 		seen := map[string]bool{}
 		for _, h := range existing {
+			if isStateSource(h.Source) {
+				continue // a GitHub observation is no run: it must not hide a real summary
+			}
 			seen[importKey(h, owner)] = true
 		}
 		for _, it := range items {

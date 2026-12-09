@@ -4,7 +4,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -332,5 +334,55 @@ func TestReadHistoryCountsBadTimestamp(t *testing.T) {
 	os.WriteFile(h, []byte(`{"v":1,"ts":"yesterday","repo":"o/a","verdict":"RED"}`+"\n"+`{"v":1,"ts":"2026-12-01T09:00:00Z","repo":"o/a","verdict":"RED"}`+"\n"), 0o600)
 	if recs, bad, _ := readHistory(h); len(recs) != 1 || bad != 1 {
 		t.Fatalf("records=%d bad=%d", len(recs), bad)
+	}
+}
+
+// A GitHub observation of a head is not a run: a real summary for that head is
+// still imported.
+func TestImportIgnoresObservationsWhenDeduping(t *testing.T) {
+	dir, h := t.TempDir(), filepath.Join(t.TempDir(), "h.jsonl")
+	writeSummary(t, dir, "my-repo-12.json", "NOT_RED", "aaa", time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	obs := rec("my-repo", 12, "aaa", "NOT_RED", "2026-12-01T08:00:00Z")
+	obs.Source, obs.PRState = sourceObserved, prOpen
+	if err := appendHistory(h, obs); err != nil {
+		t.Fatal(err)
+	}
+	if added, _, dup, err := importSummaries(dir, h, ""); err != nil || added != 1 || dup != 0 {
+		t.Errorf("added=%d dup=%d err=%v, want the summary imported", added, dup, err)
+	}
+}
+
+func TestPRRepoFromURL(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://github.com/Acme/Widget/pull/5":   "acme/widget",
+		"https://ghe.example.invalid/o/n/pull/12": "o/n",
+		"": "",
+		"https://github.com/acme/widget/issues/5": "",
+		"https://github.com/acme/widget/pull":     "",
+	} {
+		if got := prRepoFromURL(in); got != want {
+			t.Errorf("prRepoFromURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// --pr resolves against whatever repo gh picks (an upstream, not the fork the
+// checkout's origin names); the history records the PR under that repo.
+func TestPRRunIsRecordedUnderTheRepoGhResolved(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\necho '{\"baseRefOid\":\"b1\",\"headRefOid\":\"h1\",\"url\":\"https://github.com/upstream/widget/pull/7\"}'\n"
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	o := &options{pr: 7, repo: t.TempDir()}
+	if base, head, err := resolveRefs(context.Background(), o); err != nil || base != "b1" || head != "h1" {
+		t.Fatalf("resolveRefs = %q %q %v", base, head, err)
+	}
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	recordRun(io.Discard, h, o, &report{Tool: "oxred", Verdict: "RED", ExitCode: exitCodes["RED"], Head: "h1"})
+	recs, _, _ := readHistory(h)
+	if len(recs) != 1 || recs[0].Repo != "upstream/widget" || recs[0].PR != 7 {
+		t.Errorf("records = %+v, want the PR under upstream/widget", recs)
 	}
 }

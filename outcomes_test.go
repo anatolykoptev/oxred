@@ -255,8 +255,20 @@ func TestEveryRunFlagHasAReplayClass(t *testing.T) {
 			t.Errorf("run flag --%s has no replay classification in runFlagClass: decide whether its value may be stored in the history", f.Name)
 		}
 	})
-	if n < 20 {
-		t.Fatalf("only %d flags registered", n)
+	if n != len(runFlagClass) {
+		t.Errorf("%d run flags registered, %d classified", n, len(runFlagClass))
+	}
+	// the classes themselves are the contract of the stored argv
+	for name, want := range map[string]argClass{
+		"repo": argReplaced, "history": argReplaced, "pr": argReplaced, "holdout": argPath, "link": argLink,
+		"python": argVerbatim, "agent": argVerbatim, "prod": argVerbatim,
+	} {
+		if fs.Lookup(name) == nil {
+			t.Errorf("--%s is not a run flag", name)
+		}
+		if got := runFlagClass[name]; got != want {
+			t.Errorf("runFlagClass[%q] = %d, want %d", name, got, want)
+		}
 	}
 	for name := range runFlagClass {
 		if !seen[name] {
@@ -269,11 +281,33 @@ func TestRerunArgsRebuildsFromParsedFlags(t *testing.T) {
 	stored := []string{"--repo", "rel/checkout", "--pr", "5", "--holdout", "held", "--link=node_modules=deps", "--link", "bare",
 		"--python", ".venv/bin/python", "--agent", "devin", "--no-p2p", "--json", "old.json", "--history=old.jsonl", "--no-history", "--", "stray"}
 	got := rerunArgs(stored, "/orch/cwd", "/abs/checkout", "/h.jsonl", "base1", "head2")
-	want := []string{"--holdout=/orch/cwd/held", "--link=node_modules=/orch/cwd/deps", "--link=bare", "--python=/orch/cwd/.venv/bin/python",
+	want := []string{"--holdout=/orch/cwd/held", "--link=node_modules=/orch/cwd/deps", "--link=bare", "--python=.venv/bin/python",
 		"--agent=devin", "--no-p2p",
 		"--repo=/abs/checkout", "--history=/h.jsonl", "--no-history=false", "--json=", "--base=base1", "--head=head2"}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("rerunArgs =\n %v\nwant\n %v", got, want)
+	}
+	// stored argv forms: single dash, an explicit bool value, a value that
+	// starts with a dash, a relative interpreter (stays clone-relative), an
+	// unknown token (kept verbatim) and the -- cut
+	got2 := rerunArgs([]string{"-prod", "src", "--no-coverage=false", "--vitest-arg", "--run", "--python=.venv/bin/python", "--bogus", "--", "--agent", "x"},
+		"/orch", "/co", "/h", "b", "h")
+	want2 := []string{"--prod=src", "--no-coverage=false", "--vitest-arg=--run", "--python=.venv/bin/python", "--bogus",
+		"--repo=/co", "--history=/h", "--no-history=false", "--json=", "--base=b", "--head=h"}
+	if !reflect.DeepEqual(got2, want2) {
+		t.Errorf("rerunArgs forms =\n %v\nwant\n %v", got2, want2)
+	}
+	// resolveArg per class
+	for _, c := range []struct {
+		class       argClass
+		in, wantOut string
+	}{
+		{argPath, "held", "/orch/held"}, {argPath, "/abs/held", "/abs/held"}, {argLink, "nm=src", "nm=/orch/src"},
+		{argLink, "nm", "nm"}, {argVerbatim, "rel/path", "rel/path"},
+	} {
+		if g := resolveArg(c.class, "/orch", c.in); g != c.wantOut {
+			t.Errorf("resolveArg(%d, %q) = %q, want %q", c.class, c.in, g, c.wantOut)
+		}
 	}
 	// the rebuilt argv must parse: overrides sit before any terminator
 	var o options
@@ -304,5 +338,55 @@ func TestRunRecordsArgsAgentAndRecheckMeta(t *testing.T) {
 	}
 	if _, err := os.Stat(h); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A clean repeat on the flagged head must not erase the unresolved finding: the
+// fix is the clean run on the next head.
+func TestSameHeadCleanRerunKeepsTheFlaggedHead(t *testing.T) {
+	args := []string{"--pr", "1"}
+	recs := []histRecord{
+		mk("o/a", 1, "A", "NOT_RED", "2026-12-01T10:00:00Z", "", args...),
+		mk("o/a", 1, "A", "RED", "2026-12-01T10:30:00Z", "", args...),
+		mk("o/a", 1, "B", "RED", "2026-12-01T12:00:00Z", "", args...),
+	}
+	s := computeStats(recs, time.Time{}, "", "")
+	if s.Outcomes.Fixed != 1 || s.Outcomes.NotFollowed != 0 || s.Outcomes.MedianFixSeconds == nil || *s.Outcomes.MedianFixSeconds != 2*3600 {
+		t.Errorf("flagged A, clean A, clean B must be fixed at B (2 h after the flag): %+v", s.Outcomes)
+	}
+	// a clean repeat alone is still not a fix
+	s = computeStats(recs[:2], time.Time{}, "", "")
+	if s.Outcomes.Fixed != 0 {
+		t.Errorf("a clean repeat on the flagged head is not a fix: %+v", s.Outcomes)
+	}
+}
+
+// An observation of a head no conclusive run judged is "new head, rerun
+// pending", whatever the PR state says: the state belongs to an unchecked head.
+func TestUncheckedNewHeadIsPendingNotAnOutcome(t *testing.T) {
+	args := []string{"--pr", "1"}
+	flagged := mk("o/a", 1, "h1", "NOT_RED", "2026-12-01T10:00:00Z", "", args...)
+	for _, c := range []struct {
+		name string
+		recs []histRecord
+		want string
+	}{
+		{"open on the same head", []histRecord{flagged, observationRec("o/a", 1, "h1", "NOT_RED", "2026-12-01T11:00:00Z", prOpen)}, outOpen},
+		{"open on a new head", []histRecord{flagged, observationRec("o/a", 1, "h2", "NOT_RED", "2026-12-01T11:00:00Z", prOpen)}, outPending},
+		{"merged on a new head", []histRecord{flagged, observationRec("o/a", 1, "h2", "NOT_RED", "2026-12-01T11:00:00Z", prMerged)}, outPending},
+		{"merged on a new head that was re-run and still flags", []histRecord{flagged,
+			mk("o/a", 1, "h2", "NOT_RED", "2026-12-01T11:30:00Z", "", args...),
+			observationRec("o/a", 1, "h2", "NOT_RED", "2026-12-01T11:00:00Z", prMerged)}, outMerged},
+		{"observed before a later manual run on another head", []histRecord{flagged,
+			observationRec("o/a", 1, "h1", "NOT_RED", "2026-12-01T10:30:00Z", prOpen),
+			mk("o/a", 1, "h3", "NOT_RED", "2026-12-01T11:00:00Z", "", args...)}, outStillFlagged},
+	} {
+		g := groupPRs(filterRecords(c.recs, statsOpts{}))[prKey{"o/a", 1}]
+		if got := classifyOutcome(g); got != c.want {
+			t.Errorf("%s: outcome = %q, want %q", c.name, got, c.want)
+		}
+	}
+	if s := computeStats([]histRecord{flagged, observationRec("o/a", 1, "h2", "NOT_RED", "2026-12-01T11:00:00Z", prOpen)}, time.Time{}, "", ""); s.Outcomes.Pending != 1 || s.Outcomes.Open != 0 {
+		t.Errorf("stats outcomes = %+v", s.Outcomes)
 	}
 }
