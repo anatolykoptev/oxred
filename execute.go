@@ -673,31 +673,58 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 			// reverted: a stub must not reinstate the head call path.
 			// Mutation: pass nil instead of fine.files and
 			// TestGoMixedDiffStubKeepsRevertedCallSite fails by assertion.
-			if err := r.mutantPass(ctx, t, newStubs, passed, true, fine.files); err != nil {
+			killedFine, err := r.mutantPass(ctx, t, newStubs, passed, true, fine.files, "fine_revert")
+			if err != nil {
 				return err
 			}
-			// A kill on the fine-revert tree alone can come from a helper
-			// that only the reverted code reaches, so RED needs the same
-			// stub to kill on the head tree too; otherwise INCONCLUSIVE.
-			// Mutation: drop this block and
-			// TestGoMixedDiffStubKillOnFineTreeOnlyInconclusive fails by
-			// assertion (RED, or NOT_RED if only the verdict override is dropped,
-			// instead of INCONCLUSIVE).
+			// A kill on the fine-revert tree alone can come from code only
+			// the reverted implementation reaches. RED needs the SAME stub
+			// to kill the test on the head tree too: kills are keyed by
+			// (stub, tree) and the verdict is decided on the intersection
+			// per test, never on an aggregate verdict (stub A killing on one
+			// tree and stub B on the other is no kill). Otherwise
+			// INCONCLUSIVE. Mutation: promote on any kill per tree and
+			// TestGoMixedDiffTwoStubsDifferentTreesInconclusive fails by
+			// assertion (RED); drop the head tree and
+			// TestGoMixedDiffStubKillOnFineTreeOnlyInconclusive fails.
 			var killed []*target
+			cand := map[string]bool{}
 			for _, tg := range passed {
-				if tg.tr.Verdict == vRed {
-					tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason = "", "", ""
+				if len(killedFine[tg.key]) > 0 {
 					killed = append(killed, tg)
+					for _, id := range killedFine[tg.key] {
+						cand[id] = true
+					}
 				}
 			}
 			if len(killed) > 0 {
-				if err := r.mutantPass(ctx, t, newStubs, killed, true, nil); err != nil {
+				var candStubs []mutant
+				for _, m := range newStubs {
+					if cand[m.id] {
+						candStubs = append(candStubs, m)
+					}
+				}
+				killedHead, err := r.mutantPass(ctx, t, candStubs, killed, true, nil, "head")
+				if err != nil {
 					return err
 				}
 				for _, tg := range killed {
-					if tg.tr.Verdict != vRed {
+					both := map[string]bool{}
+					for _, id := range killedHead[tg.key] {
+						both[id] = true
+					}
+					var ids []string
+					for _, id := range killedFine[tg.key] {
+						if both[id] {
+							ids = append(ids, id)
+						}
+					}
+					if len(ids) > 0 {
+						tg.tr.Verdict, tg.tr.Variant = vRed, "mutants"
+						tg.tr.Reason = "kills the same new-file stub on the fine-revert and the head tree: " + strings.Join(ids, ", ")
+					} else {
 						tg.tr.Verdict, tg.tr.Variant = vInconclusive, "mutants"
-						tg.tr.Reason = "a stub of the new file's functions kills the test on the fine-revert tree but not on the head tree: the kill may come from code only the reverted implementation reaches"
+						tg.tr.Reason = "no single stub of the new file's functions kills the test on both the fine-revert tree and the head tree: a kill on one tree may come from code only the reverted implementation reaches"
 					}
 				}
 			}
@@ -728,7 +755,8 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 		}
 		return nil
 	}
-	return r.mutantPass(ctx, t, muts, pending, stubbed, nil)
+	_, err = r.mutantPass(ctx, t, muts, pending, stubbed, nil, "")
+	return err
 }
 
 func allImports(ls []string, p langPatterns) bool {
@@ -851,7 +879,7 @@ func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*targe
 // functions, so a pass is evidence the test does not check them (NOT_RED);
 // otherwise they are single-unit reverts of changed code that may not be on
 // the test's path, so a pass is INCONCLUSIVE.
-func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*target, stubbed bool, base map[string][]byte) error {
+func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*target, stubbed bool, base map[string][]byte, tree string) (map[string][]string, error) {
 	if max := r.rc.opt.maxMutants; len(muts) > max {
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("capped at %d of %d units", max, len(muts))})
 		muts = muts[:max]
@@ -867,12 +895,12 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 		v := variant{name: "mutant " + m.id, files: files, revert: true}
 		res, err := r.runVariant(ctx, t, v, r.unitsOf(ts), keysOf(ts))
 		if err != nil {
-			return err
+			return nil, err
 		}
-		mr := mutantReport{ID: m.id, File: m.file}
+		mr := mutantReport{ID: m.id, File: m.file, Tree: tree}
 		again, cand, err := r.mutantRuns(ctx, t, v, ts, res, r.resultKind)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, tg := range ts {
 			switch r.failKind(tg, res.get(tg.key, tg.unit)) {
@@ -910,7 +938,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 		}
 	}
 	r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("%d single-unit reverts", len(muts))})
-	return nil
+	return killed, nil
 }
 
 func builtUnits(ms []mutantReport, key string) []string {

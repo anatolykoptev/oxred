@@ -164,8 +164,11 @@ type tried struct {
 }
 
 type mutantReport struct {
-	ID       string   `json:"id"`
-	File     string   `json:"file"`
+	ID   string `json:"id"`
+	File string `json:"file"`
+	// Tree names the tree the mutant was applied to when the same mutant ran
+	// on more than one ("fine_revert", "head"); empty otherwise.
+	Tree     string   `json:"tree,omitempty"`
 	Compiled bool     `json:"compiled"`
 	Killed   []string `json:"killed_by,omitempty"`
 	Survived []string `json:"survived,omitempty"`

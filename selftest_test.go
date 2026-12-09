@@ -340,6 +340,42 @@ func TestGoMixedDiffStubKillOnFineTreeOnlyInconclusive(t *testing.T) {
 	expect(t, r, "INCONCLUSIVE", map[string]string{"TestDoubleGuarded": vInconclusive})
 }
 
+// One stub kills on the fine-revert tree and a different stub on the head
+// tree. TestTwoStubs checks A() on the fine-revert tree (m.go still returns 1)
+// and B() at head (m.go returns 2); A and B live in the new file. No single
+// stub kills it on both trees, so it is not RED.
+// Mutation: promote on any kill per tree (an aggregate verdict check instead
+// of the per-stub intersection) and this fails by assertion (RED).
+func TestGoMixedDiffTwoStubsDifferentTreesInconclusive(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go": "package fx\n\nfunc Old() int { return 2 }\n",
+		"n.go": "package fx\n\nfunc A() int { return 1 }\n\nfunc B() int { return 1 }\n",
+		"n_test.go": "package fx\n\nimport (\n\t\"os\"\n\t\"strings\"\n\t\"testing\"\n)\n\n" +
+			"func TestTwoStubs(t *testing.T) {\n\tb, err := os.ReadFile(\"m.go\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+			"\tif strings.Contains(string(b), \"return 2\") {\n\t\tif B() != 1 {\n\t\t\tt.Fatal(\"b\")\n\t\t}\n\t\treturn\n\t}\n\tif A() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "INCONCLUSIVE", map[string]string{"TestTwoStubs": vInconclusive})
+	// every stub record names its tree, so the two runs of one stub are told apart
+	// Mutation: drop Tree from the mutant record and this fails by assertion.
+	seen := map[[2]string]bool{}
+	trees := map[string]bool{}
+	for _, m := range r.Mutants {
+		k := [2]string{m.ID, m.Tree}
+		if m.Tree == "" || seen[k] {
+			t.Errorf("mutant record %+v has no tree label or repeats (id, tree)", m)
+		}
+		seen[k] = true
+		trees[m.Tree] = true
+	}
+	if !trees["fine_revert"] || !trees["head"] {
+		t.Errorf("want mutant records for both trees, got %v", trees)
+	}
+}
+
 // With --max-mutants 0 no stub runs; the recorded fine-revert pass must stay
 // NOT_RED (fine_revert), not turn into a BUILD_ONLY that claims nothing built.
 // Mutation: drop the restore loop after the stub rung in execute and this
