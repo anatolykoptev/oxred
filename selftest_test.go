@@ -735,6 +735,8 @@ func TestClassify(t *testing.T) {
 		"a/b_test.go": roleTest, "testdata/x.json": roleTest, "src/__snapshots__/a.snap": roleTest,
 		"go.mod": roleKept, "pnpm-lock.yaml": roleKept, "README.md": roleKept, "vitest.config.mts": roleTest,
 		"src/x.ts": roleProd, "lib.py": roleProd, "tests/conftest.py": roleTest,
+		"src/foo_tests.rs": roleTest, "src/tests.rs": roleTest, "src/foo_test.rs": roleTest,
+		"src/foo.rs": roleProd, "src/contests.rs": roleProd, "src/latests.rs": roleProd,
 	} {
 		if got := classify(p); got != want {
 			t.Errorf("classify(%s) = %s, want %s", p, got, want)
