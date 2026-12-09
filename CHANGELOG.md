@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.1](https://github.com/anatolykoptev/oxred/compare/v0.2.0...v0.2.1) (2026-12-09)
+
+
+### Fixed
+
+* **execute:** stub a new Go file's functions before calling the fine-revert pass NOT_RED ([#48](https://github.com/anatolykoptev/oxred/issues/48)) ([72a9729](https://github.com/anatolykoptev/oxred/commit/72a97298919928960dbb05db59ac8c1441c999a7))
+* **vitest:** packages and package tsconfig targets missing from the clone are INCONCLUSIVE ([#49](https://github.com/anatolykoptev/oxred/issues/49)) ([273b30d](https://github.com/anatolykoptev/oxred/commit/273b30d80d6ae44b85e8b8682de8e7646a1cd44c))
+
+
+### Documentation
+
+* **verdicts:** state the UNSUPPORTED and NO_PROD_CHANGE exception by selected adapters ([#55](https://github.com/anatolykoptev/oxred/issues/55)) ([5b1f030](https://github.com/anatolykoptev/oxred/commit/5b1f030b6c50dd6f56e3efe9ff4461adba9421dc)), closes [#44](https://github.com/anatolykoptev/oxred/issues/44)
+
 ## [0.2.0](https://github.com/anatolykoptev/oxred/compare/v0.1.2...v0.2.0) (2026-12-09)
 
 
