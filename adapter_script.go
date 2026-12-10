@@ -26,6 +26,10 @@ type scriptOut struct {
 		Refs  []string `json:"refs"`
 	} `json:"tests"`
 	Helpers map[string]string `json:"helpers"`
+	// Spans is each helper's 1-based line extent, in the file's own line
+	// numbering (git's): read from the parser, never found by searching the
+	// text, which a CRLF file would defeat.
+	Spans map[string][2]int `json:"spans"`
 	// Code is the file with its comments blanked (parsed.Code); null when the
 	// script could not place them.
 	Code *string `json:"code"`
@@ -102,9 +106,8 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 	}
 	for n, txt := range so.Helpers {
 		p.Helpers[n] = hashText(txt)
-		if i := strings.Index(string(src), txt); i >= 0 && txt != "" && !testLikeDef.MatchString(txt) {
-			start := strings.Count(string(src[:i]), "\n") + 1
-			p.Spans = append(p.Spans, [2]int{start, start + strings.Count(txt, "\n")})
+		if sp, ok := so.Spans[n]; ok && txt != "" && !testLikeDef.MatchString(txt) {
+			p.Spans = append(p.Spans, sp)
 		}
 	}
 	return p, nil

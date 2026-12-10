@@ -2,7 +2,8 @@
 
 // oxred: list vitest tests in one spec file with their line extents,
 // using the repo's own `typescript` package. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT
-// Prints {"tests":[{name,start,end,body,refs}],"helpers":{name:text},"code":text}
+// Prints {"tests":[{name,start,end,body,refs}],"helpers":{name:text},"spans":{name:[start,end]},"code":text}
+// (spans: each helper's 1-based line extent in the file as git numbers it)
 // where code is the file's text with every comment replaced by spaces (newlines
 // kept), or null when the comments could not be located.
 'use strict'
@@ -79,11 +80,16 @@ function visit(node, stack) {
   ts.forEachChild(node, (c) => visit(c, stack))
 }
 const helpers = {}
+const spans = {}
+const addHelper = (name, st) => {
+  helpers[name] = st.getText(sf)
+  spans[name] = [line(st.getStart(sf)), line(st.getEnd())]
+}
 for (const st of sf.statements) {
-  if (ts.isFunctionDeclaration(st) && st.name) helpers[st.name.text] = st.getText(sf)
+  if (ts.isFunctionDeclaration(st) && st.name) addHelper(st.name.text, st)
   else if (ts.isVariableStatement(st)) {
-    for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) helpers[d.name.text] = st.getText(sf)
-  } else if (ts.isClassDeclaration(st) && st.name) helpers[st.name.text] = st.getText(sf)
+    for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) addHelper(d.name.text, st)
+  } else if (ts.isClassDeclaration(st) && st.name) addHelper(st.name.text, st)
 }
 visit(sf, [])
 
@@ -154,4 +160,4 @@ try {
 } catch (e) {
   code = null
 }
-process.stdout.write(JSON.stringify({ tests, helpers, code }))
+process.stdout.write(JSON.stringify({ tests, helpers, spans, code }))

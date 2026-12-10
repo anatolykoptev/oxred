@@ -325,9 +325,21 @@ type runner struct {
 	// unidentified: tests the runner reports that the diff parse did not find;
 	// unsupportedTests: changed test files in languages without an adapter.
 	unidentified, unsupportedTests []string
-	// staticUnidentified: why each diff-side unidentified finding is one (file,
-	// line and shape); known right after identify, before any test runs.
-	staticUnidentified []string
+	// staticUnidentified: the diff-side unidentified findings (file, line and
+	// shape), known right after identify, before any test runs. The early exit,
+	// its count and its reason all come from this list.
+	staticUnidentified []staticFinding
+}
+
+// staticFinding is one assertion the diff changes that no named test owns.
+type staticFinding struct {
+	File  string
+	Line  int
+	Shape string // what the line sits in: a fixed phrase naming the declaration shape
+}
+
+func (s staticFinding) String() string {
+	return fmt.Sprintf("%s:%d: an assertion changed %s", s.File, s.Line, s.Shape)
 }
 
 // hasNonExempt: some diff-derived test is not exempted (an all-exempt run is
@@ -535,14 +547,17 @@ func run(ctx context.Context, o *options) (*report, error) {
 	// --no-p2p asks for the run without the unidentified-test gate, so it keeps
 	// the run (and its review-only passes) going.
 	if len(r.staticUnidentified) > 0 && r.hasNonExempt() && !o.noP2P {
-		why := r.staticUnidentified
+		var why []string
+		for _, s := range r.staticUnidentified {
+			why = append(why, s.String())
+		}
 		more := ""
 		if len(why) > 3 {
 			more = fmt.Sprintf(" (+%d more)", len(why)-3)
 			why = why[:3]
 		}
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "unidentified_tests", Result: "no test was run: the diff changes assertions oxred cannot attribute to a named test"})
-		return r.finishAs(classToolUnsupported, "UNSUPPORTED", reasonf("the change adds tests oxred cannot address (%d unidentified): %s%s; no test was run", len(r.unidentified), strings.Join(why, "; "), more), ""), nil
+		return r.finishAs(classToolUnsupported, "UNSUPPORTED", reasonf("the change adds tests oxred cannot address (%d unidentified): %s%s; no test was run", len(r.staticUnidentified), strings.Join(why, "; "), more), ""), nil
 	}
 	rep.stage = stageExecute
 	if err := r.execute(ctx, t); err != nil {

@@ -213,3 +213,37 @@ func TestPyCommentQuotingAssertionIsNotAnUnidentifiedAssertion(t *testing.T) {
 		t.Errorf("an assertion with a trailing comment: %s %+v", r.Verdict, r.Findings)
 	}
 }
+
+// A Python file with a lone carriage return (a line break to Python, none to
+// git) has no comment-blanked text: its line numbers would not be git's, and a
+// shifted row would read the wrong line. The edited assertion in a TestCase
+// method is still caught, from the raw diff line.
+// Mutation: drop the lone_cr guard in pyparse.py and this fails by assertion.
+func TestPyLoneCarriageReturnKeepsGitLineNumbers(t *testing.T) {
+	py := pyPython(t)
+	base := "import unittest\nfrom lib import f\n# c1\r# c2\nclass AbsCase(unittest.TestCase):\n    def test_old(self):\n        self.assertEqual(f(1), 1)\n"
+	head := strings.Replace(base, "f(1), 1", "f(2), 2", 1) + "\ndef test_new():\n    assert f(-3) == 3\n"
+	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n", "tests/test_lib.py": base},
+		map[string]string{"lib.py": "def f(x):\n    return abs(x)\n", "tests/test_lib.py": head})
+	r := f.run("--python", py, "--no-history")
+	if r.Verdict != "UNSUPPORTED" || len(r.Findings) != 1 || r.Findings[0].Line != 6 {
+		t.Errorf("verdict %s %+v, want the edited TestCase assertion reported at git's line 6", r.Verdict, r.Findings)
+	}
+}
+
+// A helper's line extent comes from the parser, not from searching its text in
+// the file: with CRLF line endings the LF-normalised text is not in the blob,
+// so a helper with an edited assertion would read as an unidentified one.
+// Mutation: find helper spans by text search again (adapter_script.go) and this
+// fails by assertion (UNSUPPORTED).
+func TestPyCRLFHelperKeepsItsSpan(t *testing.T) {
+	py := pyPython(t)
+	base := "def check(x):\r\n    assert x == 0\r\n"
+	head := "def check(x):\r\n    assert x == 1\r\n\r\ndef test_new():\r\n    check(1)\r\n"
+	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n", "tests/helpers_test.py": base},
+		map[string]string{"lib.py": "def f(x):\n    return abs(x)\n", "tests/helpers_test.py": head})
+	r := f.run("--python", py, "--no-history")
+	if r.Verdict == "UNSUPPORTED" || hasFinding(r, "unidentified_test", "") {
+		t.Errorf("verdict %s %+v, want the helper's assertion owned by its span", r.Verdict, r.Findings)
+	}
+}

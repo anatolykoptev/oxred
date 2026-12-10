@@ -279,7 +279,7 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 		if shape != "" {
 			what = "inside " + shape
 		}
-		r.staticUnidentified = append(r.staticUnidentified, fmt.Sprintf("%s:%d: an assertion changed %s", path, no, what))
+		r.staticUnidentified = append(r.staticUnidentified, staticFinding{File: path, Line: no, Shape: what})
 		r.rep.Findings = append(r.rep.Findings, finding{Detector: "unidentified_test", File: path, Line: no, Text: strings.TrimSpace(l),
 			Note: "an assertion changed " + what + ": a test oxred cannot address"})
 	}
