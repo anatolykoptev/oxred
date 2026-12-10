@@ -150,6 +150,12 @@ runs:
               exit 2
               ;;
           esac
+          case "$artifact" in
+            [[:space:]]*|*[[:space:]])
+              echo "::error::oxred: artifact-name must not start or end with whitespace"
+              exit 2
+              ;;
+          esac
         else
           artifact="$(basename "$json")"
           artifact="${artifact%.json}"
