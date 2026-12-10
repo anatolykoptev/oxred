@@ -43,6 +43,7 @@ Separate from the macOS sandbox profile, oxred enforces:
   oxred reads; no report file sits where test code can rewrite it. A stream
   with more than one document, or from a runner killed by a signal, is an
   error, not a verdict.
+- **Report text is terminal-safe.** The human report and the machine-readable JSON (the run report, `recheck --json` and `stats --json`) drop control and format characters from every string where they are written, keeping newlines and tabs, so text that a test or a remote printed cannot inject terminal escapes. The history and the in-memory classification keep the raw values.
 - **The coverage run is a test run.** Its commands go through the same
   sandboxed exec path as every test command (process group, private env,
   timeout), and the tree is verified clean after them: a test that wrote

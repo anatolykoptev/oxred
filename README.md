@@ -49,16 +49,17 @@ oxred --repo PATH --base BASE --head HEAD
 `--base` and `--head` may be any commits. oxred always compares `merge-base(BASE, HEAD)` with `HEAD`, so passing the base branch tip is fine.
 The JSON summary goes to stdout (or to `--json`), and a short human report goes to stderr.
 
-`oxred recheck` re-runs the PRs that were flagged after a fix push and records what became of the rest; `oxred stats` then reports how each flagged PR ended and on which attempt each came clean (see the [CLI reference](docs/cli.md#oxred-recheck)).
+`oxred recheck` re-runs the PRs that were flagged after a fix push and records what became of the rest; `oxred stats` then reports how each flagged PR ended and on which attempt each came clean, and breaks the runs that gave no verdict on the change down by reason (see the [CLI reference](docs/cli.md#oxred-recheck) and [run history](docs/history.md)).
 
 An exit code of 0 is the `RED` verdict: every non-exempt diff-derived test failed on the reverted production code, twice, by a real test failure. Every other verdict is nonzero; read the [verdict reference](docs/verdicts.md) before automating around it.
 
-On GitHub, the [composite action](docs/github-action.md) runs this check on every pull request.
+On GitHub, the [composite action](docs/github-action.md) runs this check on every pull request. Runs on one host queue in arrival order and share `OXRED_SLOTS` parallel slots (default 2); see the [CLI reference](docs/cli.md).
 
 ## Documentation
 
 - [CLI reference](docs/cli.md) — every flag and environment variable
 - [GitHub Action](docs/github-action.md) — run oxred on pull requests
+- [Run history and stats](docs/history.md) — the per-run history file, `oxred stats` and `oxred recheck`
 - [Verdicts, exit codes and JSON](docs/verdicts.md)
 - [How oxred decides](docs/how-it-decides.md)
 - [Detector reference](docs/detectors.md)
