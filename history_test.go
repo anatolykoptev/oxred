@@ -315,6 +315,10 @@ func TestSamePathWalksComponentsInOrder(t *testing.T) {
 	ln("real/sub", "via")             // via -> real/sub
 	ln("via/../out", "h")             // h -> via/../out == real/out (the link is followed before ..)
 	ln("real/sub/../elsewhere", "h2") // a link that resolves lexically too: real/elsewhere
+	if err := os.WriteFile(filepath.Join(dir, "real/file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ln("real/file", "vfile") // vfile -> real/file, a regular file: no path can be walked through it
 	cases := []struct {
 		name string
 		a, b string
@@ -325,6 +329,11 @@ func TestSamePathWalksComponentsInOrder(t *testing.T) {
 		{".. after a symlink is not the link's parent", filepath.Join(dir, "h"), filepath.Join(dir, "out"), false},
 		{"relative target read against the link's directory", filepath.Join(dir, "h2"), filepath.Join(dir, "real/elsewhere"), true},
 		{"distinct absent names", filepath.Join(dir, "alias/new/a"), filepath.Join(dir, "real/new/b"), false},
+		// Mutation: drop the not-a-directory guard in resolveLinks (the
+		// `len(pending) > 0 && !fi.IsDir()` branch) and the next row fails by
+		// assertion.
+		{"a regular file in the middle is not a directory", dir + "/vfile/../out", filepath.Join(dir, "real/out"), false},
+		{"symlink to a real directory followed by ..", dir + "/alias/../out", filepath.Join(dir, "out"), true},
 	}
 	for _, c := range cases {
 		if got := samePath(c.a, c.b); got != c.same {

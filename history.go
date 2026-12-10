@@ -227,6 +227,7 @@ const maxLinkHops = 40
 // one that does not exist are kept as written, since an absent directory
 // holds no links. A symlink cycle stops the walk where it is.
 func resolveLinks(p string) string {
+	raw := p
 	if !filepath.IsAbs(p) {
 		wd, err := os.Getwd()
 		if err != nil {
@@ -254,6 +255,13 @@ func resolveLinks(p string) string {
 			return filepath.Join(append([]string{next}, pending...)...)
 		}
 		if fi.Mode()&os.ModeSymlink == 0 {
+			if len(pending) > 0 && !fi.IsDir() {
+				// A component that is not the last and not a directory cannot
+				// be walked through: the kernel answers ENOTDIR, so this path
+				// names nothing. The raw input can never resolve to the same
+				// file as another path (short of a string-equal one).
+				return raw
+			}
 			cur = next
 			continue
 		}
