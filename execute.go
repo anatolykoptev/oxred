@@ -110,18 +110,6 @@ func (r *runner) runVariant(ctx context.Context, t *tree, v variant, units map[a
 	if err := t.restore(ctx); err != nil {
 		return res, err
 	}
-	// Untrusted runner text leaves runVariant only through res: head, base
-	// and holdout msgs are copied from it via runResult.get, the finding
-	// note reads it directly, and unit_errors is summarised below. Strip
-	// terminal control and format runes once here; terminalSafe keeps \n
-	// and \t and every visible character.
-	for k, tr := range res.Tests {
-		tr.Msg = terminalSafe(tr.Msg)
-		res.Tests[k] = tr
-	}
-	for u, e := range res.UnitErr {
-		res.UnitErr[u] = terminalSafe(e)
-	}
 	sum := runSummary{Variant: v.name, Counts: map[outcome]int{}}
 	for _, tr := range res.Tests {
 		sum.Counts[tr.O]++
@@ -129,7 +117,7 @@ func (r *runner) runVariant(ctx context.Context, t *tree, v variant, units map[a
 	if len(res.UnitErr) > 0 {
 		sum.UnitErrs = map[string]string{}
 		for u, e := range res.UnitErr {
-			sum.UnitErrs[u] = tail(e, 4)
+			sum.UnitErrs[u] = terminalSafe(tail(e, 4)) // the machine report only: res.UnitErr keeps the raw text
 		}
 	}
 	r.rep.Runs = append(r.rep.Runs, sum)

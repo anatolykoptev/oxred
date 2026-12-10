@@ -816,22 +816,33 @@ func (taintedRunner) run(context.Context, *runCtx, []string, []string) (runResul
 }
 
 // The machine report carries the runner's own text: head, base and holdout
-// msgs are copied from the run result via runResult.get, unit_errors is
-// summarised inside runVariant, and both leave runVariant through res. So
-// sanitising there keeps the ESC sequence and the bidi override that
-// untrusted output emits out of the JSON a consumer decodes and prints,
-// while newlines and the visible text survive.
+// msgs are copied from the run result and unit_errors is summarised in
+// runVariant. The report is sanitised where it is serialised (tres.MarshalJSON,
+// and the summary copy of the unit errors), so the ESC sequence and the bidi
+// override that untrusted output emits stay out of the JSON a consumer decodes
+// and prints, while newlines and the visible text survive. The raw text stays
+// in the run result: the verdict logic classifies on it (missingPyModule,
+// failKind) and a stripped rune must not change a verdict.
 //
-// Mutation: remove the terminalSafe pass over res.Tests and res.UnitErr at
-// the end of runVariant and this fails by assertion (the decoded msg and
-// unit_errors carry the \x1b and the \u202e back).
-func TestRunVariantSanitisesUntrustedRunnerText(t *testing.T) {
+// Mutation: drop terminalSafe from tres.MarshalJSON (adapter.go) or from the
+// sum.UnitErrs copy in runVariant (execute.go) and the decoded msg or
+// unit_errors carries \x1b and \u202e back; sanitise res.Tests in runVariant
+// instead and the raw-evidence assertion fails.
+func TestReportSanitisesUntrustedRunnerText(t *testing.T) {
 	r := &runner{rc: &runCtx{}, rep: &report{}, ads: []adapter{taintedRunner{}}}
 	tr := &tree{dir: t.TempDir(), touched: map[string]bool{}}
 	res, err := r.runVariant(context.Background(), tr, variant{name: "head"},
 		map[adapter][]string{taintedRunner{}: {"fx"}}, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	// the verdict logic still sees the raw text
+	const raw = "\x1b[31mfailing\u202e line one\nline two"
+	if got := res.get("fx::TestTainted", "fx").Msg; got != raw {
+		t.Errorf("the run result's msg was sanitised before classification: %q", got)
+	}
+	if got := res.UnitErr["broken.py"]; got != raw {
+		t.Errorf("the run result's unit error was sanitised before classification: %q", got)
 	}
 	// what the head verdict copies into the report, and the run summary
 	doc, err := json.Marshal(&report{
