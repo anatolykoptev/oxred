@@ -357,7 +357,9 @@ func TestHistoryAtHostLockIsUsageError(t *testing.T) {
 	if err := os.Symlink(lock, link); err != nil {
 		t.Fatal(err)
 	}
-	for _, hp := range []string{lock, link} { // the lock's own name, then a link to it
+	// A run slot file is flocked by the run too (OXRED_SLOTS defaults to 2).
+	slot := lock + ".1"
+	for _, hp := range []string{lock, link, slot} { // the lock's own name, a link to it, a slot file
 		t.Setenv("OXRED_LOCK", lock)
 		var stderr bytes.Buffer
 		code := realMain([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--history", hp, "--prod", "no-such-file.go"}, &bytes.Buffer{}, &stderr)
