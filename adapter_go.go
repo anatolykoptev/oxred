@@ -30,21 +30,27 @@ var goTestName = regexp.MustCompile(`^Test([A-Z0-9_]|$)`)
 // goTestLikeName: functions the go tool runs that the parse does not target.
 var goTestLikeName = regexp.MustCompile(`^(Test|Fuzz|Example|Benchmark)([A-Z0-9_]|$)`)
 
-func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (parsed, error) {
+func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (parsed, error) {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
+	f, err := parser.ParseFile(fset, path, blob, parser.ParseComments)
 	if err != nil {
 		return parsed{}, err
 	}
+	src := newSource(blob)
+	off := func(p token.Pos) int { return fset.Position(p).Offset }
+	// ext is the rows of a node, through the one line table.
+	ext := func(n ast.Node) (int, int) { return src.extent(off(n.Pos()), off(n.End())) }
 	out := parsed{Helpers: map[string]string{}}
-	text := func(n ast.Node) string {
-		return string(src[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
+	if rows, ok := src.mask(goCommentRanges(fset, f, blob), opensSlashComment); ok {
+		out.Code = rows
 	}
+	text := func(n ast.Node) string { return src.text(off(n.Pos()), off(n.End())) }
 	for _, d := range f.Decls {
 		switch d := d.(type) {
 		case *ast.FuncDecl:
+			start, end := ext(d)
 			if d.Recv == nil && goTestName.MatchString(d.Name.Name) && d.Name.Name != "TestMain" && isTestingT(d) {
-				td := testDecl{Name: d.Name.Name, Start: fset.Position(d.Pos()).Line, End: fset.Position(d.End()).Line, Body: text(d)}
+				td := testDecl{Name: d.Name.Name, Start: start, End: end, Body: text(d)}
 				ast.Inspect(d.Body, func(n ast.Node) bool {
 					if id, ok := n.(*ast.Ident); ok {
 						td.Refs = append(td.Refs, id.Name)
@@ -56,22 +62,74 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 			}
 			out.Helpers[goDeclKey(d)] = hashText(text(d))
 			if goTestLikeName.MatchString(d.Name.Name) {
-				continue // a suite method or Fuzz/Example: not a helper extent
+				// a suite method or Fuzz/Example: not a helper extent, but named
+				out.Opaque = append(out.Opaque, opaqueSpan{d.Name.Name, start, end, goOpaqueShape(d)})
+				continue
 			}
-			out.Spans = append(out.Spans, [2]int{fset.Position(d.Pos()).Line, fset.Position(d.End()).Line})
+			out.Spans = append(out.Spans, declSpan{d.Name.Name, start, end})
 		case *ast.GenDecl:
 			if d.Tok == token.IMPORT {
 				continue
 			}
 			for _, s := range d.Specs {
-				for _, n := range specNames(s) {
+				names := specNames(s)
+				for _, n := range names {
 					out.Helpers[n] = hashText(text(s))
 				}
-				out.Spans = append(out.Spans, [2]int{fset.Position(s.Pos()).Line, fset.Position(s.End()).Line})
+				name := ""
+				if len(names) > 0 {
+					name = names[0]
+				}
+				start, end := ext(s)
+				out.Spans = append(out.Spans, declSpan{name, start, end})
 			}
 		}
 	}
 	return out, nil
+}
+
+// goCommentRanges is the byte range of every comment. An end is read from the
+// source bytes, never from c.End(): go/scanner drops carriage returns from the
+// comment text, so for a comment in a file with CRLF line endings c.End() lies
+// short of the real end. A line comment runs to the next line feed; a block
+// comment to the first "*/" after its opener.
+func goCommentRanges(fset *token.FileSet, f *ast.File, src []byte) [][2]int {
+	var out [][2]int
+	for _, cg := range f.Comments {
+		for _, c := range cg.List {
+			off := fset.Position(c.Pos()).Offset
+			end := len(src)
+			if strings.HasPrefix(c.Text, "/*") {
+				if i := bytes.Index(src[off+2:], []byte("*/")); i >= 0 {
+					end = off + 2 + i + 2
+				}
+			} else if i := bytes.IndexByte(src[off:], '\n'); i >= 0 {
+				end = off + i
+			}
+			out = append(out, [2]int{off, end})
+		}
+	}
+	return out
+}
+
+// goOpaqueShape names why a test-like declaration is not a target.
+func goOpaqueShape(d *ast.FuncDecl) string {
+	n := d.Name.Name
+	switch {
+	case d.Recv != nil && goTestName.MatchString(n):
+		return "a suite method (a method named Test..., run through a suite runner such as testify)"
+	case d.Recv != nil:
+		return "a method named " + n
+	case n == "TestMain":
+		return "TestMain"
+	case goTestName.MatchString(n):
+		return "a Test function without a *testing.T parameter"
+	case strings.HasPrefix(n, "Fuzz"):
+		return "a fuzz test (Fuzz...)"
+	case strings.HasPrefix(n, "Example"):
+		return "an example function (Example...)"
+	}
+	return "a benchmark (Benchmark...)"
 }
 
 func isTestingT(d *ast.FuncDecl) bool {

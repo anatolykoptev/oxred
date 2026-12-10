@@ -494,9 +494,10 @@ func TestLineMutantsExistingFailsAtHead(t *testing.T) {
 // isBigAboveTest is the one-sided new test of the IsBig fixtures.
 const isBigAboveTest = "package fx\n\nimport \"testing\"\n\nfunc TestIsBigAbove(t *testing.T) {\n\tif !IsBig(20) { t.Fatal(\"big\") }\n}\n"
 
-// A seeded fuzz target the PR adds is no target of the diff parse and, under
-// --no-p2p, no unidentified_test either; its seed fails under both
-// survivors. It did not exist at the merge base, so it never kills.
+// A seeded fuzz target the PR adds is no target of the diff parse; its seed
+// fails under both survivors. It did not exist at the merge base, so it never
+// kills. Its body holds no assertion pattern oxred recognises (a panic), so the
+// early unidentified-assertion exit does not end the run before the mutants.
 // Mutation: drop the base-function check from existingPassing and this
 // fails by assertion (killed_by_existing 2).
 func TestLineMutantsNewFuzzNotExisting(t *testing.T) {
@@ -506,7 +507,7 @@ func TestLineMutantsNewFuzzNotExisting(t *testing.T) {
 	}, map[string]string{
 		"m.go": isBigHead,
 		"m_test.go": isBigAboveTest + "\nfunc FuzzIsBig(f *testing.F) {\n\tf.Add(10)\n\tf.Fuzz(func(t *testing.T, x int) {\n" +
-			"\t\tif IsBig(x) && x <= 10 { t.Fatal(\"small\") }\n\t})\n}\n",
+			"\t\tif IsBig(x) && x <= 10 { panic(\"small\") }\n\t})\n}\n",
 	})
 	r := f.run("--no-p2p")
 	if r.LineMutants == nil {

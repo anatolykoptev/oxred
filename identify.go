@@ -232,7 +232,10 @@ func (r *runner) markSourceReaders() {
 // changedOutsideTests: an assertion line the change adds or removes in a test
 // file, outside every test the parse found and every helper, belongs to a
 // test oxred cannot address (TestCase class without a Test name, it.each,
-// a testify suite method): unidentified_test, and UNSUPPORTED.
+// a testify suite method): unidentified_test, and UNSUPPORTED. A line is
+// judged on its code: the parse's comment-masked text (parsed.Code), so an
+// assertion a comment quotes is not one. The raw diff line stands in, counted
+// as code, only when the parse gave no text for that line.
 func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp parsed) {
 	p, ok := patternsFor(path)
 	if !ok || p.assert == nil {
@@ -249,28 +252,43 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 			}
 		}
 		for _, s := range ps.Spans {
-			if no >= s[0] && no <= s[1] {
+			if no >= s.Start && no <= s.End {
 				return true
 			}
 		}
 		return false
 	}
-	report := func(no int, l string) {
-		k := fmt.Sprintf("%s::line %d", path, no)
-		r.unidentified = append(r.unidentified, k)
-		r.rep.Findings = append(r.rep.Findings, finding{Detector: "unidentified_test", File: path, Line: no, Text: strings.TrimSpace(l),
-			Note: "an assertion changed outside every test the parse found: a test oxred cannot address"})
+	shapeAt := func(ps parsed, no int) string {
+		for _, o := range ps.Opaque {
+			if no >= o.Start && no <= o.End {
+				return o.Shape
+			}
+		}
+		return ""
+	}
+	code := func(ps parsed, no int, raw string) string {
+		if no >= 1 && no <= len(ps.Code) {
+			return ps.Code[no-1]
+		}
+		return raw
+	}
+	report := func(no int, l string, shape string) {
+		what := "outside every test the parse found (a TestCase method, an it.each body or other code no named test owns)"
+		if shape != "" {
+			what = "inside " + shape
+		}
+		r.addUnidentified(unidentifiedTest{Origin: originDiff, File: path, Line: no, Text: strings.TrimSpace(l), Shape: what})
 	}
 	for _, h := range hs {
 		for i, l := range h.New {
-			if p.assert.MatchString(l) && !inside(hp, h.NewStart+i) {
-				report(h.NewStart+i, l)
+			if no := h.NewStart + i; p.assert.MatchString(code(hp, no, l)) && !inside(hp, no) {
+				report(no, l, shapeAt(hp, no))
 				return
 			}
 		}
 		for i, l := range h.Old {
-			if p.assert.MatchString(l) && !inside(bp, h.OldStart+i) {
-				report(h.OldStart+i, "- "+l)
+			if no := h.OldStart + i; p.assert.MatchString(code(bp, no, l)) && !inside(bp, no) {
+				report(no, "- "+l, shapeAt(bp, no))
 				return
 			}
 		}

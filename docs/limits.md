@@ -112,3 +112,10 @@
   never a kill and never `not_built`. The head run's wall time is the slower
   of the two head runs; the constants are `goTimeoutMin` and `runGrace`
   (core.go) and `lineMutTimeoutFactor` (linemutants.go).
+- The edited-assertion check blanks comments but not string literals, so an
+  assertion-shaped string (a code sample in a raw string, a Python docstring
+  holding `assert x == y`) changed outside every test still reads as an
+  assertion (tracked in #93).
+- A Python or TypeScript test file that is not valid UTF-8 is a parse error
+  (the run ends `ERROR`): the parse scripts report byte offsets into the file,
+  which a lossy decoding would make untrue.

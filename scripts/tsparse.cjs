@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// oxred: list vitest tests in one spec file with their line extents,
+// oxred: list vitest tests in one spec file with their extents,
 // using the repo's own `typescript` package. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT
-// Prints {"tests":[{name,start,end,body,refs}],"helpers":{name:text}}.
+// Prints {"tests":[{name,start,end,refs}],"helpers":{name:[start,end]},"comments":[[start,end]]|null}
+// Every position is a UTF-8 byte offset into the file's exact bytes (end exclusive).
+// No line number leaves this script: TypeScript counts U+2028 and U+2029 as line
+// breaks and git does not, so the caller turns offsets into rows, once.
 'use strict'
 const fs = require('fs')
 const path = require('path')
@@ -28,10 +31,31 @@ if (typeof ts.createSourceFile !== 'function') {
   process.stderr.write('typescript ' + ts.version + ' has no JS compiler API (7.x ships it only as unstable); oxred needs typescript <= 6 resolvable from ' + root + '\n')
   process.exit(3)
 }
-const src = fs.readFileSync(file, 'utf8')
+// Strict decoding keeps the byte offsets below true: a replacement character
+// is three bytes however many the invalid input had. The BOM stays in the text.
+let src
+try {
+  src = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(file))
+} catch (e) {
+  process.stderr.write(file + ' is not valid UTF-8\n')
+  process.exit(3)
+}
+// u8[i]: the byte offset of UTF-16 index i (the length too).
+const u8 = new Uint32Array(src.length + 1)
+for (let i = 0, b = 0; i <= src.length; i++) {
+  u8[i] = b
+  if (i === src.length) break
+  const c = src.charCodeAt(i)
+  if (c < 0x80) b += 1
+  else if (c < 0x800) b += 2
+  else if (c >= 0xd800 && c < 0xdc00 && i + 1 < src.length) {
+    b += 4
+    i++
+    u8[i] = b - 2 // the middle of a pair: never a position, kept monotonic
+  } else b += 3
+}
 const kind = /\.(tsx|jsx)$/.test(file) ? ts.ScriptKind.TSX : ts.ScriptKind.TS
 const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, kind)
-const line = (pos) => sf.getLineAndCharacterOfPosition(pos).line + 1
 const TEST = new Set(['it', 'test'])
 const SUITE = new Set(['describe', 'suite'])
 
@@ -69,7 +93,7 @@ function visit(node, stack) {
         const refs = new Set()
         const walk = (x) => { if (ts.isIdentifier(x)) refs.add(x.text); ts.forEachChild(x, walk) }
         walk(node)
-        tests.push({ name, start: line(node.getStart(sf)), end: line(node.getEnd()), body: node.getText(sf), refs: [...refs] })
+        tests.push({ name, start: u8[node.getStart(sf)], end: u8[node.getEnd()], refs: [...refs] })
         return
       }
     }
@@ -77,11 +101,80 @@ function visit(node, stack) {
   ts.forEachChild(node, (c) => visit(c, stack))
 }
 const helpers = {}
+const addHelper = (name, st) => {
+  helpers[name] = [u8[st.getStart(sf)], u8[st.getEnd()]]
+}
 for (const st of sf.statements) {
-  if (ts.isFunctionDeclaration(st) && st.name) helpers[st.name.text] = st.getText(sf)
+  if (ts.isFunctionDeclaration(st) && st.name) addHelper(st.name.text, st)
   else if (ts.isVariableStatement(st)) {
-    for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) helpers[d.name.text] = st.getText(sf)
-  } else if (ts.isClassDeclaration(st) && st.name) helpers[st.name.text] = st.getText(sf)
+    for (const d of st.declarationList.declarations) if (ts.isIdentifier(d.name)) addHelper(d.name.text, st)
+  } else if (ts.isClassDeclaration(st) && st.name) addHelper(st.name.text, st)
 }
 visit(sf, [])
-process.stdout.write(JSON.stringify({ tests, helpers }))
+
+// The comment walk below is ported from ts-api-utils (iterateTokens, iterateComments,
+// canHaveTrailingTrivia), MIT License; see NOTICE. It finds every comment the way the
+// TypeScript parser does: the leading and trailing comment ranges of each token of the
+// syntax tree, so a `//` or a `/*` inside a string, a template or a regular expression is
+// never taken for a comment (a raw scanner loop mis-lexes regex literals).
+const K = ts.SyntaxKind
+const isJsxElementOrFragment = (n) => n.kind === K.JsxElement || n.kind === K.JsxFragment
+const isJsDoc = (n) => n.kind >= K.FirstJSDocNode && n.kind <= K.LastJSDocNode
+function* iterateTokens(root) {
+  const queue = []
+  let node = root
+  while (true) {
+    if (node.kind >= K.FirstToken && node.kind <= K.LastToken) {
+      yield node
+    } else {
+      // JSDoc blocks are comments: the next token's leading range reports them
+      const children = node.getChildren(sf).filter((c) => !isJsDoc(c))
+      if (children.length === 1) {
+        node = children[0]
+        continue
+      }
+      for (let i = children.length - 1; i >= 0; --i) queue.push(children[i])
+    }
+    if (queue.length === 0) break
+    node = queue.pop()
+  }
+}
+function canHaveTrailingTrivia(token) {
+  switch (token.kind) {
+    case K.CloseBraceToken:
+      return token.parent.kind !== K.JsxExpression || !isJsxElementOrFragment(token.parent.parent)
+    case K.GreaterThanToken:
+      switch (token.parent.kind) {
+        case K.JsxClosingElement:
+        case K.JsxClosingFragment:
+          return !isJsxElementOrFragment(token.parent.parent.parent)
+        case K.JsxOpeningElement:
+          return token.end !== token.parent.end
+        case K.JsxOpeningFragment:
+          return false
+        case K.JsxSelfClosingElement:
+          return token.end !== token.parent.end || !isJsxElementOrFragment(token.parent.parent)
+      }
+  }
+  return true
+}
+function commentRanges() {
+  const out = []
+  const add = (pos, end) => out.push([u8[pos], u8[end]])
+  const notJsx = sf.languageVariant !== ts.LanguageVariant.JSX
+  for (const token of iterateTokens(sf)) {
+    if (token.pos === token.end) continue
+    if (token.kind !== K.JsxText) {
+      ts.forEachLeadingCommentRange(src, token.pos === 0 ? (ts.getShebang(src) || '').length : token.pos, add)
+    }
+    if (notJsx || canHaveTrailingTrivia(token)) ts.forEachTrailingCommentRange(src, token.end, add)
+  }
+  return out
+}
+let comments = null
+try {
+  comments = commentRanges()
+} catch (e) {
+  comments = null
+}
+process.stdout.write(JSON.stringify({ tests, helpers, comments }))

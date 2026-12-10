@@ -569,9 +569,8 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 			if templateName.MatchString(tg.name) {
 				// it.each / test.each / parametrize templates: the runner
 				// reports expanded names, so oxred cannot address it
-				r.unidentified = append(r.unidentified, tg.key)
-				r.rep.Findings = append(r.rep.Findings, finding{Detector: "unidentified_test", File: tg.tr.file, Test: tg.name,
-					Text: "test name is a template the runner expands (it.each, test.each, %-format)", Note: "oxred cannot address it by name"})
+				r.addUnidentified(unidentifiedTest{Origin: originTemplate, File: tg.tr.file, Test: tg.name,
+					Text: "test name is a template the runner expands (it.each, test.each, %-format)"})
 			}
 		case a.O == oError || b.O == oError:
 			// A pytest run that dies on a missing import before any test
@@ -1034,8 +1033,8 @@ func (r *runner) overall() (string, reasonText) {
 		return "NO_TESTS", "every diff-derived test is exempted"
 	case r.rep.Holdout != nil && r.rep.Holdout.Status == "fail":
 		return "HOLDOUT_FAILS", "held-out tests fail at head: the change does not generalise beyond the change's own tests"
-	case len(r.unidentified) > 0 || len(r.unsupportedTests) > 0:
-		return "UNSUPPORTED", reasonf("the change adds tests oxred cannot address (%d unidentified, %d in unsupported languages): it cannot vouch for them", len(r.unidentified), len(r.unsupportedTests))
+	case len(r.unident) > 0 || len(r.unsupportedTests) > 0:
+		return "UNSUPPORTED", reasonf("the change adds tests oxred cannot address (%d unidentified, %d in unsupported languages): it cannot vouch for them", len(r.unident), len(r.unsupportedTests))
 	case regressions > 0:
 		return "REGRESSION", reasonf("%d pre-existing test(s) passed at the merge-base and fail at head", regressions)
 	case count[vSkipped]+count[vAbsent] == n:
@@ -1178,9 +1177,7 @@ func (r *runner) findUnidentified(baseRes, headA runResult) {
 		atBase[key(u, baseTestName(n))] = true
 	}
 	seen := map[string]bool{}
-	// r.unidentified already holds the diff-side entries (identify); only the
-	// ones found here get this finding, or each diff-side one is reported twice.
-	first := len(r.unidentified)
+	var keys []string
 	for k := range headA.Tests {
 		u, n := splitKey(k)
 		bk := key(u, baseTestName(n))
@@ -1188,13 +1185,12 @@ func (r *runner) findUnidentified(baseRes, headA runResult) {
 			continue
 		}
 		seen[bk] = true
-		r.unidentified = append(r.unidentified, bk)
+		keys = append(keys, bk)
 	}
-	sort.Strings(r.unidentified[first:])
-	for _, k := range r.unidentified[first:] {
+	sort.Strings(keys)
+	for _, k := range keys {
 		u, n := splitKey(k)
-		r.rep.Findings = append(r.rep.Findings, finding{Detector: "unidentified_test", File: u, Test: n,
-			Text: "new test reported by the runner but not found in the diff", Note: "suite method, TestCase class, Fuzz/Example or a computed name: oxred cannot check it"})
+		r.addUnidentified(unidentifiedTest{Origin: originRunner, File: u, Test: n, Text: "new test reported by the runner but not found in the diff"})
 	}
 }
 

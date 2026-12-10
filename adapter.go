@@ -85,7 +85,33 @@ type testDecl struct {
 type parsed struct {
 	Tests   []testDecl
 	Helpers map[string]string // non-test top-level name -> hash of its text
-	Spans   [][2]int          // 1-based line extents of every helper (diff-side unidentified check)
+	Spans   []declSpan        // the row extent of every helper (diff-side unidentified check)
+	// Opaque: the row extents of declarations the runner treats as tests but
+	// the parse does not address (a testify suite method, Fuzz, Example), with
+	// the shape's name, so an unidentified finding can say what it is.
+	Opaque []opaqueSpan
+	// Code is the file's text, one entry per row (split on "\n", git's rule),
+	// with every byte of every comment replaced by a space: what is left is the
+	// code the language's own lexer sees, so a pattern that looks for an
+	// assertion never matches text a comment quotes. Each parse fills it from
+	// the comment ranges of the language's own tokenizer (go/parser, the
+	// TypeScript scanner, Python's tokenize); nil when they could not be
+	// trusted (see source.mask).
+	Code []string
+}
+
+// declSpan is one declaration's extent: its name and 1-based rows (git's, from
+// source.extent: every row in this file is computed there).
+type declSpan struct {
+	Name       string
+	Start, End int
+}
+
+// opaqueSpan is one such declaration: name, rows and a short shape name.
+type opaqueSpan struct {
+	Name       string
+	Start, End int
+	Shape      string
 }
 
 // adapter is one language's test runner. One place defines each.
