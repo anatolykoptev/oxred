@@ -72,8 +72,15 @@ Separate from the macOS sandbox profile, oxred enforces:
   uncovered_change` is not a trustworthy gate against a hostile author.
 - **Processes.** Commands run niced, in their own process group: SIGTERM to the
   group on timeout, SIGKILL 30 s later, leftovers killed after a normal exit.
-- **One run at a time per user**: a lock file under the user cache directory,
-  waited on with a message and a bound.
+- **A bounded FIFO queue of runs per user**: a lock file under the user cache
+  directory is the mutex over a ticket queue; `OXRED_SLOTS` (default 2) slot
+  files (`lock.0`..`lock.N-1`, each an flock) gate the parallel runs. Waiters
+  are admitted in arrival order — a late starter never jumps a queued
+  waiter — the wait is bounded by `OXRED_LOCK_WAIT`, measured from arrival
+  (the queue mutex included), and announced with a message. A queued run holds
+  an flock on its ticket, so a crashed waiter's ticket is reaped even when its
+  pid is reused, and a crashed holder's slot is released by the kernel, so
+  neither wedges the queue.
 
 ## The macOS sandbox profile
 

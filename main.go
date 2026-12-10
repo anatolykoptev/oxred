@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -199,10 +200,10 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 }
 
 // refuseAliasedPaths prints one USAGE message and returns true when --json or
-// the host lock names the same file as the history: --json truncates its file,
-// so it must never be the history, and the run flocks the history file
-// (withHistory) and the host lock (lockHost), so one inode for both would
-// block the run on its own lock.
+// the host lock (the lock file or a run slot file) names the same file as the
+// history: --json truncates its file, so it must never be the history, and the
+// run flocks the history file (withHistory) and the host lock (lockHost), so
+// one inode for both would block the run on its own lock.
 func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.Writer) bool {
 	if noHistory {
 		return false
@@ -215,14 +216,22 @@ func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.W
 		fmt.Fprintf(stderr, "oxred: --json and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
 		return true
 	}
-	if lp, lerr := lockPath(); lerr == nil && samePath(hp, lp) {
-		fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
-		return true
+	if lp, lerr := lockPath(); lerr == nil {
+		// The lock file and every run slot file lock.<i> are flocked by the run.
+		files := []string{lp}
+		for i := 0; i < lockSlots(); i++ {
+			files = append(files, fmt.Sprintf("%s.%d", lp, i))
+		}
+		for _, f := range files {
+			if samePath(hp, f) {
+				fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
+				return true
+			}
+		}
 	}
 	return false
 }
 
-// lockHost serialises oxred runs on one machine: one test run at a time.
 // lockPath is one fixed path per user (not under TMPDIR: agent shells get
 // per-session TMPDIRs, and two runs there would not serialise).
 // OXRED_LOCK overrides it (self-tests use their own).
@@ -238,6 +247,7 @@ func lockPath() (string, error) {
 }
 
 // lockWait bounds the wait for another run; OXRED_LOCK_WAIT overrides it.
+// The wait is measured from arrival, before the first attempt at a slot.
 func lockWait() time.Duration {
 	if d, err := time.ParseDuration(os.Getenv("OXRED_LOCK_WAIT")); err == nil {
 		return d
@@ -245,8 +255,46 @@ func lockWait() time.Duration {
 	return 30 * time.Minute
 }
 
-// lockHost allows one run at a time per user: test suites are heavy.
+// defaultLockSlots is how many runs may hold the host lock at once when
+// OXRED_SLOTS is unset or unusable.
+const defaultLockSlots = 2
+
+// lockSlots counts the runs that may hold host slots at once; OXRED_SLOTS
+// overrides it. An unset or invalid value means the default.
+func lockSlots() int {
+	if n, err := strconv.Atoi(os.Getenv("OXRED_SLOTS")); err == nil && n >= 1 {
+		return n
+	}
+	return defaultLockSlots
+}
+
+// lockPollInterval is how often a waiting run rechecks the queue. A var so
+// tests can shrink it.
+var lockPollInterval = 2 * time.Second
+
+// queueDir is the FIFO ticket directory beside the lock file.
+func queueDir(lock string) string { return lock + ".queue" }
+
+// mutexTick is how often a run retries the queue mutex, which is only ever
+// held for a few directory operations.
+const mutexTick = 20 * time.Millisecond
+
+// errMutexTimeout means the queue mutex stayed held past the wait deadline.
+var errMutexTimeout = errors.New("queue mutex busy")
+
+// lockHost admits one run through a FIFO queue to one of lockSlots() slot
+// files (lock.0..lock.N-1) beside the lock file. The lock file itself is
+// only the mutex over the queue: it is held for the ticket steps, never
+// while a run waits for a slot, so a waiter cannot lose the lock to a
+// later arrival: the head ticket takes the first free slot. Tickets are
+// <seq>-<pid> files; the sequence is the arrival order. A queued run holds
+// an flock on its own ticket, so a ticket nobody holds belongs to a dead run
+// (whatever its pid has become) and is reaped; the kernel releases a dead
+// holder's slot flock, so neither wedges the queue. The wait deadline starts
+// on entry, before the mutex is taken.
 func lockHost(stderr io.Writer) (func(), error) {
+	wait := lockWait()
+	deadline := time.Now().Add(wait)
 	p, err := lockPath()
 	if err != nil {
 		return nil, err
@@ -254,30 +302,222 @@ func lockHost(stderr io.Writer) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	qd := queueDir(p)
+	if err := os.MkdirAll(qd, 0o700); err != nil {
+		return nil, err
+	}
+	busy := func() error {
+		return fmt.Errorf("all %d oxred run slots are busy (%s); gave up after %s: wait for a run to finish or raise OXRED_LOCK_WAIT", lockSlots(), p, wait)
+	}
+	mu, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(lockWait())
-	for said := false; ; {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+	if err := lockMutex(mu, deadline); err != nil {
+		mu.Close()
+		if errors.Is(err, errMutexTimeout) {
+			return nil, busy()
 		}
-		if err != syscall.EWOULDBLOCK {
-			f.Close()
+		return nil, err
+	}
+	ticket, tf, err := takeTicket(qd)
+	_ = syscall.Flock(int(mu.Fd()), syscall.LOCK_UN)
+	if err != nil {
+		mu.Close()
+		return nil, err
+	}
+	drop := func() { _ = os.Remove(filepath.Join(qd, ticket)); tf.Close(); mu.Close() }
+	said := false
+	for {
+		slot, err := tryHeadSlot(p, qd, mu, ticket, deadline)
+		if errors.Is(err, errMutexTimeout) {
+			drop()
+			return nil, busy()
+		}
+		if err != nil {
+			drop()
 			return nil, err
 		}
-		if time.Now().After(deadline) {
-			f.Close()
-			return nil, fmt.Errorf("another oxred run holds %s; gave up after %s: wait for it to finish or raise OXRED_LOCK_WAIT", p, lockWait())
+		if slot != nil {
+			_ = os.Remove(filepath.Join(qd, ticket))
+			tf.Close()
+			return func() { _ = syscall.Flock(int(slot.Fd()), syscall.LOCK_UN); slot.Close(); mu.Close() }, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			drop()
+			return nil, busy()
 		}
 		if !said {
-			fmt.Fprintf(stderr, "oxred: waiting for another run (lock %s, up to %s)\n", p, lockWait())
+			fmt.Fprintf(stderr, "oxred: waiting for an oxred run slot (lock %s, up to %s)\n", p, wait)
 			said = true
 		}
-		time.Sleep(2 * time.Second)
+		time.Sleep(min(lockPollInterval, remaining))
 	}
+}
+
+// lockMutex takes the queue mutex without blocking past the deadline: an
+// older binary holds the same file for a whole run, and a stopped holder
+// must not stretch the wait beyond OXRED_LOCK_WAIT.
+func lockMutex(mu *os.File, deadline time.Time) error {
+	for first := true; ; first = false {
+		if !first && !time.Now().Before(deadline) {
+			return errMutexTimeout
+		}
+		err := syscall.Flock(int(mu.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return err
+		}
+		time.Sleep(min(mutexTick, max(time.Until(deadline), 0)))
+	}
+}
+
+// tryHeadSlot runs one queue step under the mutex: when no earlier ticket
+// belongs to a live waiter this run is the head, and it takes the first free
+// slot. (nil, nil) means the run must keep waiting.
+func tryHeadSlot(p, qd string, mu *os.File, ticket string, deadline time.Time) (*os.File, error) {
+	if err := lockMutex(mu, deadline); err != nil {
+		return nil, err
+	}
+	defer func() { _ = syscall.Flock(int(mu.Fd()), syscall.LOCK_UN) }()
+	mySeq, _, _ := parseTicket(ticket)
+	if earlierLiveWaiter(qd, mySeq) {
+		return nil, nil
+	}
+	slot, err := takeSlot(p)
+	if errors.Is(err, syscall.EWOULDBLOCK) {
+		return nil, nil
+	}
+	return slot, err
+}
+
+// takeSlot opens the slot files in order and flocks the first one free;
+// EWOULDBLOCK means every slot is busy.
+func takeSlot(p string) (*os.File, error) {
+	for i := 0; i < lockSlots(); i++ {
+		f, err := os.OpenFile(fmt.Sprintf("%s.%d", p, i), os.O_CREATE|os.O_RDWR, 0o644)
+		if err != nil {
+			return nil, err
+		}
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return f, nil
+		}
+		f.Close()
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, err
+		}
+	}
+	return nil, syscall.EWOULDBLOCK
+}
+
+// queueTicket is one valid queue entry.
+type queueTicket struct {
+	name string
+	seq  int
+}
+
+// readTickets lists the valid tickets oldest first. It is the one reader of
+// the queue directory: sequencing, head selection and reaping all use it, so
+// a stray file (a .DS_Store, a leftover from another tool) is ignored by all
+// three and the order is numeric, never lexical.
+func readTickets(qd string) ([]queueTicket, error) {
+	entries, err := os.ReadDir(qd)
+	if err != nil {
+		return nil, err
+	}
+	var out []queueTicket
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		if seq, _, ok := parseTicket(e.Name()); ok {
+			out = append(out, queueTicket{name: e.Name(), seq: seq})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].seq < out[j].seq })
+	return out, nil
+}
+
+// takeTicket creates this run's ticket under the queue mutex and flocks it,
+// so a reaper (which also runs under the mutex) never sees a live ticket
+// unlocked. The run keeps the returned file open while it is queued.
+func takeTicket(qd string) (string, *os.File, error) {
+	tickets, err := readTickets(qd)
+	if err != nil {
+		return "", nil, err
+	}
+	seq := 1
+	if n := len(tickets); n > 0 {
+		seq = tickets[n-1].seq + 1
+	}
+	name := fmt.Sprintf("%08d-%d", seq, os.Getpid())
+	path := filepath.Join(qd, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", nil, err
+	}
+	// A restrictive umask must not leave a ticket other runs cannot open.
+	err = f.Chmod(0o600)
+	if err == nil {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	}
+	if err != nil {
+		f.Close()
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	return name, f, nil
+}
+
+// earlierLiveWaiter reports whether a ticket older than mySeq belongs to a
+// run that is still queued; when it does not, this run is the head. It is the
+// one place that judges a ticket, and it runs under the queue mutex. A ticket
+// it cannot open is skipped: an entry it cannot judge never blocks the queue.
+// One whose flock it can take belongs to a dead run, whatever its pid has
+// become, and is removed. One held by another descriptor is a live waiter.
+// A directory it cannot read leaves the run waiting.
+func earlierLiveWaiter(qd string, mySeq int) bool {
+	tickets, err := readTickets(qd)
+	if err != nil {
+		return true
+	}
+	for _, t := range tickets {
+		if t.seq >= mySeq {
+			break
+		}
+		path := filepath.Join(qd, t.name)
+		f, err := os.OpenFile(path, os.O_RDONLY, 0)
+		if err != nil {
+			continue
+		}
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		f.Close()
+		switch {
+		case err == nil:
+			_ = os.Remove(path)
+		case errors.Is(err, syscall.EWOULDBLOCK):
+			return true
+		}
+	}
+	return false
+}
+
+// parseTicket splits a ticket name into its sequence number and pid.
+func parseTicket(name string) (seq, pid int, ok bool) {
+	i := strings.IndexByte(name, '-')
+	if i <= 0 {
+		return 0, 0, false
+	}
+	seq, err1 := strconv.Atoi(name[:i])
+	pid, err2 := strconv.Atoi(name[i+1:])
+	if err1 != nil || err2 != nil || seq <= 0 || pid <= 0 {
+		return 0, 0, false
+	}
+	return seq, pid, true
 }
 
 func terminalSafe(s string) string {
