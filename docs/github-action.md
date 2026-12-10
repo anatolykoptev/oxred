@@ -52,6 +52,7 @@ Python: set up Python and the project's venv (or pass `--python PATH`), then `ar
 | `args` | (empty) | Extra oxred flags, word-split on whitespace and passed through verbatim (e.g. `--link node_modules --agent human`). A flag value containing whitespace is not supported. The action owns `--repo`, `--base`, `--head` and `--json`: do not pass them here. |
 | `fail-on` | every verdict that flags a problem (the exact list is the default in [action.yml](../action.yml)) | Comma-separated [verdicts](verdicts.md) that fail the job. `NO_TESTS`, `UNSUPPORTED`, `INCONCLUSIVE` and `NO_PROD_CHANGE` (nothing oxred can judge, as on a docs-only pull request) do not fail it; add them to make them. `none` fails on no verdict. `ERROR`, `USAGE` and a run that wrote no readable verdict always fail the job whatever this list says: oxred could not judge, and a tool failure is not a passing check. |
 | `json-path` | `oxred-report.json` | Where oxred writes its JSON summary, relative to the workspace. |
+| `artifact-name` | the JSON file's name without its extension | The name of the uploaded JSON-report artifact; artifact names must be unique within a workflow run. A caller that feeds `oxred stats --import` from the artifact sets `oxred-${{ github.event.pull_request.number }}` and drops its own upload step, which would otherwise fail with HTTP 409 on the duplicate name. |
 
 ## Outputs
 
@@ -68,7 +69,7 @@ oxred --repo $GITHUB_WORKSPACE --base <base> --head <head> --json <private-repor
 
 - `base` and `head` default to `github.event.pull_request.base.sha` and `github.event.pull_request.head.sha`, so the action needs a `pull_request` event and a checkout with `fetch-depth: 0` so both commits exist in the workspace; with neither the inputs nor the event providing them, it fails with a usage error.
 - The text report (oxred's stderr) is appended to the job summary, fenced.
-- The JSON summary is uploaded as an artifact named after the JSON file without its extension (`oxred-report` by default). A workflow that runs the action more than once gives each run a different `json-path`, which also gives each artifact a different name (artifact names must be unique in a workflow run).
+- The JSON summary is uploaded as an artifact named after the JSON file without its extension (`oxred-report` by default), or under `artifact-name` when that input is set. A workflow that runs the action more than once gives each run a different `json-path` or `artifact-name`, which also gives each artifact a different name (artifact names must be unique in a workflow run).
 - The job fails when the verdict is in `fail-on`, and always on `ERROR`/`USAGE`. The verdict is read from the run's JSON with `jq` (preinstalled on GitHub-hosted runners); oxred writes its report to a private temporary file that is copied to `json-path` after the run, so a report left at `json-path` by an earlier run is never read, and a run that writes no readable verdict fails the job.
 - oxred never modifies the checkout: it runs in a throwaway shared clone ([safety](safety.md)). Its macOS sandbox (`sandbox-exec`) does not apply on GitHub-hosted Linux runners; the JSON records `sandbox: off` there.
 

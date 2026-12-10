@@ -171,6 +171,7 @@ jobs:
           args: --no-history
           fail-on: none
           json-path: oxred-notred-none.json
+          artifact-name: oxred-selftest-named
       - name: Assert the fail-on none outputs
         env:
           VERDICT: ${{ steps.not_red_none.outputs.verdict }}

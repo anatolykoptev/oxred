@@ -67,6 +67,13 @@ inputs:
       each run a different json-path.
     required: false
     default: 'oxred-report.json'
+  artifact-name:
+    description: >-
+      The name of the uploaded JSON-report artifact. Empty (the default)
+      keeps the JSON file's name without its extension. Artifact names
+      must be unique within a workflow run.
+    required: false
+    default: ''
 
 outputs:
   verdict:
@@ -114,6 +121,7 @@ runs:
         OXRED_ARGS: ${{ inputs.args }}
         OXRED_FAIL_ON: ${{ inputs.fail-on }}
         OXRED_JSON: ${{ inputs.json-path }}
+        OXRED_ARTIFACT_NAME: ${{ inputs.artifact-name }}
         OXRED_BASE: ${{ inputs.base }}
         OXRED_HEAD: ${{ inputs.head }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -134,6 +142,18 @@ runs:
           *) json="$GITHUB_WORKSPACE/$json" ;;
         esac
         report="${json%.*}.txt"
+        artifact="$OXRED_ARTIFACT_NAME"
+        if [ -n "$artifact" ]; then
+          case "$artifact" in
+            *[\":\<\>\|\*\?\\/]*|*$'\r'*|*$'\n'*)
+              echo "::error::oxred: artifact-name contains a character GitHub forbids in artifact names"
+              exit 2
+              ;;
+          esac
+        else
+          artifact="$(basename "$json")"
+          artifact="${artifact%.json}"
+        fi
         # oxred writes to fresh private files, published to json-path and the
         # job summary only after the run: a report left at json-path by an
         # earlier run never stands in for this one, and no file of the
@@ -178,8 +198,6 @@ runs:
           fi
           exit "$code"
         fi
-        artifact="$(basename "$json")"
-        artifact="${artifact%.json}"
         {
           echo "verdict=$verdict"
           echo "exit-code=$code"
