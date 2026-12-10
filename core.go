@@ -512,7 +512,9 @@ func run(ctx context.Context, o *options) (*report, error) {
 	// A changed assertion no named test owns is known from the diff alone, so
 	// say so before any test runs: the run could only end UNSUPPORTED later (or
 	// HEAD_FAILS, which hides the reason the change cannot be vouched for).
-	if len(r.staticUnidentified) > 0 && r.hasNonExempt() {
+	// --no-p2p asks for the run without the unidentified-test gate, so it keeps
+	// the run (and its review-only passes) going.
+	if len(r.staticUnidentified) > 0 && r.hasNonExempt() && !o.noP2P {
 		why := r.staticUnidentified
 		more := ""
 		if len(why) > 3 {
