@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.4](https://github.com/anatolykoptev/oxred/compare/v0.2.3...v0.2.4) (2026-12-10)
+
+
+### Fixed
+
+* **history:** refuse a --history path that aliases --json or the host lock ([#77](https://github.com/anatolykoptev/oxred/issues/77)) ([0c868dc](https://github.com/anatolykoptev/oxred/commit/0c868dcf8fd5ead5ba02c16dedeb47664f015f17))
+* **lock:** FIFO-fair host lock with OXRED_SLOTS parallel runs ([#83](https://github.com/anatolykoptev/oxred/issues/83)) ([be43554](https://github.com/anatolykoptev/oxred/commit/be43554ba29b578ce97016518dfd6b6780e22c2a))
+* **recheck:** record a state change when only the PR close time differs ([#69](https://github.com/anatolykoptev/oxred/issues/69)) ([86a20cc](https://github.com/anatolykoptev/oxred/commit/86a20cc7f28b1a69c9744566504d524f20327e9a))
+* **vitest:** unlinked typescript is INCONCLUSIVE with a --link hint; reject --repo OWNER/NAME ([#80](https://github.com/anatolykoptev/oxred/issues/80)) ([f03f610](https://github.com/anatolykoptev/oxred/commit/f03f6101f7bc22dc7d2e8225c7dea91cf8e115a4))
+
 ## [0.2.3](https://github.com/anatolykoptev/oxred/compare/v0.2.2...v0.2.3) (2026-12-10)
 
 
