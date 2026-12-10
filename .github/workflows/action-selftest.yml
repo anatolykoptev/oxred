@@ -161,7 +161,7 @@ jobs:
       - name: Run the action on the NOT_RED fixture with fail-on none
         # A verdict outside fail-on must not fail the job (oxred exits 10
         # here): the step passes, the outputs are set and the JSON is
-        # uploaded (the step's own upload fails when the report is missing).
+        # uploaded (the action's own upload step fails when the report is missing; this workflow does not assert the artifact).
         id: not_red_none
         uses: ./
         with:

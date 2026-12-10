@@ -43,7 +43,9 @@ inputs:
     description: >-
       Extra oxred flags, word-split on whitespace and passed through
       verbatim (e.g. `--link node_modules --agent human`). A flag value
-      containing whitespace is not supported.
+      containing whitespace is not supported. The action owns --repo,
+      --base, --head and --json: do not pass them here (a second --json
+      makes the run fail for want of a readable verdict).
     required: false
     default: ''
   fail-on:
@@ -132,8 +134,13 @@ runs:
           *) json="$GITHUB_WORKSPACE/$json" ;;
         esac
         report="${json%.*}.txt"
-        # A report left by an earlier run must never stand in for this one.
-        rm -f "$json" "$report"
+        # oxred writes to fresh private files, published to json-path and the
+        # job summary only after the run: a report left at json-path by an
+        # earlier run never stands in for this one, and no file of the
+        # caller's is deleted or overwritten before oxred has run.
+        work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oxred-action.XXXXXX")"
+        run_json="$work/report.json"
+        run_report="$work/report.txt"
         # $OXRED_ARGS is word-split on purpose (the input is a flag list), but
         # never glob-expanded against the checkout.
         set -f
@@ -144,7 +151,12 @@ runs:
         # Bash steps run with -e: capture the exit code instead of letting a
         # nonzero verdict end the step before fail-on has been applied.
         code=0
-        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$json" "${extra_args[@]}" 2> "$report" || code=$?
+        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$run_json" ${extra_args[@]+"${extra_args[@]}"} 2> "$run_report" || code=$?
+        # The wrapper owns --repo, --base, --head and --json: a second --json in
+        # args would redirect the report, and the run then fails below for want
+        # of a readable verdict.
+        if [ -s "$run_json" ]; then cp "$run_json" "$json"; fi
+        cp "$run_report" "$report"
         cat "$report"
         {
           echo "### oxred (exit $code)"
@@ -156,8 +168,8 @@ runs:
         # The verdict is the JSON's, never a copy of the exit-code table: this
         # run's report must exist and name one (jq is on GitHub-hosted runners).
         verdict=""
-        if command -v jq > /dev/null 2>&1 && [ -s "$json" ]; then
-          verdict="$(jq -r '.verdict // empty' "$json" 2>/dev/null || true)"
+        if command -v jq > /dev/null 2>&1 && [ -s "$run_json" ]; then
+          verdict="$(jq -r '.verdict // empty' "$run_json" 2>/dev/null || true)"
         fi
         if [ -z "$verdict" ]; then
           echo "::error::oxred wrote no readable verdict to $OXRED_JSON (exit $code; the action needs jq on the runner): the job fails whatever fail-on says"
