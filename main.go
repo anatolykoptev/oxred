@@ -84,6 +84,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs.IntVar(&o.pr, "pr", 0, "pull request number (needs gh)")
 	fs.StringVar(&o.base, "base", "", "base revision")
 	fs.StringVar(&o.head, "head", "", "head revision")
+	fs.StringVar(&o.prTitle, "title", "", "pull request title for the policy stage's title rules and exempt markers (--pr resolves it from GitHub; a --base/--head run passes it here)")
 	fs.Var(&v.prod, "prod", "narrow the production set to this path or dir (repeatable; default: every changed non-test file)")
 	fs.Var(&v.links, "link", "NAME[=SRC]: copy SRC (default REPO/NAME) into the clone, e.g. node_modules or .venv (repeatable; APFS clone/reflink when possible)")
 	fs.StringVar(&o.holdout, "holdout", "", "dir of held-out test files (repo-relative layout) copied in at head only; they must pass both head runs")

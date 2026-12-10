@@ -26,6 +26,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--go-tags TAGS` | build tags for `go test` |
 | `--timeout D` | timeout per test command (default 10m): SIGTERM to the whole process group, SIGKILL 30 s later |
 | `--max-mutants N` | cap on single-unit reverts in the last fallback and, separately, on the line mutants of the changed Go lines (default 16; each pass capped separately) |
+| `--title TEXT` | the pull request title, for the [policy stage](#policy-rules-oxredpolicytoml): title rules and exempt markers read it. `--pr` resolves it from GitHub (an explicit `--title` wins); a `--base`/`--head` run passes it here, and `recheck` passes the current title on its re-runs |
 | `--agent NAME` | who wrote the PR, free text (`qwen4`, `devin`, `sonnet`, `opus`, `human`): recorded in the [history](history.md) as `agent`; `stats --agent` filters on it, and `recheck` re-runs with it because it is part of the stored arguments |
 | `--json FILE` | write the JSON summary there instead of stdout |
 | `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error, and so is the advisory-only `possibly_duplicate_test` |
@@ -93,7 +94,7 @@ when = "scripts/**"          # (100755 → 100644 in git diff --summary fails)
 
 The stage checks the same merge-base..head diff as the tests, and its verdict is folded in after the test verdicts, so a policy failure never replaces a failing test verdict. Its results are the `policy` section of the JSON — one entry per rule: `id`, `kind`, `ok`, `files`, `message`, `exempt_hint` — plus `policy_ok`. A failed rule turns a run that flags nothing (`RED`, `NO_PROD_CHANGE`, `UNSUPPORTED`, `INCONCLUSIVE`) into `POLICY_FAIL` (exit 22); any other verdict is kept (it is already nonzero and flagging) and carries `policy_ok: false`. The history counts the failed rules (`policy_failures`), which `oxred stats` sums. The text report prints one line per failed rule, naming the files and the exempt marker.
 
-Title rules and exempt markers need the PR title, which oxred knows only in `--pr` mode: a `--base`/`--head` run (including `recheck` re-runs, which pin base and head themselves) skips title rules — reported `ok` with a message — and never applies exempt markers.
+Title rules and exempt markers need the PR title: `--pr` resolves it from GitHub, `recheck` passes the current title on its re-runs, and a `--base`/`--head` run gives it with `--title`. Without one, title rules are skipped — reported `ok` with a message — and exempt markers never apply.
 
 ## `oxred stats`
 

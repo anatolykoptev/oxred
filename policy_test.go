@@ -13,6 +13,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -127,6 +128,13 @@ func TestPolicyTitleRule(t *testing.T) {
 	if !p.OK || !strings.Contains(p.Message, "skipped") {
 		t.Errorf("title rule without a title: %+v, want a skip", p)
 	}
+	// --title gives a --base/--head run (the Action, recheck) its title.
+	if p := policyRuleOf(t, f.run("--title", "chore: plain title"), "title-marker"); p.OK {
+		t.Errorf("--title did not reach the title rule: %+v", p)
+	}
+	if p := policyRuleOf(t, f.run("--title", "feat: something"), "title-marker"); !p.OK {
+		t.Errorf("title rule failed on a matching --title: %+v", p)
+	}
 
 	// with when: the rule applies only when the globs changed.
 	fw := newFixture(t, map[string]string{
@@ -155,6 +163,10 @@ func TestPolicyExemptMarker(t *testing.T) {
 	}
 	if r.PolicyOK == nil || !*r.PolicyOK {
 		t.Errorf("policy_ok %v, want true", r.PolicyOK)
+	}
+	// --title gives a --base/--head run the same marker.
+	if p := policyRuleOf(t, f.run("--title", "fix: web change [no-sw-bump]"), "sw-bump"); !p.OK {
+		t.Errorf("--title with the marker did not exempt the rule: %+v", p)
 	}
 	// The same run without the marker still fails (see TestPolicyPairedRule).
 	if p := policyRuleOf(t, runFixturePR(t, f, "fix: web change"), "sw-bump"); p.OK {
@@ -529,6 +541,11 @@ func TestPolicyConfigParse(t *testing.T) {
 		"new_file w/out then or front_matter": "[[rules]]\nid = \"x\"\nkind = \"new_file\"\nwhen = \"a\"\n",
 		"unknown kind":                        "[[rules]]\nid = \"x\"\nkind = \"lint\"\n",
 		"bad glob":                            "[[rules]]\nid = \"x\"\nkind = \"mode\"\nwhen = \"a[\"\n",
+		// a field the kind does not read would do nothing
+		"then_line on new_file": "[[rules]]\nid = \"x\"\nkind = \"new_file\"\nthen = \"a\"\nthen_line = \"b\"\n",
+		"pattern on paired":     "[[rules]]\nid = \"x\"\nkind = \"paired\"\nthen = \"a\"\npattern = \"b\"\n",
+		"then on mode":          "[[rules]]\nid = \"x\"\nkind = \"mode\"\nthen = \"a\"\n",
+		"front_matter on title": "[[rules]]\nid = \"x\"\nkind = \"title\"\npattern = \"a\"\nfront_matter = [\"k\"]\n",
 	} {
 		if _, err := parsePolicyConfig([]byte(src)); err == nil {
 			t.Errorf("%s: parsed, want an error", name)
@@ -671,5 +688,46 @@ func TestPolicyFailGatesNonFlaggingVerdicts(t *testing.T) {
 	// A passing title leaves the verdict alone.
 	if r3 := runFixturePR(t, f, "feat: marker"); r3.Verdict != "NO_PROD_CHANGE" {
 		t.Errorf("passing policy changed the verdict to %s", r3.Verdict)
+	}
+}
+
+// A policy file the base tree has is read or the run errors; only a path the
+// base tree lacks means "no policy".
+func TestPolicyConfigAtBase(t *testing.T) {
+	f := newFixture(t, map[string]string{".oxred/policy.toml": pairedPolicy, "a.txt": "x\n"}, map[string]string{"a.txt": "y\n"})
+	rn := func(repo, base string) *runner { return &runner{rc: &runCtx{repo: repo, base: base}} }
+	if src, ok, err := rn(f.dir, f.base).policyConfigAtBase(context.Background()); err != nil || !ok || !strings.Contains(string(src), "sw-bump") {
+		t.Errorf("config at base: ok=%v err=%v src=%q", ok, err, src)
+	}
+	none := newFixture(t, map[string]string{"a.txt": "x\n"}, map[string]string{"a.txt": "y\n"})
+	if _, ok, err := rn(none.dir, none.base).policyConfigAtBase(context.Background()); err != nil || ok {
+		t.Errorf("no config at base: ok=%v err=%v, want absent without an error", ok, err)
+	}
+	// an unreadable base commit is an error, not an absent policy
+	if _, ok, err := rn(f.dir, strings.Repeat("0", 40)).policyConfigAtBase(context.Background()); err == nil || ok {
+		t.Errorf("unreadable base: ok=%v err=%v, want an error", ok, err)
+	}
+}
+
+// then_line's diff is read for the exact path: a bracketed route file must not
+// pick up a sibling the pathspec would also match.
+func TestDiffHunksPathIsLiteral(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"app/[id]/page.tsx": "a\n",
+		"app/i/page.tsx":    "b\n",
+	}, map[string]string{
+		"app/[id]/page.tsx": "a2\n",
+		"app/i/page.tsx":    "b2\n",
+	})
+	hs, err := diffHunks(context.Background(), f.dir, f.base, "HEAD", "app/[id]/page.tsx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var added []string
+	for _, h := range hs {
+		added = append(added, h.New...)
+	}
+	if len(added) != 1 || added[0] != "a2" {
+		t.Errorf("added lines %v, want only [a2] from app/[id]/page.tsx", added)
 	}
 }

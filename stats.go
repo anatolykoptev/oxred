@@ -29,6 +29,10 @@ var notFlagging = map[string]bool{
 	"USAGE": true, "ERROR": true, "GH_UNAVAILABLE": true,
 }
 
+// toolOutcome lists the verdicts that report the tool, not the change: no
+// finding a policy failure could sit next to.
+var toolOutcome = map[string]bool{"USAGE": true, "ERROR": true, "GH_UNAVAILABLE": true}
+
 func flagsProblem(verdict string) bool {
 	_, known := exitCodes[verdict]
 	return known && !notFlagging[verdict]

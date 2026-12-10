@@ -83,6 +83,14 @@ type policyResult struct {
 	ExemptHint string   `json:"exempt_hint,omitempty"`
 }
 
+// kindFields is the config fields each rule kind reads.
+var kindFields = map[string]struct{ when, then, thenLine, pattern, frontMatter bool }{
+	"paired":   {when: true, then: true, thenLine: true},
+	"title":    {when: true, pattern: true},
+	"new_file": {when: true, then: true, frontMatter: true},
+	"mode":     {when: true},
+}
+
 // parsePolicyConfig parses and validates the config: every id present and
 // unique, a known kind with its required fields, and every glob and regex
 // compiled up front, so a broken rule is a config error and never a surprise
@@ -133,6 +141,18 @@ func parsePolicyConfig(src []byte) (*policyConfig, error) {
 		default:
 			return nil, fmt.Errorf("%s: unknown kind %q (paired, title, new_file, mode)", where, r.Kind)
 		}
+		// A field the rule's kind does not read would be accepted and do
+		// nothing: reject it instead.
+		allow := kindFields[r.Kind]
+		for name, set := range map[string]bool{
+			"when": len(r.When) > 0 && !allow.when, "then": len(r.Then) > 0 && !allow.then,
+			"then_line": r.ThenLine != "" && !allow.thenLine, "pattern": r.Pattern != "" && !allow.pattern,
+			"front_matter": len(r.FrontMatter) > 0 && !allow.frontMatter,
+		} {
+			if set {
+				return nil, fmt.Errorf("%s: %s does not apply to a %s rule", where, name, r.Kind)
+			}
+		}
 		for name, list := range map[string]globs{"when": r.When, "then": r.Then} {
 			for _, pat := range list {
 				if !doublestar.ValidatePattern(pat) {
@@ -164,7 +184,10 @@ func parsePolicyConfig(src []byte) (*policyConfig, error) {
 // with no rules: the stage is skipped and the report carries no policy
 // fields.
 func (r *runner) policyStage(ctx context.Context) error {
-	src, ok := r.rc.bl.get(ctx, r.rc.base, policyConfigPath)
+	src, ok, err := r.policyConfigAtBase(ctx)
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return nil
 	}
@@ -179,14 +202,28 @@ func (r *runner) policyStage(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	okAll := true
-	for _, p := range res {
-		if !p.OK {
-			okAll = false
-		}
-	}
-	r.rep.Policy, r.rep.PolicyOK = res, &okAll
+	r.rep.Policy = res
+	okAll := len(r.rep.policyFailed()) == 0
+	r.rep.PolicyOK = &okAll
 	return nil
+}
+
+// policyConfigAtBase reads the policy file at the base commit. A path that is
+// not in the base tree is "no policy"; a failed tree lookup or blob read is an
+// error, never a silent skip of the stage.
+func (r *runner) policyConfigAtBase(ctx context.Context) ([]byte, bool, error) {
+	ls, err := gitCmd(ctx, r.rc.repo, "ls-tree", "-z", "--full-tree", r.rc.base, "--", policyConfigPath)
+	if err != nil {
+		return nil, false, fmt.Errorf("%s at the base commit: %w", policyConfigPath, err)
+	}
+	if len(ls) == 0 {
+		return nil, false, nil
+	}
+	src, err := gitCmd(ctx, r.rc.repo, "show", r.rc.base+":"+policyConfigPath)
+	if err != nil {
+		return nil, false, fmt.Errorf("%s at the base commit: %w", policyConfigPath, err)
+	}
+	return src, true, nil
 }
 
 // checkPolicy evaluates every rule in config order. An exempt marker present
@@ -269,14 +306,14 @@ func (r *runner) checkPaired(ctx context.Context, rule *policyRule, paths []stri
 }
 
 // checkTitle: the PR title must match pattern, optionally only when the when
-// globs changed. oxred knows the title only in --pr mode; without one the
+// globs changed. oxred knows the title from --pr or --title; without one the
 // rule is skipped, not failed.
 func (r *runner) checkTitle(rule *policyRule, paths []string) (bool, []string, string) {
 	if len(rule.When) > 0 && len(matchGlobs(rule.When, paths)) == 0 {
 		return true, nil, "no changed file matches the trigger globs; the title rule does not apply"
 	}
 	if r.rc.opt.prTitle == "" {
-		return true, nil, "skipped: oxred knows the PR title only in --pr mode"
+		return true, nil, "skipped: no PR title (--pr resolves it, a --base/--head run passes --title)"
 	}
 	if !rule.patternRe.MatchString(r.rc.opt.prTitle) {
 		return false, nil, fmt.Sprintf("PR title %q does not match %q", r.rc.opt.prTitle, rule.Pattern)
@@ -445,13 +482,15 @@ func globMatchesAny(g globs, path string) bool {
 
 func globList(g globs) string { return `"` + strings.Join(g, `" or "`) + `"` }
 
-// policyFailures counts the failed rules of the report.
-func (r *runner) policyFailures() int {
-	n := 0
-	for _, p := range r.rep.Policy {
+// policyFailed lists the ids of the rules that failed: the one place that
+// defines a policy failure, which policy_ok, the verdict, its reason and the
+// history count all read.
+func (rep *report) policyFailed() []string {
+	var ids []string
+	for _, p := range rep.Policy {
 		if !p.OK {
-			n++
+			ids = append(ids, p.ID)
 		}
 	}
-	return n
+	return ids
 }

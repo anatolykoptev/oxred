@@ -30,7 +30,7 @@ const (
 )
 
 var runFlagClass = map[string]argClass{
-	"repo": argReplaced, "pr": argReplaced, "base": argReplaced, "head": argReplaced,
+	"repo": argReplaced, "pr": argReplaced, "base": argReplaced, "head": argReplaced, "title": argVerbatim,
 	"json": argReplaced, "history": argReplaced, "no-history": argReplaced,
 	"prod": argVerbatim, "link": argLink, "holdout": argPath, "exempt": argVerbatim,
 	// --python stays verbatim: oxred resolves a relative interpreter inside the

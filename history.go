@@ -111,11 +111,7 @@ func recordOf(rep *report) histRecord {
 	if rep.LineMutants != nil {
 		h.LineMutantsTried, h.LineMutantsSurvived = rep.LineMutants.Tried, rep.LineMutants.Survived
 	}
-	for _, p := range rep.Policy {
-		if !p.OK {
-			h.PolicyFailures++
-		}
-	}
+	h.PolicyFailures = len(rep.policyFailed())
 	for _, f := range rep.Findings {
 		if h.Findings == nil {
 			h.Findings = map[string]int{}

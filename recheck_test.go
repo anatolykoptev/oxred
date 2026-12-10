@@ -57,7 +57,7 @@ func (f *fakeRerun) run(args []string, meta runMeta) int {
 }
 
 func ghJSON(state, head, merged, closed string) string {
-	return fmt.Sprintf(`{"state":%q,"headRefOid":%q,"baseRefOid":"base1","mergedAt":%q,"closedAt":%q}`, state, head, merged, closed)
+	return fmt.Sprintf(`{"state":%q,"headRefOid":%q,"baseRefOid":"base1","mergedAt":%q,"closedAt":%q,"title":"feat: a PR title"}`, state, head, merged, closed)
 }
 
 var recheckNow = time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
@@ -123,7 +123,9 @@ func TestRecheckHeadChangedRerunsUnderThePlannedIdentity(t *testing.T) {
 		t.Errorf("meta = %+v, want %+v", rr.metas[0], want)
 	}
 	got := rr.args[0]
-	for _, w := range []string{"--base=base1", "--head=new2", "--repo=/work/acme/widget"} {
+	// the policy stage's title rules need the title, which the pinned re-run
+	// cannot look up itself
+	for _, w := range []string{"--base=base1", "--head=new2", "--repo=/work/acme/widget", "--title=feat: a PR title"} {
 		if !contains(got, w) {
 			t.Errorf("args lack %s: %v", w, got)
 		}

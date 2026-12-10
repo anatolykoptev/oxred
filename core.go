@@ -326,7 +326,9 @@ func resolveRefs(ctx context.Context, o *options) (base, head string, err error)
 			return "", "", e
 		}
 		o.prRepo = prRepoFromURL(v.URL)
-		o.prTitle = v.Title
+		if o.prTitle == "" {
+			o.prTitle = v.Title // an explicit --title wins
+		}
 		return v.BaseRefOid, v.HeadRefOid, nil
 	}
 	return o.base, o.head, nil
@@ -500,25 +502,24 @@ func run(ctx context.Context, o *options) (*report, error) {
 	return r.finish(r.overall()), nil
 }
 
-// policyReplaces lists the verdicts a failed policy rule turns into
-// POLICY_FAIL: the ones that do not flag a problem with the change (a pass,
-// or nothing oxred could judge). Every other verdict is already nonzero and
-// flagging, so it is kept (POLICY_FAIL would hide it) and policy_ok: false
-// plus the policy section carry the failure. ERROR and USAGE are tool
-// outcomes and stay too.
-var policyReplaces = map[string]bool{"RED": true, "NO_PROD_CHANGE": true, "UNSUPPORTED": true, "INCONCLUSIVE": true}
+// policyReplaces reports whether a failed policy rule turns this verdict into
+// POLICY_FAIL: the ones that do not flag a problem with the change (a pass, or
+// nothing oxred could judge: RED, NO_PROD_CHANGE, UNSUPPORTED, INCONCLUSIVE),
+// derived from the verdict classification in stats.go. Every other verdict is
+// already nonzero and flagging, so it is kept (POLICY_FAIL would hide it) and
+// policy_ok: false plus the policy section carry the failure; the tool
+// outcomes stay too.
+func policyReplaces(verdict string) bool {
+	_, known := exitCodes[verdict]
+	return known && notFlagging[verdict] && !toolOutcome[verdict]
+}
 
 // policyVerdict applies the policy stage to the decided verdict. finish calls
 // it, so every way a run ends (the early returns included) honours the stage.
 func (r *runner) policyVerdict(verdict, reason string) (string, string) {
-	if !policyReplaces[verdict] || r.policyFailures() == 0 {
+	ids := r.rep.policyFailed()
+	if !policyReplaces(verdict) || len(ids) == 0 {
 		return verdict, reason
-	}
-	var ids []string
-	for _, p := range r.rep.Policy {
-		if !p.OK {
-			ids = append(ids, p.ID)
-		}
 	}
 	return "POLICY_FAIL", fmt.Sprintf("%d of %d rule(s) in %s failed: %s", len(ids), len(r.rep.Policy), policyConfigPath, strings.Join(ids, ", "))
 }
