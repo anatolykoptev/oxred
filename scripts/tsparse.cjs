@@ -1,17 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // oxred: list vitest tests in one spec file with their line extents,
-// using the repo's own `typescript` package. Usage: node tsparse.cjs ROOT FILE
+// using the repo's own `typescript` package. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT
 // Prints {"tests":[{name,start,end,body,refs}],"helpers":{name:text}}.
 'use strict'
 const fs = require('fs')
 const path = require('path')
-const [root, file] = process.argv.slice(2)
-let ts
+const [root, file, unresolvedExit] = process.argv.slice(2)
+// Exits UNRESOLVED_EXIT (given by oxred, the one definition of it) when
+// typescript does not resolve from ROOT; exit 3 when it resolves but cannot be
+// used. oxred classifies from these statuses only.
+let tsPath
 try {
-  ts = require(require.resolve('typescript', { paths: [root] }))
+  tsPath = require.resolve('typescript', { paths: [root] })
 } catch (e) {
   process.stderr.write('typescript not resolvable from ' + root + ': ' + e.message + '\n')
+  process.exit(Number(unresolvedExit))
+}
+let ts
+try {
+  ts = require(tsPath)
+} catch (e) {
+  process.stderr.write('typescript at ' + tsPath + ' failed to load: ' + e.message + '\n')
   process.exit(3)
 }
 if (typeof ts.createSourceFile !== 'function') {
