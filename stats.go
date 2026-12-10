@@ -228,7 +228,11 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 		}
 		t := prTimeline(recs, opts, r, n)
 		if *asJSON {
-			b, _ := json.MarshalIndent(t, "", "  ")
+			b, err := marshalReport(t)
+			if err != nil {
+				fmt.Fprintln(stderr, "oxred stats:", err)
+				return exitCodes["ERROR"]
+			}
 			fmt.Fprintln(stdout, string(b))
 		} else {
 			writeTimeline(stdout, t)
@@ -241,7 +245,11 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 		s.Since = *since
 	}
 	if *asJSON {
-		b, _ := json.MarshalIndent(s, "", "  ")
+		b, err := marshalReport(s)
+		if err != nil {
+			fmt.Fprintln(stderr, "oxred stats:", err)
+			return exitCodes["ERROR"]
+		}
 		fmt.Fprintln(stdout, string(b))
 	} else {
 		writeStats(stdout, s)
