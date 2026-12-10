@@ -176,7 +176,8 @@ front_matter = ["title", "updated"]
 	}, map[string]string{
 		"docs/plan.md": "# Plan\n\nno front matter here\n",
 	})
-	// Added doc without the INDEX change and without front matter: fails.
+	// Added doc without the INDEX change and without front matter: fails on
+	// both counts.
 	p := policyRuleOf(t, f.run(), "docs-index")
 	if p.OK {
 		t.Errorf("new_file rule passed: %+v", p)
@@ -184,8 +185,31 @@ front_matter = ["title", "updated"]
 	if !contains(p.Files, "docs/plan.md") {
 		t.Errorf("files %v, want docs/plan.md", p.Files)
 	}
-	if !strings.Contains(p.Message, "title") || !strings.Contains(p.Message, "updated") {
-		t.Errorf("message lacks the missing keys: %q", p.Message)
+	if !strings.Contains(p.Message, "title") || !strings.Contains(p.Message, "updated") || !strings.Contains(p.Message, "docs/INDEX.md") {
+		t.Errorf("message lacks the missing keys or the INDEX requirement: %q", p.Message)
+	}
+
+	// Each requirement alone fails the rule. then: front matter complete, INDEX.md untouched.
+	withFM := "---\ntitle: Plan\nupdated: 2026-12-09\n---\n\n# Plan\n"
+	fThen := newFixture(t, map[string]string{
+		".oxred/policy.toml": cfg,
+		"docs/INDEX.md":      "# Index\n",
+	}, map[string]string{"docs/plan.md": withFM})
+	p = policyRuleOf(t, fThen.run(), "docs-index")
+	if p.OK || !contains(p.Files, "docs/plan.md") || !strings.Contains(p.Message, "docs/INDEX.md") {
+		t.Errorf("new_file rule ignored the missing then file: %+v", p)
+	}
+	// front_matter: INDEX.md changes, the new file has no front matter.
+	fFM := newFixture(t, map[string]string{
+		".oxred/policy.toml": cfg,
+		"docs/INDEX.md":      "# Index\n",
+	}, map[string]string{
+		"docs/INDEX.md": "# Index\n- plan\n",
+		"docs/plan.md":  "# Plan\n",
+	})
+	p = policyRuleOf(t, fFM.run(), "docs-index")
+	if p.OK || !strings.Contains(p.Message, "front-matter") {
+		t.Errorf("new_file rule ignored the missing front matter: %+v", p)
 	}
 
 	// Passing: INDEX.md changes and the new file carries both keys.
