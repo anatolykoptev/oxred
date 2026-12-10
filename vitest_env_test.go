@@ -11,6 +11,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -276,36 +277,41 @@ func TestVitestHintSkipsExplicitLink(t *testing.T) {
 }
 
 // tsFixture: wsFixture without the fx-dep import, plus a typescript package
-// under dir (relative to the caller's checkout) with the given index.js ("" =
-// manifest only, no entry file).
-func tsFixture(t *testing.T, dir, index string) *fixture {
+// in the caller's checkout whose entry writes marker (an absolute path) when
+// anything loads it, and exports createSourceFile.
+func tsFixture(t *testing.T, marker string) *fixture {
 	t.Helper()
 	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
-	ts := filepath.Join(f.dir, dir, "node_modules", "typescript")
-	if err := os.MkdirAll(ts, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ts, "package.json"), []byte("{\"name\":\"typescript\",\"main\":\"index.js\"}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if index != "" {
-		if err := os.WriteFile(filepath.Join(ts, "index.js"), []byte(index), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+	writeTS(t, filepath.Join(f.dir, "node_modules"), "require('fs').writeFileSync("+strconv.Quote(marker)+", 'loaded')\nexports.createSourceFile = function () {}\n")
 	return f
 }
 
-const tsStubLoadable = "exports.createSourceFile = function () {}\n"
+// writeTS creates nm/typescript with the given entry.
+func writeTS(t *testing.T, nm, index string) {
+	t.Helper()
+	ts := filepath.Join(nm, "typescript")
+	if err := os.MkdirAll(ts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, c := range map[string]string{"package.json": "{\"name\":\"typescript\",\"main\":\"index.js\"}\n", "index.js": index} {
+		if err := os.WriteFile(filepath.Join(ts, name), []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 // typescript lives only in the caller's checkout: the clone has no
-// node_modules, so tsparse cannot resolve it while parsing the spec. That is
-// an environment gap naming --link, not an ERROR; linking gives the verdict.
-// Mutation: drop the errors.As branch after identify in core.go (or make
-// tsGap return a plain error) and this fails by assertion (ERROR, exit 3).
+// node_modules, so the sandboxed tsparse cannot resolve it. That is an
+// environment gap naming --link, not an ERROR; linking gives the verdict. The
+// verdict comes from the clone-side run alone: the caller's typescript (whose
+// entry writes a marker when loaded) is never loaded or run by oxred.
+// Mutations: drop the errors.As branch after identify in core.go and this
+// fails by assertion (ERROR); load the caller's typescript from tsGap and the
+// marker check fails.
 func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
 	nm := nodeModules(t)
-	f := tsFixture(t, ".", tsStubLoadable)
+	marker := filepath.Join(t.TempDir(), "caller-typescript-loaded")
+	f := tsFixture(t, marker)
 	r := f.run()
 	if r.Verdict != "INCONCLUSIVE" || r.ExitCode != 19 {
 		t.Fatalf("verdict %s exit %d (%s), want INCONCLUSIVE 19", r.Verdict, r.ExitCode, r.Reason)
@@ -315,44 +321,40 @@ func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
 			t.Errorf("reason %q does not contain %q", r.Reason, want)
 		}
 	}
-	// the hint works
-	r = f.run("--link", "node_modules="+nm)
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("oxred loaded the caller's typescript (marker written): nothing in the caller's tree may run")
+	}
+	r = f.run("--link", "node_modules="+nm) // the hint works
 	expect(t, r, "RED", map[string]string{"abs of a negative": vRed})
 }
 
-// The caller's own typescript is broken (manifest without its entry file, or
-// an entry that throws on load): linking cannot repair it, so it is an ERROR,
-// not an environment gap.
-// Mutation: make callerTypescriptDir test only for the manifest and both
-// subtests fail by assertion (INCONCLUSIVE).
-func TestVitestParseBrokenCallerTypescriptErrors(t *testing.T) {
-	for name, index := range map[string]string{"manifest_only": "", "load_throws": "throw new Error('boom')\n"} {
-		t.Run(name, func(t *testing.T) {
-			r := tsFixture(t, ".", index).run()
-			if r.Verdict != "ERROR" || !strings.Contains(r.Error, "install typescript") {
-				t.Fatalf("verdict %s error %q, want ERROR naming the install", r.Verdict, r.Error)
-			}
-		})
-	}
-}
-
-// --js-root web with typescript hoisted to the repo root: the link to pass is
-// the root node_modules, not web/node_modules.
-// Mutation: derive the name from --js-root again and this fails by assertion.
-func TestVitestParseHoistedTypescriptNamesRootLink(t *testing.T) {
-	f := tsFixture(t, ".", tsStubLoadable)
+// The reason carries no derived path: with --js-root web and a hoisted
+// install it names the workspace root, and an explicit --link whose source
+// lacks typescript is called out.
+// Mutation: derive the link name from --js-root again and the first check
+// fails by assertion.
+func TestVitestParseTypescriptReasonWording(t *testing.T) {
+	f := tsFixture(t, filepath.Join(t.TempDir(), "m"))
 	r := f.run("--js-root", "web")
-	if r.Verdict != "INCONCLUSIVE" || !strings.Contains(r.Reason, "--link node_modules[=SRC]") || strings.Contains(r.Reason, "web/node_modules") {
-		t.Fatalf("verdict %s reason %q, want INCONCLUSIVE naming --link node_modules only", r.Verdict, r.Reason)
+	if r.Verdict != "INCONCLUSIVE" || !strings.Contains(r.Reason, "workspace root") || strings.Contains(r.Reason, "web/node_modules") {
+		t.Fatalf("verdict %s reason %q, want INCONCLUSIVE naming the workspace root only", r.Verdict, r.Reason)
+	}
+	r = f.run("--link", "node_modules="+t.TempDir())
+	if r.Verdict != "INCONCLUSIVE" || !strings.Contains(r.Reason, "lacks typescript") {
+		t.Fatalf("verdict %s reason %q, want INCONCLUSIVE saying the link source lacks typescript", r.Verdict, r.Reason)
 	}
 }
 
-// typescript missing from the caller's checkout too: linking cannot help, so
-// it stays an ERROR whose message says to install it.
-func TestVitestParseNoTypescriptAnywhereErrors(t *testing.T) {
+// typescript resolves in the clone but throws on load: not a link gap, so an
+// ERROR, never INCONCLUSIVE.
+// Mutation: make tsparse exit with the unresolved status on a load failure
+// and this fails by assertion.
+func TestVitestParseTypescriptLoadFailureErrors(t *testing.T) {
 	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
-	r := f.run()
-	if r.Verdict != "ERROR" || !strings.Contains(r.Error, "install typescript") {
-		t.Fatalf("verdict %s error %q, want ERROR naming the install", r.Verdict, r.Error)
+	bad := t.TempDir()
+	writeTS(t, bad, "throw new Error('boom')\n")
+	r := f.run("--link", "node_modules="+bad)
+	if r.Verdict != "ERROR" || !strings.Contains(r.Error, "failed to load") {
+		t.Fatalf("verdict %s error %q, want ERROR naming the load failure", r.Verdict, r.Error)
 	}
 }

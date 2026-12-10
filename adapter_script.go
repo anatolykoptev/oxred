@@ -8,11 +8,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
-	"time"
 )
 
 //go:embed scripts/tsparse.cjs scripts/pyparse.py
@@ -29,61 +28,30 @@ type scriptOut struct {
 	Helpers map[string]string `json:"helpers"`
 }
 
-// tsExitUnresolvable is scripts/tsparse.cjs's exit status when `typescript`
-// does not resolve from the js root of the clone (its stderr text is free).
+// tsExitUnresolvable is the exit status oxred asks scripts/tsparse.cjs to use
+// when `typescript` does not resolve from the js root of the clone (defined
+// here once and passed as an argument; the stderr text is free).
 const tsExitUnresolvable = 4
 
-// tsProbe loads typescript from the directory in argv[1] exactly as tsparse
-// does and exits 0 only when its JS compiler API is usable.
-const tsProbe = `try { const t = require(require.resolve('typescript', { paths: [process.argv[1]] })); process.exit(typeof t.createSourceFile === 'function' ? 0 : 1) } catch (e) { process.exit(1) }`
-
-// envGapError: the run cannot judge because the clone lacks a dependency the
-// caller's checkout has (an unlinked node_modules). It ends the run as
-// INCONCLUSIVE with the reason, like a vitest collection error does.
+// envGapError: the run cannot judge because the clone has no typescript (an
+// unlinked node_modules). It ends the run as INCONCLUSIVE with the reason,
+// like a vitest collection error does. It is decided from the sandboxed
+// parse inside the clone alone: nothing in the caller's tree is read or run.
 type envGapError struct{ reason string }
 
 func (e *envGapError) Error() string { return e.reason }
 
-// callerTypescriptDir returns the repo-relative directory (js root up to the
-// repo root) from which the caller's checkout resolves AND loads a usable
-// typescript, "" when none does. A manifest alone, or a package that fails to
-// load, does not count: it is the caller's own broken install, not a link gap.
-func (rc *runCtx) callerTypescriptDir(ctx context.Context) string {
-	for d := filepath.Join(rc.repo, rc.opt.jsRoot); ; d = filepath.Dir(d) {
-		if dirExists(filepath.Join(d, "node_modules", "typescript")) {
-			pctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			cmd := exec.CommandContext(pctx, "node", "-e", tsProbe, d)
-			cmd.Dir = d
-			cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
-			err := cmd.Run()
-			cancel()
-			if err == nil {
-				rel, _ := filepath.Rel(rc.repo, d)
-				return filepath.ToSlash(rel)
-			}
-		}
-		if d == rc.repo || d == filepath.Dir(d) {
-			return ""
+// tsGap is the reason for a tsparse "typescript not resolvable" status.
+func (rc *runCtx) tsGap(path string) error {
+	fix := "pass --link node_modules[=SRC] naming an install that has typescript (the workspace root when it is hoisted)"
+	for _, l := range rc.opt.links {
+		name, _, _ := strings.Cut(l, "=")
+		if filepath.Base(filepath.Clean(name)) == "node_modules" {
+			fix = "the source of your --link " + name + " lacks typescript: replace it with an install that has it (the workspace root when it is hoisted)"
+			break
 		}
 	}
-}
-
-// tsGap classifies a tsparse "typescript not resolvable" failure. When the
-// caller's checkout resolves and loads typescript and the clone does not,
-// that is an environment gap naming the --link of the directory that holds it
-// (or the link source to replace). When the caller lacks it too, linking
-// cannot help: a plain error that says to install it first.
-func (rc *runCtx) tsGap(ctx context.Context, path string, stderr []byte) error {
-	d := rc.callerTypescriptDir(ctx)
-	if d == "" {
-		return fmt.Errorf("parse %s: %s; install typescript (<= 6) in the checkout, then pass --link %s", path, strings.TrimSpace(tail(string(stderr), 10)), nodeModulesName(filepath.ToSlash(filepath.Clean(rc.opt.jsRoot))))
-	}
-	name := nodeModulesName(d)
-	fix := "pass --link " + name + "[=SRC]"
-	if rc.linksNodeModules(d) {
-		fix = "replace the source of your --link " + name + " (it lacks typescript)"
-	}
-	return &envGapError{reason: fmt.Sprintf("cannot parse %s: typescript resolves in the caller's checkout but not in the clone (an environment failure, not a test failure): %s", path, fix)}
+	return &envGapError{reason: fmt.Sprintf("cannot parse %s: typescript is not resolvable in the clone (an environment failure, not a test failure): %s", path, fix)}
 }
 
 // parseWithScript writes src to a temp file and runs an embedded parser.
@@ -101,7 +69,7 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 	}
 	args := append(append([]string{}, argsBefore...), sp)
 	if script == "scripts/tsparse.cjs" {
-		args = append(args, rc.jsRoot(), tmp)
+		args = append(args, rc.jsRoot(), tmp, strconv.Itoa(tsExitUnresolvable))
 	} else {
 		args = append(args, tmp)
 	}
@@ -111,7 +79,7 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 	}
 	if pr.Exit != 0 {
 		if script == "scripts/tsparse.cjs" && pr.Exit == tsExitUnresolvable {
-			return parsed{}, rc.tsGap(ctx, path, pr.Stderr)
+			return parsed{}, rc.tsGap(path)
 		}
 		return parsed{}, fmt.Errorf("parse %s: %s", path, tail(string(pr.Stderr), 10))
 	}
