@@ -48,15 +48,43 @@ type statsOut struct {
 	// PolicyFailures sums the history records' policy_failures counts: the
 	// .oxred/policy.toml rules that failed across the filtered runs, on any
 	// verdict. Absent when none failed.
-	PolicyFailures int                     `json:"policy_failures,omitempty"`
-	ByVerdict      map[string]int          `json:"by_verdict"`
-	ByRepo         map[string]repoStat     `json:"by_repo"`
-	ByWeek         map[string]repoStat     `json:"by_week"`
-	Trend          []weekStat              `json:"trend"` // the last trendWeeks weeks of by_week, oldest first
-	PRs            prStats                 `json:"prs"`
-	Outcomes       outcomeStats            `json:"outcomes"`
-	Attempts       attemptStats            `json:"attempts"`
-	ByAgent        map[string]attemptStats `json:"by_agent"`
+	PolicyFailures int            `json:"policy_failures,omitempty"`
+	ByVerdict      map[string]int `json:"by_verdict"`
+	// ByReason counts the runs that are not RED by reason class (reason.go),
+	// each with its kind: environment, caller, tool_limit, tool_bug, unknown
+	// (a run recorded before reasons existed) or change. NonVerdicts is the
+	// runs of the first five kinds: those that ended without a verdict about
+	// the change's tests.
+	ByReason    map[string]reasonStat   `json:"by_reason"`
+	NonVerdicts int                     `json:"non_verdicts"`
+	ByRepo      map[string]repoStat     `json:"by_repo"`
+	ByWeek      map[string]repoStat     `json:"by_week"`
+	Trend       []weekStat              `json:"trend"` // the last trendWeeks weeks of by_week, oldest first
+	PRs         prStats                 `json:"prs"`
+	Outcomes    outcomeStats            `json:"outcomes"`
+	Attempts    attemptStats            `json:"attempts"`
+	ByAgent     map[string]attemptStats `json:"by_agent"`
+}
+
+type reasonStat struct {
+	Kind string `json:"kind"`
+	Runs int    `json:"runs"`
+}
+
+// classOfRecord is the reason class of a history row: the recorded one, else
+// the one its verdict fixes, else unrecorded (a version 1 ERROR, INCONCLUSIVE
+// or HEAD_FAILS). "" for a RED run.
+func classOfRecord(r histRecord) string {
+	if r.Verdict == "RED" {
+		return ""
+	}
+	if _, ok := classKind[r.ReasonClass]; ok {
+		return r.ReasonClass
+	}
+	if c := verdictClass(r.Verdict); c != "" {
+		return c
+	}
+	return classUnrecorded
 }
 
 type repoStat struct {
@@ -85,7 +113,7 @@ func computeStats(recs []histRecord, since time.Time, repo, owner string) statsO
 }
 
 func computeStatsOpts(recs []histRecord, o statsOpts) statsOut {
-	s := statsOut{ByVerdict: map[string]int{}, ByRepo: map[string]repoStat{}, ByWeek: map[string]repoStat{}, ByAgent: map[string]attemptStats{}}
+	s := statsOut{ByVerdict: map[string]int{}, ByReason: map[string]reasonStat{}, ByRepo: map[string]repoStat{}, ByWeek: map[string]repoStat{}, ByAgent: map[string]attemptStats{}}
 	filtered := filterRecords(recs, o)
 	for _, r := range filtered {
 		if isStateSource(r.Source) { // a state record is not a run
@@ -94,6 +122,15 @@ func computeStatsOpts(recs []histRecord, o statsOpts) statsOut {
 		s.Runs++
 		s.ByVerdict[r.Verdict]++
 		s.PolicyFailures += r.PolicyFailures
+		if c := classOfRecord(r.histRecord); c != "" {
+			rs := s.ByReason[c]
+			rs.Kind = classKind[c]
+			rs.Runs++
+			s.ByReason[c] = rs
+			if nonVerdictKind[rs.Kind] {
+				s.NonVerdicts++
+			}
+		}
 		wk := isoWeek(r.at)
 		rs, ws := s.ByRepo[r.Repo], s.ByWeek[wk]
 		rs.Runs++
@@ -128,6 +165,7 @@ func writeStats(w io.Writer, s statsOut) {
 	fmt.Fprintln(w)
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
 	writeOutcomes(tw, s)
+	writeReasons(tw, s)
 	fmt.Fprintln(tw, "VERDICT\tRUNS\tFLAGS")
 	vs := sortedKeys(s.ByVerdict)
 	sort.SliceStable(vs, func(i, j int) bool { return s.ByVerdict[vs[i]] > s.ByVerdict[vs[j]] })
@@ -149,6 +187,32 @@ func writeStats(w io.Writer, s statsOut) {
 		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\n", k, s.ByWeek[k].Runs, s.ByWeek[k].Flagged, s.ByWeek[k].Fixed)
 	}
 	tw.Flush()
+}
+
+// writeReasons prints the runs that are not RED by reason, environment first,
+// so a run the caller can fix is not read as a limit of oxred.
+func writeReasons(tw io.Writer, s statsOut) {
+	if len(s.ByReason) == 0 {
+		return
+	}
+	fmt.Fprintf(tw, "WITHOUT A VERDICT ON THE CHANGE: %d runs\n", s.NonVerdicts)
+	fmt.Fprintln(tw, "REASON\tKIND\tRUNS")
+	rank := map[string]int{}
+	for i, k := range kindOrder {
+		rank[k] = i
+	}
+	cs := sortedKeys(s.ByReason)
+	sort.SliceStable(cs, func(i, j int) bool {
+		a, b := s.ByReason[cs[i]], s.ByReason[cs[j]]
+		if rank[a.Kind] != rank[b.Kind] {
+			return rank[a.Kind] < rank[b.Kind]
+		}
+		return a.Runs > b.Runs
+	})
+	for _, c := range cs {
+		fmt.Fprintf(tw, "%s\t%s\t%d\n", c, s.ByReason[c].Kind, s.ByReason[c].Runs)
+	}
+	fmt.Fprintln(tw)
 }
 
 func sortedKeys[V any](m map[string]V) []string {

@@ -597,8 +597,9 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 				}
 			}
 			envReason := ""
+			envBrief := briefUnspecified
 			if mod != "" {
-				envReason = pytestImportReason(mod, r.rc.python())
+				envReason, envBrief = pytestImportReason(mod, r.rc.python()), briefPytestImport
 			} else if tg.ad.name() == "vitest" && a.O == oError && b.O == oError {
 				// Both head runs must be environment errors, each judged on
 				// its own: one run that passed or failed an assertion is a
@@ -606,11 +607,11 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 				// Mutation: see vitestEnvReason, and TestVitestMixedHeadRunsHeadFails.
 				ra, rb := vitestEnvReason(r.rc, tg.unit, a.Msg), vitestEnvReason(r.rc, tg.unit, b.Msg)
 				if ra != "" && rb != "" {
-					envReason = ra
+					envReason, envBrief = ra, briefVitestImport
 				}
 			}
 			if envReason != "" {
-				tg.tr.Verdict, tg.tr.Reason = vInconclusive, envReason
+				tg.tr.Verdict, tg.tr.Reason, tg.tr.env, tg.tr.envBrief = vInconclusive, envReason, true, envBrief
 			} else {
 				tg.tr.Verdict, tg.tr.Reason = vHeadFails, "build/collection/setup error at head"
 				if tg.ad.name() == "vitest" && a.O == oError {
@@ -1002,7 +1003,7 @@ func (r *runner) holdoutVerdict(a, b runResult) {
 
 // overall folds per-test verdicts. Strict: RED only if every non-exempt
 // diff-derived test is RED.
-func (r *runner) overall() (string, string) {
+func (r *runner) overall() (string, reasonText) {
 	count := map[string]int{}
 	var considered []*target
 	headBad := 0
@@ -1028,32 +1029,55 @@ func (r *runner) overall() (string, string) {
 	}
 	switch {
 	case headBad > 0:
-		return "HEAD_FAILS", fmt.Sprintf("%d test(s) fail or flake at head", headBad)
+		return "HEAD_FAILS", reasonf("%d test(s) fail or flake at head", headBad)
 	case n == 0:
 		return "NO_TESTS", "every diff-derived test is exempted"
 	case r.rep.Holdout != nil && r.rep.Holdout.Status == "fail":
 		return "HOLDOUT_FAILS", "held-out tests fail at head: the change does not generalise beyond the change's own tests"
 	case len(r.unidentified) > 0 || len(r.unsupportedTests) > 0:
-		return "UNSUPPORTED", fmt.Sprintf("the change adds tests oxred cannot address (%d unidentified, %d in unsupported languages): it cannot vouch for them", len(r.unidentified), len(r.unsupportedTests))
+		return "UNSUPPORTED", reasonf("the change adds tests oxred cannot address (%d unidentified, %d in unsupported languages): it cannot vouch for them", len(r.unidentified), len(r.unsupportedTests))
 	case regressions > 0:
-		return "REGRESSION", fmt.Sprintf("%d pre-existing test(s) passed at the merge-base and fail at head", regressions)
+		return "REGRESSION", reasonf("%d pre-existing test(s) passed at the merge-base and fail at head", regressions)
 	case count[vSkipped]+count[vAbsent] == n:
 		return "NO_TESTS", "every diff-derived test is skipped or never ran"
 	case count[vNoProd] == n-count[vSkipped]-count[vAbsent]:
 		return "NO_PROD_CHANGE", noProdReason
 	case count[vRed] == n:
 		if gated := r.gatingFindings(); len(gated) > 0 {
-			return "FLAGGED", "every test is RED, but --fail-on findings fired: " + strings.Join(gated, ", ")
+			return "FLAGGED", reasonf("every test is RED, but --fail-on findings fired: %s", strings.Join(gated, ", "))
 		}
-		return "RED", fmt.Sprintf("all %d diff-derived test(s) fail on the reverted production code", n)
+		return "RED", reasonf("all %d diff-derived test(s) fail on the reverted production code", n)
 	case count[vRed] > 0:
-		return "PARTIAL", fmt.Sprintf("%d of %d test(s) guard the change; not guarding: %s", count[vRed], n, strings.Join(r.rep.NotGuarding, "; "))
+		return "PARTIAL", reasonf("%d of %d test(s) guard the change; not guarding: %s", count[vRed], n, strings.Join(r.rep.NotGuarding, "; "))
 	case count[vBuildOnly] == n-count[vSkipped]-count[vAbsent]:
 		return "BUILD_ONLY", "the tests fail on the reverted code only because it does not build/import"
 	case count[vInconclusive] > 0 && count[vNotRed] == 0:
+		// An environment gap is the run's reason in its own words (the
+		// report keeps the full text, envDetail; the history gets the fixed
+		// brief); the revert text below is for a revert that does not build.
+		for _, tg := range considered {
+			if tg.tr.env {
+				return "INCONCLUSIVE", tg.tr.envBrief
+			}
+		}
 		return "INCONCLUSIVE", "revert does not build; needs a named call-site mutation (see the tests' reasons for the units tried)"
 	}
 	return "NOT_RED", "no diff-derived test fails on the reverted production code"
+}
+
+// envDetail is the report's reason for an INCONCLUSIVE run decided by an
+// environment gap: the first such test's own text, which names the package and
+// the --link to pass. Empty for any other verdict.
+func (r *runner) envDetail(verdict string) string {
+	if verdict != "INCONCLUSIVE" {
+		return ""
+	}
+	for _, tg := range r.targets {
+		if tg.tr.env && !tg.tr.Exempt {
+			return tg.tr.Reason
+		}
+	}
+	return ""
 }
 
 // gatingFindings are the --fail-on detectors that fired.
@@ -1154,6 +1178,9 @@ func (r *runner) findUnidentified(baseRes, headA runResult) {
 		atBase[key(u, baseTestName(n))] = true
 	}
 	seen := map[string]bool{}
+	// r.unidentified already holds the diff-side entries (identify); only the
+	// ones found here get this finding, or each diff-side one is reported twice.
+	first := len(r.unidentified)
 	for k := range headA.Tests {
 		u, n := splitKey(k)
 		bk := key(u, baseTestName(n))
@@ -1163,8 +1190,8 @@ func (r *runner) findUnidentified(baseRes, headA runResult) {
 		seen[bk] = true
 		r.unidentified = append(r.unidentified, bk)
 	}
-	sort.Strings(r.unidentified)
-	for _, k := range r.unidentified {
+	sort.Strings(r.unidentified[first:])
+	for _, k := range r.unidentified[first:] {
 		u, n := splitKey(k)
 		r.rep.Findings = append(r.rep.Findings, finding{Detector: "unidentified_test", File: u, Test: n,
 			Text: "new test reported by the runner but not found in the diff", Note: "suite method, TestCase class, Fuzz/Example or a computed name: oxred cannot check it"})

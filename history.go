@@ -24,7 +24,7 @@ import (
 // share: append-only, one self-contained record per line, readable with jq).
 // `oxred stats` reads it back. See docs/cli.md.
 
-const historyVersion = 1
+const historyVersion = 2 // 2: reason_class and reason on every non-RED run; version 1 rows are read as before
 
 // histRecord is one line of the history file. Field names are a contract with
 // existing history files: add fields, never rename.
@@ -57,6 +57,12 @@ type histRecord struct {
 	PolicyFailures int            `json:"policy_failures,omitempty"`
 	Findings       map[string]int `json:"findings,omitempty"` // detector -> hits
 	DurationS      float64        `json:"duration_s"`
+	// ReasonClass and Reason say why a run that is not RED ended as it did: a
+	// stable class (reason.go) and oxred's own short message (one line, no
+	// home paths). Reason is a reasonText: free text of a report cannot be
+	// assigned to it. Absent on RED runs and on version 1 rows.
+	ReasonClass string     `json:"reason_class,omitempty"`
+	Reason      reasonText `json:"reason,omitempty"`
 	// RepoDir and Args let `oxred recheck` re-run the same check later: the
 	// absolute checkout path and the run's argv after the binary name, verbatim.
 	// Args holds no secret: oxred has no secret-bearing flag (a test over the
@@ -96,6 +102,7 @@ func recordOf(rep *report) histRecord {
 		Adapters: rep.Adapters, Verdict: rep.Verdict, ExitCode: rep.ExitCode,
 		Tests: len(rep.Tests), DurationS: rep.DurationS,
 	}
+	h.ReasonClass, h.Reason = reasonOf(rep)
 	for _, t := range rep.Tests {
 		if h.TestsByVerdict == nil {
 			h.TestsByVerdict = map[string]int{}

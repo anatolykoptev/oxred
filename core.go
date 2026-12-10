@@ -154,8 +154,14 @@ type testReport struct {
 	Base            []variantOutcome `json:"base,omitempty"`
 	ReadsProdSource bool             `json:"reads_prod_source,omitempty"`
 	Exempt          bool             `json:"exempt,omitempty"`
-	body, baseBody  string
-	file            string
+	// env: an INCONCLUSIVE verdict that is an environment gap (a missing link
+	// or module), not a revert that does not build. Typed evidence for the
+	// run's reason class; never serialised.
+	env bool
+	// envBrief is the history's fixed text for an env gap (reasonText).
+	envBrief       reasonText
+	body, baseBody string
+	file           string
 }
 
 type finding struct {
@@ -225,14 +231,18 @@ type uncoveredFile struct {
 }
 
 type report struct {
-	Tool        string            `json:"tool"`
-	Repo        string            `json:"repo"`
-	BaseRef     string            `json:"base_ref"`
-	Head        string            `json:"head"`
-	MergeBase   string            `json:"merge_base"`
-	Verdict     string            `json:"verdict"`
-	ExitCode    int               `json:"exit_code"`
-	Reason      string            `json:"reason,omitempty"`
+	Tool      string `json:"tool"`
+	Repo      string `json:"repo"`
+	BaseRef   string `json:"base_ref"`
+	Head      string `json:"head"`
+	MergeBase string `json:"merge_base"`
+	Verdict   string `json:"verdict"`
+	ExitCode  int    `json:"exit_code"`
+	Reason    string `json:"reason,omitempty"`
+	// ReasonClass says what the verdict rests on (reason.go): the caller's
+	// environment, a limit of oxred, a defect of oxred, or the change itself.
+	// Absent on a RED run and in summaries written before it existed.
+	ReasonClass string            `json:"reason_class,omitempty"`
 	Adapters    []string          `json:"adapters"`
 	ProdFiles   []string          `json:"prod_files"`
 	TestFiles   []string          `json:"test_files"`
@@ -263,6 +273,16 @@ type report struct {
 	Gates     string         `json:"gates"` // "on", or "off: ..." under --no-p2p
 	Setup     []string       `json:"setup,omitempty"`
 	RunDir    string         `json:"run_dir,omitempty"`
+
+	// stage is the phase run() was in when it last advanced; brief is the
+	// fixed one-line text of an environment error. Both feed the history's
+	// reason (reasonOf); neither is reported: they are oxred's own words.
+	stage reasonText
+	brief reasonText
+	// note is the history's text for the verdict: Reason's fixed-text twin
+	// (reasonText, reason.go). Reason is free text of the report; note never
+	// is.
+	note reasonText
 }
 
 type runSummary struct {
@@ -320,7 +340,7 @@ func resolveRefs(ctx context.Context, o *options) (base, head string, err error)
 		cmd.Env = cleanEnv()
 		b, e := cmd.Output()
 		if e != nil {
-			return "", "", fmt.Errorf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e)
+			return "", "", &envError{msg: fmt.Sprintf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e), brief: "gh pr view failed"}
 		}
 		var v struct{ BaseRefOid, HeadRefOid, URL, Title string }
 		if e := json.Unmarshal(b, &v); e != nil {
@@ -348,7 +368,7 @@ func ensureCommit(ctx context.Context, repo, ref string) (string, error) {
 		return sha, nil
 	}
 	if _, err := gitCmd(ctx, repo, "fetch", "--quiet", "origin", ref); err != nil {
-		return "", fmt.Errorf("commit %s not in %s and fetching it from origin failed: %v (pass a commit the remote can serve)", ref, repo, err)
+		return "", &envError{msg: fmt.Sprintf("commit %s not in %s and fetching it from origin failed: %v (pass a commit the remote can serve)", ref, repo, err), brief: "commit not reachable from origin"}
 	}
 	return gitOut(ctx, repo, "rev-parse", "--verify", ref+"^{commit}")
 }
@@ -364,6 +384,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		rep.Gates = noP2PGates
 	}
 	defer func() { rep.DurationS = time.Since(start).Round(time.Second).Seconds() }()
+	rep.stage = stageResolve
 	baseRef, headRef, err := resolveRefs(ctx, o)
 	if err != nil {
 		return rep, err
@@ -382,6 +403,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		return rep, err
 	}
 	rep.Head, rep.MergeBase, rep.BaseRef = head, mb, base
+	rep.stage = stageDiff
 	bl := &blobs{repo: o.repo, m: map[string][]byte{}, ok: map[string]bool{}}
 	r := &runner{rc: &runCtx{opt: o, repo: o.repo, head: head, base: base, mb: mb, bl: bl}, rep: rep, status: map[string]byte{}}
 	if r.changes, err = changedFiles(ctx, o.repo, mb, head); err != nil {
@@ -390,12 +412,14 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.classifyFiles(); err != nil {
 		return rep, err
 	}
+	rep.stage = stagePolicy
 	// The policy stage reads .oxred/policy.toml at the base commit and checks
 	// the change against it. It needs no tree, so it runs before the clone;
 	// a config that does not parse fails the run here, before any test runs.
 	if err := r.policyStage(ctx); err != nil {
 		return rep, err
 	}
+	rep.stage = stageHoldout
 	if err := r.loadHoldout(); err != nil {
 		return rep, err
 	}
@@ -416,6 +440,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 		return r.finish("NO_TESTS", "the diff changes no test file of a supported runner"), nil
 	}
+	rep.stage = stageClone
 	run, err := newRunDir()
 	if err != nil {
 		return rep, err
@@ -439,13 +464,14 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if real, err := filepath.EvalSymlinks(t.dir); err == nil {
 		r.rc.wtReal = real
 	}
+	rep.stage = stageLink
 	for _, l := range o.links {
 		name, src, _ := strings.Cut(l, "=")
 		if src == "" {
 			src = filepath.Join(o.repo, name)
 		}
 		if !fileExists(src) {
-			return rep, fmt.Errorf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src)
+			return rep, &envError{msg: fmt.Sprintf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src), brief: reasonf("--link source missing: %s", name)}
 		}
 		if err := t.link(ctx, name, src); err != nil {
 			return rep, err
@@ -458,6 +484,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 			}
 		}
 	}
+	rep.stage = stageSetup
 	if r.rc.iso, err = newIsolation(ctx, r.rc, run, o.noSandbox); err != nil {
 		return rep, err
 	}
@@ -477,21 +504,28 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 		rep.Setup = append(rep.Setup, goModDownload(ctx, r.rc.iso, t.dir, baseMods)...)
 	}
+	rep.stage = stageIdentify
 	if err := r.identify(ctx); err != nil {
 		var gap *envGapError
 		if errors.As(err, &gap) {
-			return r.finish("INCONCLUSIVE", gap.reason), nil
+			return r.finishAs(classEnvSetup, "INCONCLUSIVE", gap.brief, gap.reason), nil
 		}
 		return rep, err
 	}
 	if len(r.targets) == 0 {
 		return r.finish("NO_TESTS", "the changed test files add or change no test function"), nil
 	}
+	rep.stage = stageExecute
 	if err := r.execute(ctx, t); err != nil {
+		var gap *envGapError
+		if errors.As(err, &gap) {
+			return r.finishAs(classEnvSetup, "INCONCLUSIVE", gap.brief, gap.reason), nil
+		}
 		return rep, err
 	}
 	// findings must exist before overall(): a --fail-on uncovered_change gates
 	// the verdict like every other detector
+	rep.stage = stageCoverage
 	if err := r.coverage(ctx, t); err != nil {
 		return rep, err
 	}
@@ -499,10 +533,12 @@ func run(ctx context.Context, o *options) (*report, error) {
 	// never change the verdict already decided, their surviving_mutant findings
 	// gate only through an explicit --fail-on, and a runner error here is an
 	// ERROR like any other.
+	rep.stage = stageMutants
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}
-	return r.finish(r.overall()), nil
+	verdict, note := r.overall()
+	return r.finishAs("", verdict, note, r.envDetail(verdict)), nil
 }
 
 // policyReplaces reports whether a failed policy rule turns this verdict into
@@ -519,12 +555,12 @@ func policyReplaces(verdict string) bool {
 
 // policyVerdict applies the policy stage to the decided verdict. finish calls
 // it, so every way a run ends (the early returns included) honours the stage.
-func (r *runner) policyVerdict(verdict, reason string) (string, string) {
+func (r *runner) policyVerdict(verdict string, reason reasonText) (string, reasonText) {
 	ids := r.rep.policyFailed()
 	if !policyReplaces(verdict) || len(ids) == 0 {
 		return verdict, reason
 	}
-	return "POLICY_FAIL", fmt.Sprintf("%d of %d rule(s) in %s failed: %s", len(ids), len(r.rep.Policy), policyConfigPath, strings.Join(ids, ", "))
+	return "POLICY_FAIL", reasonf("%d of %d rule(s) in %s failed: %s", len(ids), len(r.rep.Policy), policyConfigPath, strings.Join(ids, ", "))
 }
 
 func (r *runner) classifyFiles() error {
@@ -618,9 +654,24 @@ func (r *runner) loadHoldout() error {
 	return nil
 }
 
-func (r *runner) finish(verdict, reason string) *report {
-	verdict, reason = r.policyVerdict(verdict, reason)
-	r.rep.Verdict, r.rep.Reason = verdict, reason
+func (r *runner) finish(verdict string, note reasonText) *report {
+	return r.finishAs("", verdict, note, "")
+}
+
+// finishAs ends the run with an explicit reason class; "" derives it from the
+// final verdict and the tests (classFor). note is the history's text; detail,
+// when given, is the report's longer reason in its place (an environment gap
+// names the package and the --link to pass).
+func (r *runner) finishAs(class, verdict string, note reasonText, detail string) *report {
+	verdict, note = r.policyVerdict(verdict, note)
+	r.rep.Verdict, r.rep.Reason, r.rep.note = verdict, string(note), note
+	if detail != "" && verdict == "INCONCLUSIVE" {
+		r.rep.Reason = detail
+	}
+	if class == "" || verdictClass(verdict) != "" {
+		class = r.rep.classFor(verdict)
+	}
+	r.rep.ReasonClass = class
 	r.rep.ExitCode = exitCodes[verdict]
 	sort.Slice(r.rep.Findings, func(i, j int) bool {
 		a, b := r.rep.Findings[i], r.rep.Findings[j]

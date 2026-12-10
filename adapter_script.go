@@ -37,7 +37,10 @@ const tsExitUnresolvable = 4
 // unlinked node_modules). It ends the run as INCONCLUSIVE with the reason,
 // like a vitest collection error does. It is decided from the sandboxed
 // parse inside the clone alone: nothing in the caller's tree is read or run.
-type envGapError struct{ reason string }
+type envGapError struct {
+	reason string     // the report's text: names the path or package and the --link to pass
+	brief  reasonText // the history's fixed text
+}
 
 func (e *envGapError) Error() string { return e.reason }
 
@@ -51,7 +54,7 @@ func (rc *runCtx) tsGap(path string) error {
 			break
 		}
 	}
-	return &envGapError{reason: fmt.Sprintf("cannot parse %s: typescript is not resolvable in the clone (an environment failure, not a test failure): %s", path, fix)}
+	return &envGapError{reason: fmt.Sprintf("cannot parse %s: typescript is not resolvable in the clone (an environment failure, not a test failure): %s", path, fix), brief: briefTypescript}
 }
 
 // parseWithScript writes src to a temp file and runs an embedded parser.

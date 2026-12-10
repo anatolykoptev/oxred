@@ -26,6 +26,17 @@ func (vitestAdapter) parse(ctx context.Context, rc *runCtx, path string, src []b
 	return parseWithScript(ctx, rc, "scripts/tsparse.cjs", "node", nil, path, src)
 }
 
+// vitestMissingFix says how to give the clone a vitest: link one, or replace
+// the source of the --link that was passed and lacks it.
+func vitestMissingFix(rc *runCtx) string {
+	d := filepath.ToSlash(filepath.Clean(rc.opt.jsRoot))
+	name := nodeModulesName(d)
+	if rc.linksNodeModules(d) {
+		return "the source of your --link " + name + " lacks vitest: replace it with an install that has it"
+	}
+	return "pass --link " + name + "[=SRC] naming an install that has vitest"
+}
+
 // vitestCoverageAvailable: the js root's node_modules has the Vitest v8
 // coverage provider. Without it the coverage run is "not measured", never a
 // failed run.
@@ -111,7 +122,7 @@ func (v vitestAdapter) run(ctx context.Context, rc *runCtx, units []string, _ []
 	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
 	entry := filepath.Join(rc.jsRoot(), "node_modules", "vitest", "vitest.mjs")
 	if _, err := os.Stat(entry); err != nil {
-		return res, fmt.Errorf("vitest not found at %s: pass --link node_modules[=SRC]", entry)
+		return res, &envGapError{reason: "vitest is not installed in the clone (an environment failure, not a test failure): " + vitestMissingFix(rc), brief: briefVitest}
 	}
 	var files []string
 	for _, u := range units {
