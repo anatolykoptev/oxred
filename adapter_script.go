@@ -27,6 +27,39 @@ type scriptOut struct {
 	Helpers map[string]string `json:"helpers"`
 }
 
+// tsNotResolvable is the prefix scripts/tsparse.cjs prints when `typescript`
+// does not resolve from the js root of the clone.
+const tsNotResolvable = "typescript not resolvable from "
+
+// envGapError: the run cannot judge because the clone lacks a dependency the
+// caller's checkout has (an unlinked node_modules). It ends the run as
+// INCONCLUSIVE with the reason, like a vitest collection error does.
+type envGapError struct{ reason string }
+
+func (e *envGapError) Error() string { return e.reason }
+
+// tsGap classifies a tsparse "typescript not resolvable" failure. When the
+// caller's checkout resolves typescript (from the js root up to the repo
+// root) and the clone does not, that is an environment gap naming the --link
+// to pass (or the link source to replace). When the caller lacks it too,
+// linking cannot help: a plain error that says to install it first.
+func (rc *runCtx) tsGap(path string, stderr []byte) error {
+	name := nodeModulesName(filepath.ToSlash(filepath.Clean(rc.opt.jsRoot)))
+	for d := filepath.Join(rc.repo, rc.opt.jsRoot); ; d = filepath.Dir(d) {
+		if fileExists(filepath.Join(d, "node_modules", "typescript", "package.json")) {
+			fix := "pass --link " + name + "[=SRC]"
+			if rc.linksNodeModules(filepath.Clean(rc.opt.jsRoot)) {
+				fix = "replace the source of your --link " + name + " (it lacks typescript)"
+			}
+			return &envGapError{reason: fmt.Sprintf("cannot parse %s: typescript resolves in the caller's checkout but not in the clone (an environment failure, not a test failure): %s", path, fix)}
+		}
+		if d == rc.repo || d == filepath.Dir(d) {
+			break
+		}
+	}
+	return fmt.Errorf("parse %s: %s; install typescript (<= 6) in the checkout, then pass --link %s", path, strings.TrimSpace(tail(string(stderr), 10)), name)
+}
+
 // parseWithScript writes src to a temp file and runs an embedded parser.
 func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, argsBefore []string, path string, src []byte) (parsed, error) {
 	sp := filepath.Join(rc.out, filepath.Base(script))
@@ -51,6 +84,9 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 		return parsed{}, err
 	}
 	if pr.Exit != 0 {
+		if script == "scripts/tsparse.cjs" && strings.HasPrefix(string(pr.Stderr), tsNotResolvable) {
+			return parsed{}, rc.tsGap(path, pr.Stderr)
+		}
 		return parsed{}, fmt.Errorf("parse %s: %s", path, tail(string(pr.Stderr), 10))
 	}
 	var so scriptOut

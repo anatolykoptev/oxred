@@ -274,3 +274,42 @@ func TestVitestHintSkipsExplicitLink(t *testing.T) {
 		t.Errorf("reason %q repeats the explicit --link node_modules", reason)
 	}
 }
+
+// typescript lives only in the caller's checkout: the clone has no
+// node_modules, so tsparse cannot resolve it while parsing the spec. That is
+// an environment gap naming --link, not an ERROR; linking gives the verdict.
+// Mutation: drop the errors.As branch after identify in core.go (or make
+// tsGap return a plain error) and this fails by assertion (ERROR, exit 3).
+func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
+	nm := nodeModules(t)
+	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
+	ts := filepath.Join(f.dir, "node_modules", "typescript")
+	if err := os.MkdirAll(ts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ts, "package.json"), []byte("{\"name\":\"typescript\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := f.run()
+	if r.Verdict != "INCONCLUSIVE" || r.ExitCode != 19 {
+		t.Fatalf("verdict %s exit %d (%s), want INCONCLUSIVE 19", r.Verdict, r.ExitCode, r.Reason)
+	}
+	for _, want := range []string{"typescript", "--link node_modules[=SRC]"} {
+		if !strings.Contains(r.Reason, want) {
+			t.Errorf("reason %q does not contain %q", r.Reason, want)
+		}
+	}
+	// the hint works
+	r = f.run("--link", "node_modules="+nm)
+	expect(t, r, "RED", map[string]string{"abs of a negative": vRed})
+}
+
+// typescript missing from the caller's checkout too: linking cannot help, so
+// it stays an ERROR whose message says to install it.
+func TestVitestParseNoTypescriptAnywhereErrors(t *testing.T) {
+	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
+	r := f.run()
+	if r.Verdict != "ERROR" || !strings.Contains(r.Error, "install typescript") {
+		t.Fatalf("verdict %s error %q, want ERROR naming the install", r.Verdict, r.Error)
+	}
+}

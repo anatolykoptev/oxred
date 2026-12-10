@@ -148,6 +148,10 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		fmt.Fprintln(stderr, "oxred: --title is for --base/--head runs: --pr resolves the title from GitHub")
 		return exitCodes["USAGE"]
 	}
+	if msg := repoNotAPath(o.repo); msg != "" {
+		fmt.Fprintln(stderr, "oxred:", msg)
+		return exitCodes["USAGE"]
+	}
 	abs, err := filepath.Abs(o.repo)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred:", err)
