@@ -617,7 +617,10 @@ func TestFrontMatterKeys(t *testing.T) {
 		"block scalar":         {"---\ntitle: |\n  updated: not a key\n---\n", []string{"title"}},
 		"quoted keys":          {"---\n\"title\": A\n'updated': 1\n---\n", []string{"title", "updated"}},
 		"list and comment":     {"---\n# updated: 1\ntags:\n- updated: 2\n---\n", []string{"tags"}},
-		"no space after colon": {"---\ntitle: A\nowner:alice\n---\n", []string{"title"}},
+		"no space after colon": {"---\nowner:alice\n---\n", nil},               // a scalar, not a mapping
+		"invalid yaml":         {"---\ntitle: [Draft\nupdated: 1\n---\n", nil}, // does not parse
+		"tab after colon":      {"---\ntitle:\tDraft\n---\n", []string{"title"}},
+		"not a mapping":        {"---\n- a\n- b\n---\n", nil},
 		"empty value":          {"---\ntitle: A\ntags:\n---\n", []string{"title", "tags"}},
 		"crlf":                 {"---\r\ntitle: A\r\n---\r\n", []string{"title"}},
 	} {

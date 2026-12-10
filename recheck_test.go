@@ -512,3 +512,18 @@ func TestRecheckKeepsAStoredTitle(t *testing.T) {
 		t.Errorf("title flags %v, want only the stored --title=feat: stored title", titles)
 	}
 }
+
+// An empty stored --title leaves the run without one, so GitHub's title takes over.
+func TestRecheckEmptyStoredTitleFallsBack(t *testing.T) {
+	rec := flaggedWithArgs("acme/widget", 5, "old1")
+	rec.Args = append(rec.Args, "--title=")
+	h := recheckHistory(t, rec)
+	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", "new2", "", "")}}
+	rr := &fakeRerun{}
+	if code, _, _ := recheck(t, gh, rr, h); code != 0 || len(rr.args) != 1 {
+		t.Fatalf("code=%d reruns=%d", code, len(rr.args))
+	}
+	if !contains(rr.args[0], "--title=feat: a PR title") {
+		t.Errorf("an empty stored --title suppressed GitHub's title: %v", rr.args[0])
+	}
+}

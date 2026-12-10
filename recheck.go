@@ -381,10 +381,12 @@ func writeRecheck(w io.Writer, o recheckOut) {
 	}
 }
 
-// hasTitleFlag reports whether a replayed argv already carries --title.
+// hasTitleFlag reports whether a replayed argv already carries a non-empty
+// --title (rerunArgs writes every value as --name=value); an empty one leaves
+// the run without a title, so GitHub's takes over.
 func hasTitleFlag(args []string) bool {
 	for _, a := range args {
-		if a == "--title" || strings.HasPrefix(a, "--title=") {
+		if strings.HasPrefix(a, "--title=") && len(a) > len("--title=") {
 			return true
 		}
 	}

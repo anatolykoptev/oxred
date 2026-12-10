@@ -23,6 +23,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/bmatcuk/doublestar/v4"
+	"go.yaml.in/yaml/v3"
 )
 
 // policyConfigPath is the policy file. Only its version at the base commit is
@@ -427,37 +428,27 @@ func parseRawModeChanges(out []byte) []rawChange {
 }
 
 // frontMatterKeys returns the top-level keys of a file's leading YAML
-// front-matter block: a "---" line, "key: value" lines, and a closing "---"
-// line. Indented lines (nested keys, block scalars), list items and comments
-// are not top-level keys; a quoted key counts without its quotes. A block
-// without its closing delimiter is not a front-matter block and gives no keys.
+// front-matter block: a "---" line, a YAML mapping, and a closing "---" line.
+// A block without its closing delimiter, one that is not valid YAML, and one
+// that is not a mapping give no keys.
 func frontMatterKeys(content []byte) map[string]bool {
 	lines := strings.Split(string(content), "\n")
 	if len(lines) == 0 || strings.TrimRight(lines[0], "\r") != "---" {
 		return nil
 	}
-	keys := map[string]bool{}
-	for _, ln := range lines[1:] {
-		ln = strings.TrimRight(ln, "\r")
-		if ln == "---" {
-			return keys
-		}
-		if ln == "" || ln[0] == ' ' || ln[0] == '\t' || ln[0] == '#' || ln[0] == '-' {
+	for i, ln := range lines[1:] {
+		if strings.TrimRight(ln, "\r") != "---" {
 			continue
 		}
-		// A YAML mapping entry is "key:" at the end of the line or "key: value";
-		// "key:value" is a plain scalar, not a key.
-		i := strings.Index(ln, ": ")
-		if i < 0 && strings.HasSuffix(ln, ":") {
-			i = len(ln) - 1
+		var m map[string]any
+		if err := yaml.Unmarshal([]byte(strings.Join(lines[1:i+1], "\n")), &m); err != nil {
+			return nil
 		}
-		if i > 0 {
-			k := strings.TrimSpace(ln[:i])
-			if n := len(k); n >= 2 && (k[0] == '"' || k[0] == '\'') && k[n-1] == k[0] {
-				k = k[1 : n-1]
-			}
+		keys := make(map[string]bool, len(m))
+		for k := range m {
 			keys[k] = true
 		}
+		return keys
 	}
 	return nil
 }
