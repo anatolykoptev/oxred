@@ -610,19 +610,21 @@ func TestFrontMatterKeys(t *testing.T) {
 		src  string
 		want []string // nil: no keys at all
 	}{
-		"plain":                {"---\ntitle: A\nupdated: 1\n---\nbody: x\n", []string{"title", "updated"}},
-		"no closing line":      {"---\ntitle: A\nupdated: 1\n", nil},
-		"no block":             {"# A\ntitle: A\n", nil},
-		"nested keys":          {"---\ntitle: A\nmeta:\n  updated: 1\n---\n", []string{"title", "meta"}},
-		"block scalar":         {"---\ntitle: |\n  updated: not a key\n---\n", []string{"title"}},
-		"quoted keys":          {"---\n\"title\": A\n'updated': 1\n---\n", []string{"title", "updated"}},
-		"list and comment":     {"---\n# updated: 1\ntags:\n- updated: 2\n---\n", []string{"tags"}},
-		"no space after colon": {"---\nowner:alice\n---\n", nil},               // a scalar, not a mapping
-		"invalid yaml":         {"---\ntitle: [Draft\nupdated: 1\n---\n", nil}, // does not parse
-		"tab after colon":      {"---\ntitle:\tDraft\n---\n", []string{"title"}},
-		"not a mapping":        {"---\n- a\n- b\n---\n", nil},
-		"empty value":          {"---\ntitle: A\ntags:\n---\n", []string{"title", "tags"}},
-		"crlf":                 {"---\r\ntitle: A\r\n---\r\n", []string{"title"}},
+		"plain":                  {"---\ntitle: A\nupdated: 1\n---\nbody: x\n", []string{"title", "updated"}},
+		"no closing line":        {"---\ntitle: A\nupdated: 1\n", nil},
+		"no block":               {"# A\ntitle: A\n", nil},
+		"nested keys":            {"---\ntitle: A\nmeta:\n  updated: 1\n---\n", []string{"title", "meta"}},
+		"block scalar":           {"---\ntitle: |\n  updated: not a key\n---\n", []string{"title"}},
+		"quoted keys":            {"---\n\"title\": A\n'updated': 1\n---\n", []string{"title", "updated"}},
+		"list and comment":       {"---\n# updated: 1\ntags:\n- updated: 2\n---\n", []string{"tags"}},
+		"no space after colon":   {"---\nowner:alice\n---\n", nil},               // a scalar, not a mapping
+		"invalid yaml":           {"---\ntitle: [Draft\nupdated: 1\n---\n", nil}, // does not parse
+		"tab after colon":        {"---\ntitle:\tDraft\n---\n", []string{"title"}},
+		"explicit end then junk": {"---\ntitle: A\n...\n: [junk\n---\n", nil},
+		"two documents":          {"---\ntitle: A\n---\nupdated: 1\n---\n", []string{"title"}}, // the first closing --- ends the block
+		"not a mapping":          {"---\n- a\n- b\n---\n", nil},
+		"empty value":            {"---\ntitle: A\ntags:\n---\n", []string{"title", "tags"}},
+		"crlf":                   {"---\r\ntitle: A\r\n---\r\n", []string{"title"}},
 	} {
 		got := frontMatterKeys([]byte(c.src))
 		if c.want == nil && got != nil {
@@ -734,5 +736,41 @@ func TestDiffHunksPathIsLiteral(t *testing.T) {
 	}
 	if len(added) != 1 || added[0] != "a2" {
 		t.Errorf("added lines %v, want only [a2] from app/[id]/page.tsx", added)
+	}
+}
+
+// The block is read as a node tree: a wide mapping and an alias bomb in a
+// PR-controlled header cost no key comparison and no expansion.
+func TestFrontMatterKeysIsBounded(t *testing.T) {
+	var wide strings.Builder
+	wide.WriteString("---\n")
+	for i := 0; i < 50000; i++ {
+		fmt.Fprintf(&wide, "k%d: v\n", i)
+	}
+	wide.WriteString("---\n")
+	var bomb strings.Builder
+	bomb.WriteString("---\na: &a [x, x, x, x, x, x, x, x, x]\n")
+	for i, p := 'b', 'a'; i < 'b'+9; i, p = i+1, p+1 {
+		fmt.Fprintf(&bomb, "%c: &%c [*%c, *%c, *%c, *%c, *%c, *%c, *%c, *%c, *%c]\n", i, i, p, p, p, p, p, p, p, p, p)
+	}
+	bomb.WriteString("---\n")
+	start := time.Now()
+	if k := frontMatterKeys([]byte(wide.String())); len(k) != 50000 {
+		t.Errorf("wide mapping: %d keys, want 50000", len(k))
+	}
+	if k := frontMatterKeys([]byte(bomb.String())); !k["a"] || !k["j"] {
+		t.Errorf("alias bomb: keys %v, want a..j", k)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("front matter parsing took %v", d)
+	}
+}
+
+// --pr resolves the title from GitHub: an explicit --title beside it is a
+// usage error, not an override.
+func TestPolicyTitleWithPRIsUsageError(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := realMain([]string{"--pr", "1", "--title", "x", "--repo", t.TempDir()}, &out, &errb); code != exitCodes["USAGE"] || !strings.Contains(errb.String(), "--title") {
+		t.Errorf("code %d stderr %q, want USAGE naming --title", code, errb.String())
 	}
 }

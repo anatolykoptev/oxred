@@ -26,7 +26,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--go-tags TAGS` | build tags for `go test` |
 | `--timeout D` | timeout per test command (default 10m): SIGTERM to the whole process group, SIGKILL 30 s later |
 | `--max-mutants N` | cap on single-unit reverts in the last fallback and, separately, on the line mutants of the changed Go lines (default 16; each pass capped separately) |
-| `--title TEXT` | the pull request title, for the [policy stage](#policy-rules-oxredpolicytoml): title rules and exempt markers read it. `--pr` resolves it from GitHub (an explicit `--title` wins); a `--base`/`--head` run passes it here, and `recheck` passes the current title on its re-runs |
+| `--title TEXT` | the pull request title, for the [policy stage](#policy-rules-oxredpolicytoml): title rules and exempt markers read it. `--pr` resolves it from GitHub (and rejects `--title`); a `--base`/`--head` run passes it here, and `recheck` passes the current GitHub title on every re-run, never a stored one |
 | `--agent NAME` | who wrote the PR, free text (`qwen4`, `devin`, `sonnet`, `opus`, `human`): recorded in the [history](history.md) as `agent`; `stats --agent` filters on it, and `recheck` re-runs with it because it is part of the stored arguments |
 | `--json FILE` | write the JSON summary there instead of stdout |
 | `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error, and so is the advisory-only `possibly_duplicate_test` |

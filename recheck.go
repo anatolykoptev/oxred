@@ -346,9 +346,10 @@ func appendStateIfChanged(path string, h histRecord) (bool, error) {
 // planned, and fills the item with the result; the run appends its own record.
 func doRerun(env recheckEnv, histPath string, g *prGroup, last timedRec, it *recheckItem) {
 	args := rerunArgs(last.Args, last.Cwd, last.RepoDir, histPath, it.base, it.NewHead)
-	if it.title != "" && !hasTitleFlag(args) {
+	if it.title != "" {
 		// the re-run pins base and head, so the PR title travels as a flag;
-		// an explicit --title of the stored run stays in force
+		// it is PR state like the head (--title is replaced, never replayed),
+		// so a title fixed on GitHub is the one the next re-run sees
 		args = append(args, "--title="+it.title)
 	}
 	meta := runMeta{trigger: triggerRecheck, prevHead: last.Head, repo: g.key.repo, pr: g.key.pr}
@@ -379,16 +380,4 @@ func writeRecheck(w io.Writer, o recheckOut) {
 		}
 		fmt.Fprintf(w, "%s#%d  %s%s: %s%s\n", it.Repo, it.PR, it.Action, state, it.Reason, extra)
 	}
-}
-
-// hasTitleFlag reports whether a replayed argv already carries a non-empty
-// --title (rerunArgs writes every value as --name=value); an empty one leaves
-// the run without a title, so GitHub's takes over.
-func hasTitleFlag(args []string) bool {
-	for _, a := range args {
-		if strings.HasPrefix(a, "--title=") && len(a) > len("--title=") {
-			return true
-		}
-	}
-	return false
 }

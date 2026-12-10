@@ -491,11 +491,12 @@ func TestRecheckRotatesPastAFailedReplay(t *testing.T) {
 	}
 }
 
-// An explicit --title of the stored run stays in force on the re-run: the
-// title GitHub reports is only the fallback.
-func TestRecheckKeepsAStoredTitle(t *testing.T) {
+// The PR title is PR state like the head: a stored --title (from an earlier
+// re-run) is dropped and the title GitHub reports now is the one the re-run
+// gets, so a title fixed on GitHub is seen by the next re-run.
+func TestRecheckTitleIsCurrentNotStored(t *testing.T) {
 	rec := flaggedWithArgs("acme/widget", 5, "old1")
-	rec.Args = append(rec.Args, "--title", "feat: stored title")
+	rec.Args = append(rec.Args, "--title", "chore: stale stored title")
 	h := recheckHistory(t, rec)
 	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", "new2", "", "")}}
 	rr := &fakeRerun{}
@@ -508,22 +509,7 @@ func TestRecheckKeepsAStoredTitle(t *testing.T) {
 			titles = append(titles, a)
 		}
 	}
-	if len(titles) != 1 || titles[0] != "--title=feat: stored title" {
-		t.Errorf("title flags %v, want only the stored --title=feat: stored title", titles)
-	}
-}
-
-// An empty stored --title leaves the run without one, so GitHub's title takes over.
-func TestRecheckEmptyStoredTitleFallsBack(t *testing.T) {
-	rec := flaggedWithArgs("acme/widget", 5, "old1")
-	rec.Args = append(rec.Args, "--title=")
-	h := recheckHistory(t, rec)
-	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", "new2", "", "")}}
-	rr := &fakeRerun{}
-	if code, _, _ := recheck(t, gh, rr, h); code != 0 || len(rr.args) != 1 {
-		t.Fatalf("code=%d reruns=%d", code, len(rr.args))
-	}
-	if !contains(rr.args[0], "--title=feat: a PR title") {
-		t.Errorf("an empty stored --title suppressed GitHub's title: %v", rr.args[0])
+	if len(titles) != 1 || titles[0] != "--title=feat: a PR title" {
+		t.Errorf("title flags %v, want only the current --title=feat: a PR title", titles)
 	}
 }

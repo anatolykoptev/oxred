@@ -18,6 +18,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 
@@ -428,9 +429,11 @@ func parseRawModeChanges(out []byte) []rawChange {
 }
 
 // frontMatterKeys returns the top-level keys of a file's leading YAML
-// front-matter block: a "---" line, a YAML mapping, and a closing "---" line.
-// A block without its closing delimiter, one that is not valid YAML, and one
-// that is not a mapping give no keys.
+// front-matter block: a "---" line, one YAML mapping, and a closing "---"
+// line. A block without its closing delimiter, one that is not valid YAML,
+// holds more than one document or is not a mapping gives no keys. The block
+// is read as a node tree, never decoded into values, so aliases are not
+// expanded and no key comparison runs.
 func frontMatterKeys(content []byte) map[string]bool {
 	lines := strings.Split(string(content), "\n")
 	if len(lines) == 0 || strings.TrimRight(lines[0], "\r") != "---" {
@@ -440,13 +443,21 @@ func frontMatterKeys(content []byte) map[string]bool {
 		if strings.TrimRight(ln, "\r") != "---" {
 			continue
 		}
-		var m map[string]any
-		if err := yaml.Unmarshal([]byte(strings.Join(lines[1:i+1], "\n")), &m); err != nil {
+		dec := yaml.NewDecoder(strings.NewReader(strings.Join(lines[1:i+1], "\n")))
+		var doc yaml.Node
+		if err := dec.Decode(&doc); err != nil || doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
 			return nil
 		}
-		keys := make(map[string]bool, len(m))
-		for k := range m {
-			keys[k] = true
+		var extra yaml.Node
+		if err := dec.Decode(&extra); err != io.EOF {
+			return nil
+		}
+		m := doc.Content[0]
+		keys := make(map[string]bool, len(m.Content)/2)
+		for j := 0; j+1 < len(m.Content); j += 2 {
+			if k := m.Content[j]; k.Kind == yaml.ScalarNode {
+				keys[k.Value] = true
+			}
 		}
 		return keys
 	}

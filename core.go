@@ -326,9 +326,7 @@ func resolveRefs(ctx context.Context, o *options) (base, head string, err error)
 			return "", "", e
 		}
 		o.prRepo = prRepoFromURL(v.URL)
-		if o.prTitle == "" {
-			o.prTitle = v.Title // an explicit --title wins
-		}
+		o.prTitle = v.Title
 		return v.BaseRefOid, v.HeadRefOid, nil
 	}
 	return o.base, o.head, nil
