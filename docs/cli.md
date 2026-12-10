@@ -89,10 +89,12 @@ front_matter = ["title", "updated"]  # optional: ... and the added file must car
 id = "keep-exec"
 kind = "mode"                # a changed file matching when (empty: every changed
                              # file) must not lose its executable bit
-when = "scripts/**"          # (100755 → 100644 in git diff --summary fails)
+when = "scripts/**"          # (100755 → 100644 in the diff fails)
 ```
 
 The stage checks the same merge-base..head diff as the tests, and its verdict is folded in after the test verdicts, so a policy failure never replaces a failing test verdict. Its results are the `policy` section of the JSON — one entry per rule: `id`, `kind`, `ok`, `files`, `message`, `exempt_hint` — plus `policy_ok`. A failed rule turns a run that flags nothing (`RED`, `NO_PROD_CHANGE`, `UNSUPPORTED`, `INCONCLUSIVE`) into `POLICY_FAIL` (exit 22); any other verdict is kept (it is already nonzero and flagging) and carries `policy_ok: false`. The history counts the failed rules (`policy_failures`), which `oxred stats` sums. The text report prints one line per failed rule, naming the files and the exempt marker.
+
+The `front_matter` check reads the block textually, not as YAML: it needs the closing `---` line and counts the unindented `key:` lines (quoted keys without their quotes); it does not validate the YAML. The `mode` rule follows renames (the destination path is what `when` scopes), and a rule field its kind does not read (`then_line` outside `paired`, say) is a config error.
 
 Title rules and exempt markers need the PR title: `--pr` resolves it from GitHub, `recheck` passes the current title on its re-runs, and a `--base`/`--head` run gives it with `--title`. Without one, title rules are skipped — reported `ok` with a message — and exempt markers never apply.
 
