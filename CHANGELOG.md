@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.5](https://github.com/anatolykoptev/oxred/compare/v0.2.4...v0.2.5) (2026-12-10)
+
+
+### Fixed
+
+* **report:** sanitise where it leaves the report ([#85](https://github.com/anatolykoptev/oxred/issues/85)) ([31aadfc](https://github.com/anatolykoptev/oxred/commit/31aadfcd2c85e6734a6e4f9593a1adc6ca39527d))
+
 ## [0.2.4](https://github.com/anatolykoptev/oxred/compare/v0.2.3...v0.2.4) (2026-12-10)
 
 
