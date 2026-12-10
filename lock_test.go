@@ -338,3 +338,114 @@ func TestLockHostWaitBoundsTheQueueMutex(t *testing.T) {
 		t.Fatal("lockHost blocked past OXRED_LOCK_WAIT on the queue mutex")
 	}
 }
+
+// TestLockHostSkipsUnreadableDeadTicket: a dead run's ticket this process
+// cannot open (mode 0200) is skipped, not counted as a waiter, so it does
+// not stall the queue.
+func TestLockHostSkipsUnreadableDeadTicket(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens any file")
+	}
+	p := lockTestEnv(t)
+	t.Setenv("OXRED_SLOTS", "2")
+	t.Setenv("OXRED_LOCK_WAIT", "3s")
+	qd := queueDir(p)
+	if err := os.MkdirAll(qd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dead := filepath.Join(qd, "00000001-999999")
+	if err := os.WriteFile(dead, nil, 0o200); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dead, 0o200); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	unlock, err := lockHost(io.Discard)
+	if err != nil {
+		t.Fatalf("an unreadable dead ticket stalled the queue: %v", err)
+	}
+	unlock()
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("admission took %s behind an unreadable dead ticket", d)
+	}
+}
+
+// TestLockHostTicketOpenUnderRestrictiveUmask: a run's ticket must stay
+// openable by other runs whatever the creator's umask.
+func TestLockHostTicketOpenUnderRestrictiveUmask(t *testing.T) {
+	qd := t.TempDir()
+	old := syscall.Umask(0o400)
+	t.Cleanup(func() { syscall.Umask(old) })
+	name, f, err := takeTicket(qd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r, err := os.OpenFile(filepath.Join(qd, name), os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatalf("the ticket cannot be reopened: %v", err)
+	}
+	r.Close()
+}
+
+// TestLockHostLiveEarlierTicketDelaysAndOwnTicketLossDoesNot: a lower ticket
+// that a live run holds keeps the waiter queued even with a free slot; and a
+// waiter whose own ticket vanished is still admitted once the lower one goes.
+func TestLockHostLiveEarlierTicketDelaysAndOwnTicketLossDoesNot(t *testing.T) {
+	p := lockTestEnv(t)
+	t.Setenv("OXRED_SLOTS", "1")
+	t.Setenv("OXRED_LOCK_WAIT", "5s")
+	qd := queueDir(p)
+	if err := os.MkdirAll(qd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lowName := "00000001-" + strconv.Itoa(os.Getpid())
+	low, err := os.OpenFile(filepath.Join(qd, lowName), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer low.Close()
+	if err := syscall.Flock(int(low.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		unlock, err := lockHost(io.Discard)
+		if err == nil {
+			unlock()
+		}
+		done <- err
+	}()
+	// Wait for the waiter's own ticket (the second entry), then delete it.
+	var own string
+	for end := time.Now().Add(5 * time.Second); own == "" && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		es, _ := os.ReadDir(qd)
+		for _, e := range es {
+			if e.Name() != lowName {
+				own = e.Name()
+			}
+		}
+	}
+	if own == "" {
+		t.Fatal("the waiter never took a ticket")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("the waiter was admitted behind a live earlier ticket (err %v)", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if err := os.Remove(filepath.Join(qd, own)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	low.Close() // the earlier run ends: its flock goes
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("a waiter whose ticket vanished was never admitted: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a waiter whose ticket vanished was never admitted")
+	}
+}

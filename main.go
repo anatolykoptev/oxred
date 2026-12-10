@@ -331,7 +331,10 @@ func lockHost(stderr io.Writer) (func(), error) {
 // older binary holds the same file for a whole run, and a stopped holder
 // must not stretch the wait beyond OXRED_LOCK_WAIT.
 func lockMutex(mu *os.File, deadline time.Time) error {
-	for {
+	for first := true; ; first = false {
+		if !first && !time.Now().Before(deadline) {
+			return errMutexTimeout
+		}
 		err := syscall.Flock(int(mu.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err == nil {
 			return nil
@@ -339,26 +342,21 @@ func lockMutex(mu *os.File, deadline time.Time) error {
 		if !errors.Is(err, syscall.EWOULDBLOCK) {
 			return err
 		}
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return errMutexTimeout
-		}
-		time.Sleep(min(mutexTick, remaining))
+		time.Sleep(min(mutexTick, max(time.Until(deadline), 0)))
 	}
 }
 
-// tryHeadSlot runs one queue step under the mutex: it reaps tickets nobody
-// holds, and when this ticket is the head of the queue it takes the first
-// free slot. (nil, nil) means the run must keep waiting.
+// tryHeadSlot runs one queue step under the mutex: when no earlier ticket
+// belongs to a live waiter this run is the head, and it takes the first free
+// slot. (nil, nil) means the run must keep waiting.
 func tryHeadSlot(p, qd string, mu *os.File, ticket string, deadline time.Time) (*os.File, error) {
 	if err := lockMutex(mu, deadline); err != nil {
 		return nil, err
 	}
 	defer func() { _ = syscall.Flock(int(mu.Fd()), syscall.LOCK_UN) }()
-	reapStaleTickets(qd)
-	tickets, err := readTickets(qd)
-	if err != nil || len(tickets) == 0 || tickets[0].name != ticket {
-		return nil, err
+	mySeq, _, _ := parseTicket(ticket)
+	if earlierLiveWaiter(qd, mySeq) {
+		return nil, nil
 	}
 	slot, err := takeSlot(p)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
@@ -429,11 +427,16 @@ func takeTicket(qd string) (string, *os.File, error) {
 	}
 	name := fmt.Sprintf("%08d-%d", seq, os.Getpid())
 	path := filepath.Join(qd, name)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
 		return "", nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	// A restrictive umask must not leave a ticket other runs cannot open.
+	err = f.Chmod(0o600)
+	if err == nil {
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	}
+	if err != nil {
 		f.Close()
 		_ = os.Remove(path)
 		return "", nil, err
@@ -441,25 +444,37 @@ func takeTicket(qd string) (string, *os.File, error) {
 	return name, f, nil
 }
 
-// reapStaleTickets removes tickets nobody holds a flock on: the run that
-// made them died. A pid check would keep a dead run's ticket alive as soon
-// as the pid is reused, and wedge the queue behind it.
-func reapStaleTickets(qd string) {
+// earlierLiveWaiter reports whether a ticket older than mySeq belongs to a
+// run that is still queued; when it does not, this run is the head. It is the
+// one place that judges a ticket, and it runs under the queue mutex. A ticket
+// it cannot open is skipped: an entry it cannot judge never blocks the queue.
+// One whose flock it can take belongs to a dead run, whatever its pid has
+// become, and is removed. One held by another descriptor is a live waiter.
+// A directory it cannot read leaves the run waiting.
+func earlierLiveWaiter(qd string, mySeq int) bool {
 	tickets, err := readTickets(qd)
 	if err != nil {
-		return
+		return true
 	}
 	for _, t := range tickets {
+		if t.seq >= mySeq {
+			break
+		}
 		path := filepath.Join(qd, t.name)
 		f, err := os.OpenFile(path, os.O_RDONLY, 0)
 		if err != nil {
 			continue
 		}
-		if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
-			_ = os.Remove(path)
-		}
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		f.Close()
+		switch {
+		case err == nil:
+			_ = os.Remove(path)
+		case errors.Is(err, syscall.EWOULDBLOCK):
+			return true
+		}
 	}
+	return false
 }
 
 // parseTicket splits a ticket name into its sequence number and pid.
