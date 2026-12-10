@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.2.6](https://github.com/anatolykoptev/oxred/compare/v0.2.5...v0.2.6) (2026-12-10)
+
+
+### Added
+
+* record why a run has no verdict; fix vitest env failures ([#89](https://github.com/anatolykoptev/oxred/issues/89)) ([195198c](https://github.com/anatolykoptev/oxred/commit/195198c7e1b97803f17e6cc71c2402f11ba11401))
+
+
+### Fixed
+
+* **identify:** judge changed assertions on comment-blanked code; stop early on unidentified ones ([#97](https://github.com/anatolykoptev/oxred/issues/97)) ([15cc5ce](https://github.com/anatolykoptev/oxred/commit/15cc5ce6e06c0e68178002b605570a51748d8f08))
+
+
+### Documentation
+
+* close README and safety-page drift after v0.2.5 ([#95](https://github.com/anatolykoptev/oxred/issues/95)) ([9a910b7](https://github.com/anatolykoptev/oxred/commit/9a910b7ed3afd6124d4937166cfb7008b69c4730))
+
 ## [0.2.5](https://github.com/anatolykoptev/oxred/compare/v0.2.4...v0.2.5) (2026-12-10)
 
 
