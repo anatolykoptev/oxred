@@ -26,6 +26,9 @@ type scriptOut struct {
 		Refs  []string `json:"refs"`
 	} `json:"tests"`
 	Helpers map[string]string `json:"helpers"`
+	// Code is the file with its comments blanked (parsed.Code); null when the
+	// script could not place them.
+	Code *string `json:"code"`
 }
 
 // tsExitUnresolvable is the exit status oxred asks scripts/tsparse.cjs to use
@@ -91,6 +94,9 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 		return parsed{}, fmt.Errorf("parse %s: %v", path, err)
 	}
 	p := parsed{Helpers: map[string]string{}}
+	if so.Code != nil {
+		p.Code = strings.Split(*so.Code, "\n")
+	}
 	for _, t := range so.Tests {
 		p.Tests = append(p.Tests, testDecl{Name: t.Name, Start: t.Start, End: t.End, Body: t.Body, Refs: t.Refs})
 	}

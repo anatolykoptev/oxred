@@ -18,7 +18,12 @@ files: one absent at the merge-base that the parse did not find is an
 `unidentified_test`, and so is a target whose name is a template the runner
 expands (`it.each`, `%`-format) or an assertion the change edits outside every
 parsed test and helper (a `TestCase` class without a `Test` name, a suite
-method). Units that did not build at the merge-base are left out of the
+method, a Fuzz or Example function). The edited-assertion check reads each line
+as code: the parse blanks every comment (Go from `go/parser`, TypeScript from
+the TypeScript scanner, Python from `tokenize`), so an assertion a comment
+quotes is not one, and code beside a comment is still code. It needs only the
+diff, so it runs before any test: the run ends `UNSUPPORTED` at once, naming the
+shape. Units that did not build at the merge-base are left out of the
 runner-side comparison (reported under `tried`).
 
 ## Which files are reverted

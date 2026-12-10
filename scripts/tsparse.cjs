@@ -2,7 +2,9 @@
 
 // oxred: list vitest tests in one spec file with their line extents,
 // using the repo's own `typescript` package. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT
-// Prints {"tests":[{name,start,end,body,refs}],"helpers":{name:text}}.
+// Prints {"tests":[{name,start,end,body,refs}],"helpers":{name:text},"code":text}
+// where code is the file's text with every comment replaced by spaces (newlines
+// kept), or null when the comments could not be located.
 'use strict'
 const fs = require('fs')
 const path = require('path')
@@ -84,4 +86,72 @@ for (const st of sf.statements) {
   } else if (ts.isClassDeclaration(st) && st.name) helpers[st.name.text] = st.getText(sf)
 }
 visit(sf, [])
-process.stdout.write(JSON.stringify({ tests, helpers }))
+
+// The comment walk below is ported from ts-api-utils (iterateTokens, iterateComments,
+// canHaveTrailingTrivia), MIT License; see NOTICE. It finds every comment the way the
+// TypeScript parser does: the leading and trailing comment ranges of each token of the
+// syntax tree, so a `//` or a `/*` inside a string, a template or a regular expression is
+// never taken for a comment (a raw scanner loop mis-lexes regex literals).
+const K = ts.SyntaxKind
+const isJsxElementOrFragment = (n) => n.kind === K.JsxElement || n.kind === K.JsxFragment
+const isJsDoc = (n) => n.kind >= K.FirstJSDocNode && n.kind <= K.LastJSDocNode
+function* iterateTokens(root) {
+  const queue = []
+  let node = root
+  while (true) {
+    if (node.kind >= K.FirstToken && node.kind <= K.LastToken) {
+      yield node
+    } else {
+      // JSDoc blocks are comments: the next token's leading range reports them
+      const children = node.getChildren(sf).filter((c) => !isJsDoc(c))
+      if (children.length === 1) {
+        node = children[0]
+        continue
+      }
+      for (let i = children.length - 1; i >= 0; --i) queue.push(children[i])
+    }
+    if (queue.length === 0) break
+    node = queue.pop()
+  }
+}
+function canHaveTrailingTrivia(token) {
+  switch (token.kind) {
+    case K.CloseBraceToken:
+      return token.parent.kind !== K.JsxExpression || !isJsxElementOrFragment(token.parent.parent)
+    case K.GreaterThanToken:
+      switch (token.parent.kind) {
+        case K.JsxClosingElement:
+        case K.JsxClosingFragment:
+          return !isJsxElementOrFragment(token.parent.parent.parent)
+        case K.JsxOpeningElement:
+          return token.end !== token.parent.end
+        case K.JsxOpeningFragment:
+          return false
+        case K.JsxSelfClosingElement:
+          return token.end !== token.parent.end || !isJsxElementOrFragment(token.parent.parent)
+      }
+  }
+  return true
+}
+function maskedCode() {
+  const chars = src.split('')
+  const blank = (pos, end) => {
+    for (let i = pos; i < end; i++) if (chars[i] !== '\n') chars[i] = ' '
+  }
+  const notJsx = sf.languageVariant !== ts.LanguageVariant.JSX
+  for (const token of iterateTokens(sf)) {
+    if (token.pos === token.end) continue
+    if (token.kind !== K.JsxText) {
+      ts.forEachLeadingCommentRange(src, token.pos === 0 ? (ts.getShebang(src) || '').length : token.pos, blank)
+    }
+    if (notJsx || canHaveTrailingTrivia(token)) ts.forEachTrailingCommentRange(src, token.end, blank)
+  }
+  return chars.join('')
+}
+let code = null
+try {
+  code = maskedCode()
+} catch (e) {
+  code = null
+}
+process.stdout.write(JSON.stringify({ tests, helpers, code }))

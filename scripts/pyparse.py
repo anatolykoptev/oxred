@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # oxred: list pytest tests in one file with their line extents (stdlib ast).
-# Usage: python3 -I pyparse.py FILE  ->  {"tests":[...],"helpers":{name:text}}
+# Usage: python3 -I pyparse.py FILE  ->  {"tests":[...],"helpers":{name:text},"code":text-with-comments-blanked}
 import ast
+import io
 import json
 import sys
+import tokenize
 
 src = open(sys.argv[1], encoding="utf-8").read()
 lines = src.splitlines()
@@ -27,6 +29,20 @@ def refs(node):
     return sorted(out)
 
 
+def masked(text):
+    """text with every comment replaced by spaces (newlines kept), from the
+    language's own tokenizer; None when it cannot tokenize the file."""
+    rows = text.split("\n")
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+            if tok.type == tokenize.COMMENT:
+                (row, c0), (_, c1) = tok.start, tok.end
+                rows[row - 1] = rows[row - 1][:c0] + " " * (c1 - c0) + rows[row - 1][c1:]
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    return "\n".join(rows)
+
+
 tests, helpers = [], {}
 for node in tree.body:
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
@@ -46,4 +62,4 @@ for node in tree.body:
         for t in targets:
             if isinstance(t, ast.Name):
                 helpers[t.id] = "\n".join(lines[node.lineno - 1:node.end_lineno])
-print(json.dumps(dict(tests=tests, helpers=helpers)))
+print(json.dumps(dict(tests=tests, helpers=helpers, code=masked(src))))

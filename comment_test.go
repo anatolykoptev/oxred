@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"strings"
+	"testing"
+)
+
+// goTestQuotedComment: a Go test file whose doc comment quotes code, as a
+// `// Mutation:` note does. The comment is not an assertion.
+const goTestQuotedComment = "package fx\n\nimport \"testing\"\n\n" +
+	"// Mutation: in Abs, `if x < 0 {` is removed; t.Fatal fires on the result != 2.\n" +
+	"// require.Equal(t, 2, Abs(-2)) is the check.\n" +
+	"func TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n"
+
+// A file with CRLF line endings, an opaque suite method and, outside every
+// test, a block comment that quotes an assertion on its interior line. The
+// head edits that interior line.
+const goCRLFBase = "package fx\r\n\r\nimport \"testing\"\r\n\r\n" +
+	"/*\r\n * Mutation: if x != y {\r\n */\r\n" +
+	"type suiteFx struct{}\r\n\r\nfunc (s *suiteFx) TestOld(t *testing.T) {\r\n\t_ = Abs(2)\r\n}\r\n"
+
+// Comment-only text is never an assertion, whatever it quotes, in a file with
+// CRLF line endings too: the extent of a comment is read from the source bytes.
+// go/scanner drops the carriage returns from the comment text, so an end taken
+// from the AST falls short of the real "*/" and a changed interior line would
+// read as code.
+// Mutation: take the end of a comment from c.End() in goCode (adapter_go.go)
+// and this fails by assertion (UNSUPPORTED instead of RED).
+func TestCRLFBlockCommentInteriorIsNotAnAssertion(t *testing.T) {
+	head := strings.Replace(goCRLFBase, "if x != y {", "if a != b {", 1)
+	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "old_test.go": goCRLFBase},
+		map[string]string{"m.go": absFix, "old_test.go": head, "new_test.go": goTestAbs})
+	r := f.run("--no-history")
+	expect(t, r, "RED", map[string]string{"TestAbsNegative": vRed})
+	if hasFinding(r, "unidentified_test", "") {
+		t.Errorf("a comment line was reported as an assertion: %+v", r.Findings)
+	}
+}
+
+// goCode blanks every comment byte, newlines kept, from the comment's physical
+// extent: a comment opened after code or closed before code leaves the code
+// beside it, a CRLF file loses the whole comment.
+// Mutation: make goCode return the source lines unchanged and this fails by
+// assertion.
+func TestGoCodeMasksComments(t *testing.T) {
+	assert := patterns["go"].assert
+	for _, c := range []struct {
+		name  string
+		src   string
+		line  int // 1-based line to look at
+		match bool
+	}{
+		{"block opened after code, CRLF", "package fx\r\n\r\nvar x = 1 /* a\r\n if a != b {\r\n */\r\n", 4, false},
+		{"block closed before code", "package fx\n\nfunc h() {\n\t/* c */ if a != b {\n\t}\n}\n", 4, true},
+		// 16 CRLF line breaks inside the comment: go/scanner drops their carriage
+		// returns from the comment text, so an end taken from c.End() stops 16
+		// bytes short and would leave the closing line's code-like text behind
+		{"long CRLF block comment", "package fx\r\n\r\n/*" + strings.Repeat("\r\n x", 16) + "\r\n if a != b {*/\r\n", 20, false},
+		{"line comment", "package fx\n\n// if a != b {\nvar x = 1\n", 3, false},
+		{"line comment, CRLF", "package fx\r\n\r\n// if a != b {\r\nvar x = 1\r\n", 3, false},
+		{"trailing comment after code", "package fx\n\nfunc h() {\n\tif a != b { // if c != d {\n\t}\n}\n", 4, true},
+		{"slashes inside a string", "package fx\n\nvar s = \"// if a != b {\"\n", 3, true},
+		{"raw string with a comment opener", "package fx\n\nvar s = `/* if a != b {\n*/`\n", 3, true},
+		{"opener in a comment", "package fx\n\n/* /* if a != b {\n*/\nvar x = 1\n", 3, false},
+	} {
+		p, err := goAdapter{}.parse(context.Background(), nil, "x_test.go", []byte(c.src))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if c.line > len(p.Code) {
+			t.Fatalf("%s: %d code lines, want line %d", c.name, len(p.Code), c.line)
+		}
+		if got := assert.MatchString(p.Code[c.line-1]); got != c.match {
+			t.Errorf("%s: line %d %q matches=%v, want %v", c.name, c.line, p.Code[c.line-1], got, c.match)
+		}
+		if n := strings.Count(c.src, "\n"); len(p.Code) != n+1 {
+			t.Errorf("%s: %d code lines for %d line feeds", c.name, len(p.Code), n)
+		}
+	}
+}
+
+// A Go test whose doc comment quotes code must not read as an assertion
+// outside every test.
+// Mutation: match p.assert against the raw diff line in changedOutsideTests
+// (identify.go) and this fails by assertion (UNSUPPORTED instead of RED).
+func TestCommentQuotingCodeIsNotAnUnidentifiedAssertion(t *testing.T) {
+	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy},
+		map[string]string{"m.go": absFix, "m_test.go": goTestQuotedComment})
+	r, rec := runRec(t, f)
+	expect(t, r, "RED", map[string]string{"TestAbsNegative": vRed})
+	if hasFinding(r, "unidentified_test", "") {
+		t.Errorf("a comment line was reported as an assertion: %+v", r.Findings)
+	}
+	if rec.ReasonClass != "" || rec.Reason != "" {
+		t.Errorf("a RED run records no reason: %+v", rec)
+	}
+}
+
+// Code on the same line as a comment still counts: the inline comment is
+// blanked, the assertion beside it is not.
+// Mutation: blank whole lines that hold a comment and this fails by assertion.
+func TestInlineCommentBesideAssertionStillCounts(t *testing.T) {
+	base := "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\t/*\n\tnote\n\t*/\n\tx := Abs(2)\n\t_ = x\n}\n"
+	headQuoted := strings.Replace(base, "\tnote\n", "\tif x != y {\n", 1)
+	headInline := strings.Replace(base, "\t_ = x\n", "\t/* c */ if x != 2 { t.Fatal(\"x\") }\n", 1)
+	run := func(head string) *report {
+		f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "old_test.go": base},
+			map[string]string{"m.go": absFix, "old_test.go": head, "new_test.go": goTestAbs})
+		return f.run("--no-history")
+	}
+	if r := run(headQuoted); r.Verdict != "RED" || hasFinding(r, "unidentified_test", "") {
+		t.Errorf("block comment interior: verdict %s %+v", r.Verdict, r.Findings)
+	}
+	if r := run(headInline); r.Verdict != "UNSUPPORTED" {
+		t.Errorf("code after an inline comment: verdict %s %+v", r.Verdict, r.Findings)
+	}
+}
+
+// An assertion changed inside a testify-style suite method is known from the
+// diff alone: the run stops before any test runs, names the shape, and says
+// UNSUPPORTED even though a new test fails at head (which a full run would
+// have reported as HEAD_FAILS).
+// Mutation: delete the staticUnidentified branch in run (core.go) and this
+// fails by assertion (HEAD_FAILS, tests ran).
+func TestStaticUnidentifiedFailsFastNamingTheShape(t *testing.T) {
+	base := "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\tif Abs(2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n"
+	head := strings.Replace(base, "Abs(2) != 2", "Abs(3) != 3", 1)
+	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "old_test.go": base},
+		map[string]string{
+			"m.go":        goAbsBuggy + "\nfunc Neg(x int) int { return x }\n",
+			"old_test.go": head,
+			"new_test.go": goTestAbs,
+		})
+	r, rec := runRec(t, f)
+	if r.Verdict != "UNSUPPORTED" || !strings.Contains(r.Reason, "suite method") || !strings.Contains(r.Reason, "no test was run") {
+		t.Fatalf("verdict %s reason %q, want UNSUPPORTED naming the suite method", r.Verdict, r.Reason)
+	}
+	if len(r.Runs) != 0 || len(r.Commands) != 0 {
+		t.Errorf("tests were run: %+v %v", r.Runs, r.Commands)
+	}
+	if n := len(r.Findings); n != 1 {
+		t.Errorf("%d findings, want exactly one per changed file: %+v", n, r.Findings)
+	}
+	if rec.ReasonClass != classToolUnsupported || !strings.Contains(string(rec.Reason), "suite method") {
+		t.Errorf("record %+v", rec)
+	}
+}
+
+// A Fuzz function whose assertion the diff adds: known from the diff, so the
+// run stops before any test runs and the reason names the shape.
+// Mutation: drop the Opaque span in goAdapter.parse and the shape is missing.
+func TestUnidentifiedGoFuzzAssertionFailsFast(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Abs(x int) int { return x }\n",
+	}, map[string]string{
+		"m.go":      absFix,
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n\nfunc FuzzAbs(f *testing.F) {\n\tf.Add(-3)\n\tf.Fuzz(func(t *testing.T, x int) {\n\t\tif Abs(x) < 0 && x != -x {\n\t\t\tt.Fatal(\"neg\")\n\t\t}\n\t})\n}\n",
+	})
+	r := f.run()
+	if r.Verdict != "UNSUPPORTED" || !strings.Contains(r.Reason, "fuzz test") || len(r.Runs) != 0 {
+		t.Errorf("verdict %s reason %q runs %d, want UNSUPPORTED naming the fuzz test before any run", r.Verdict, r.Reason, len(r.Runs))
+	}
+}
+
+// A vitest docblock that quotes an assertion, edited outside every test, is a
+// comment: the TypeScript scanner places it, so the run goes on and ends RED.
+// A regex literal or a string holding "//" stays code.
+// Mutation: stop blanking comments in tsparse.cjs (return the source as is)
+// and this fails by assertion (UNSUPPORTED).
+func TestTSDocblockQuotingAssertionIsNotAnUnidentifiedAssertion(t *testing.T) {
+	nm := nodeModules(t)
+	pkg := "{\"type\":\"module\"}\n"
+	base := "import { expect, it } from 'vitest'\nimport { abs } from './m'\n\n/**\n * Checks abs.\n * expect(x).toBe(y)\n */\nconst re = /\\/\\/ not a comment/\n\nit('abs of a negative', () => {\n  expect(abs(-2)).toBe(2)\n})\n"
+	head := strings.Replace(base, "expect(x).toBe(y)", "expect(a).toBe(b)", 1)
+	f := newFixture(t, map[string]string{
+		"package.json": pkg, ".gitignore": "node_modules\n",
+		"src/m.ts":      "export function abs(x: number): number {\n  return x\n}\n",
+		"src/m.test.ts": base,
+	}, map[string]string{
+		"src/m.ts":      "export function abs(x: number): number {\n  return x < 0 ? -x : x\n}\n",
+		"src/m.test.ts": head,
+		"src/n.test.ts": "import { expect, it } from 'vitest'\nimport { abs } from './m'\n\nit('abs of two', () => {\n  expect(abs(-3)).toBe(3)\n})\n",
+	})
+	r := f.run("--link", "node_modules="+nm, "--no-history")
+	expect(t, r, "RED", map[string]string{"abs of two": vRed})
+	if hasFinding(r, "unidentified_test", "") {
+		t.Errorf("a docblock line was reported as an assertion: %+v", r.Findings)
+	}
+}
+
+// The same for Python: a `#` comment that quotes an assertion is a comment, an
+// assertion with a trailing comment is not.
+// Mutation: stop blanking comments in pyparse.py and this fails by assertion.
+func TestPyCommentQuotingAssertionIsNotAnUnidentifiedAssertion(t *testing.T) {
+	py := pyPython(t)
+	base := "import unittest\nfrom lib import f\n\n# self.assertEqual(f(1), 1)\nclass AbsCase(unittest.TestCase):\n    def test_old(self):\n        pass\n\ndef test_abs():\n    assert f(-2) == 2\n"
+	newTest := "\ndef test_new():\n    assert f(-3) == 3\n"
+	head := strings.Replace(base, "# self.assertEqual(f(1), 1)", "# self.assertEqual(f(2), 2)", 1) + newTest
+	mk := func(h string) *report {
+		f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n", "tests/test_lib.py": base},
+			map[string]string{"lib.py": "def f(x):\n    return abs(x)\n", "tests/test_lib.py": h})
+		return f.run("--python", py, "--no-history")
+	}
+	if r := mk(head); r.Verdict != "RED" || hasFinding(r, "unidentified_test", "") {
+		t.Errorf("a comment line was reported as an assertion: %s %+v", r.Verdict, r.Findings)
+	}
+	inline := strings.Replace(base, "        pass\n", "        self.assertEqual(f(1), 1)  # ok\n", 1) + newTest
+	if r := mk(inline); r.Verdict != "UNSUPPORTED" {
+		t.Errorf("an assertion with a trailing comment: %s %+v", r.Verdict, r.Findings)
+	}
+}

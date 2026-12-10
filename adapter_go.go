@@ -36,7 +36,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 	if err != nil {
 		return parsed{}, err
 	}
-	out := parsed{Helpers: map[string]string{}}
+	out := parsed{Helpers: map[string]string{}, Code: goCode(fset, f, src)}
 	text := func(n ast.Node) string {
 		return string(src[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
 	}
@@ -56,7 +56,9 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 			}
 			out.Helpers[goDeclKey(d)] = hashText(text(d))
 			if goTestLikeName.MatchString(d.Name.Name) {
-				continue // a suite method or Fuzz/Example: not a helper extent
+				// a suite method or Fuzz/Example: not a helper extent, but named
+				out.Opaque = append(out.Opaque, opaqueSpan{fset.Position(d.Pos()).Line, fset.Position(d.End()).Line, goOpaqueShape(d)})
+				continue
 			}
 			out.Spans = append(out.Spans, [2]int{fset.Position(d.Pos()).Line, fset.Position(d.End()).Line})
 		case *ast.GenDecl:
@@ -72,6 +74,55 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 		}
 	}
 	return out, nil
+}
+
+// goCode is src with every comment replaced by spaces (newlines kept), one
+// entry per line. A comment's extent is read from the source bytes, never from
+// c.End(): go/scanner drops carriage returns from the comment text, so for a
+// comment in a file with CRLF line endings c.End() lies short of the real end.
+// A line comment runs to the next line feed; a block comment to the first "*/"
+// after its opener.
+func goCode(fset *token.FileSet, f *ast.File, src []byte) []string {
+	masked := bytes.Clone(src)
+	for _, cg := range f.Comments {
+		for _, c := range cg.List {
+			off := fset.Position(c.Pos()).Offset
+			end := len(src)
+			if strings.HasPrefix(c.Text, "/*") {
+				if i := bytes.Index(src[off+2:], []byte("*/")); i >= 0 {
+					end = off + 2 + i + 2
+				}
+			} else if i := bytes.IndexByte(src[off:], '\n'); i >= 0 {
+				end = off + i
+			}
+			for k := off; k < end; k++ {
+				if masked[k] != '\n' {
+					masked[k] = ' '
+				}
+			}
+		}
+	}
+	return strings.Split(string(masked), "\n")
+}
+
+// goOpaqueShape names why a test-like declaration is not a target.
+func goOpaqueShape(d *ast.FuncDecl) string {
+	n := d.Name.Name
+	switch {
+	case d.Recv != nil && goTestName.MatchString(n):
+		return "a suite method (a method named Test..., run through a suite runner such as testify)"
+	case d.Recv != nil:
+		return "a method named " + n
+	case n == "TestMain":
+		return "TestMain"
+	case goTestName.MatchString(n):
+		return "a Test function without a *testing.T parameter"
+	case strings.HasPrefix(n, "Fuzz"):
+		return "a fuzz test (Fuzz...)"
+	case strings.HasPrefix(n, "Example"):
+		return "an example function (Example...)"
+	}
+	return "a benchmark (Benchmark...)"
 }
 
 func isTestingT(d *ast.FuncDecl) bool {
