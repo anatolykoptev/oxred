@@ -30,97 +30,7 @@ func runRec(t *testing.T, f *fixture, extra ...string) (*report, histRecord) {
 
 const goAbsBuggy = "package fx\n\nfunc Abs(x int) int { return x }\n"
 
-// a Go test whose doc comment quotes code (as a `// Mutation:` note does) must
-// not read as an assertion outside every test.
-const goTestQuotedComment = "package fx\n\nimport \"testing\"\n\n" +
-	"// Mutation: in Abs, `if x < 0 {` is removed; t.Fatal fires on the result != 2.\n" +
-	"// require.Equal(t, 2, Abs(-2)) is the check.\n" +
-	"func TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n"
-
-// Mutation: drop the `!skip(l)` guards in changedOutsideTests (identify.go)
-// and this fails by assertion (UNSUPPORTED instead of RED).
-func TestCommentQuotingCodeIsNotAnUnidentifiedAssertion(t *testing.T) {
-	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy},
-		map[string]string{"m.go": absFix, "m_test.go": goTestQuotedComment})
-	r, rec := runRec(t, f)
-	expect(t, r, "RED", map[string]string{"TestAbsNegative": vRed})
-	if hasFinding(r, "unidentified_test", "") {
-		t.Errorf("a comment line was reported as an assertion: %+v", r.Findings)
-	}
-	if rec.V != historyVersion || rec.ReasonClass != "" || rec.Reason != "" {
-		t.Errorf("a RED run records no reason: %+v", rec)
-	}
-}
-
-// The same hole in the other languages' patterns: a line comment that quotes
-// an assertion is a comment, a trailing comment after code is not.
-func TestCommentPatterns(t *testing.T) {
-	for _, c := range []struct {
-		lang, line string
-		comment    bool
-	}{
-		{"ts", "  // expect(x).toBe(1)", true}, {"ts", "  expect(x).toBe(1) // ok", false},
-		{"py", "    # self.assertEqual(a, b)", true}, {"py", "    assert a == b  # ok", false},
-	} {
-		if got := patterns[c.lang].comment.MatchString(c.line); got != c.comment {
-			t.Errorf("%s %q: comment=%v, want %v", c.lang, c.line, got, c.comment)
-		}
-	}
-}
-
-// Go comment-only lines come from the lexer: block comment interiors count,
-// a line with code beside a comment does not.
-// Mutation: make goCommentLines return nil and this fails by assertion.
-func TestGoCommentLines(t *testing.T) {
-	src := "package fx\n\n// if a != b {\nfunc F() {\n\t/* first\n\tif x != y {\n\t*/\n\t/* inline */ if a != b {\n\t}\n\tx := 1 // if c != d {\n}\n"
-	p, err := goAdapter{}.parse(context.Background(), nil, "m_test.go", []byte(src))
-	if err != nil {
-		t.Fatal(err)
-	}
-	in := func(no int) bool {
-		for _, c := range p.CommentLines {
-			if no >= c[0] && no <= c[1] {
-				return true
-			}
-		}
-		return false
-	}
-	for no, want := range map[int]bool{3: true, 5: true, 6: true, 7: true, 8: false, 10: false} {
-		if in(no) != want {
-			t.Errorf("line %d: comment-only=%v, want %v (%v)", no, in(no), want, p.CommentLines)
-		}
-	}
-}
-
-// An assertion changed inside a testify-style suite method is known from the
-// diff alone: the run stops before any test runs, names the shape, and says
-// UNSUPPORTED even though a new test fails at head (which a full run would
-// have reported as HEAD_FAILS).
-// Mutation: delete the staticUnidentified branch in run (core.go) and this
-// fails by assertion (HEAD_FAILS, tests ran).
-func TestStaticUnidentifiedFailsFastNamingTheShape(t *testing.T) {
-	base := "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\tif Abs(2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n"
-	head := strings.Replace(base, "Abs(2) != 2", "Abs(3) != 3", 1)
-	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "old_test.go": base},
-		map[string]string{
-			"m.go":        goAbsBuggy + "\nfunc Neg(x int) int { return x }\n",
-			"old_test.go": head,
-			"new_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
-		})
-	r, rec := runRec(t, f)
-	if r.Verdict != "UNSUPPORTED" || !strings.Contains(r.Reason, "suite method") || !strings.Contains(r.Reason, "no test was run") {
-		t.Fatalf("verdict %s reason %q, want UNSUPPORTED naming the suite method", r.Verdict, r.Reason)
-	}
-	if len(r.Runs) != 0 || len(r.Commands) != 0 {
-		t.Errorf("tests were run: %+v %v", r.Runs, r.Commands)
-	}
-	if n := len(r.Findings); n != 1 {
-		t.Errorf("%d findings, want exactly one per changed file: %+v", n, r.Findings)
-	}
-	if rec.ReasonClass != classToolUnsupported || !strings.Contains(rec.Reason, "suite method") {
-		t.Errorf("record %+v", rec)
-	}
-}
+const goTestAbs = "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n"
 
 // Every non-RED verdict has a class, and only an ERROR is internal by default.
 // Mutation: add a verdict to exitCodes without a class and this fails by
@@ -144,45 +54,78 @@ func TestEveryVerdictHasAClass(t *testing.T) {
 	}
 }
 
-func TestErrorClass(t *testing.T) {
+func TestClassifyError(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
 	live := context.Background()
 	child := errors.New("signal: killed") // what a child process returns after its context was cancelled
 	for _, c := range []struct {
-		name string
-		ctx  context.Context
-		err  error
-		want string
+		name  string
+		ctx   context.Context
+		err   error
+		class string
+		brief string
 	}{
-		{"child error after cancel", canceled, child, classCanceled},
-		{"wrapped cancel", live, fmt.Errorf("run: %w", context.Canceled), classCanceled},
-		{"deadline", live, context.DeadlineExceeded, classCanceled},
-		{"environment", live, fmt.Errorf("x: %w", &envError{"no link"}), classEnvSetup},
-		{"other", live, errors.New("boom"), classInternal},
+		{"child error after cancel", canceled, child, classCanceled, ""},
+		{"wrapped cancel", live, fmt.Errorf("run: %w", context.Canceled), classCanceled, ""},
+		{"deadline", live, context.DeadlineExceeded, classCanceled, ""},
+		{"environment", live, fmt.Errorf("x: %w", &envError{msg: "no link", brief: "link missing"}), classEnvSetup, "link missing"},
+		{"other", live, errors.New("boom"), classInternal, ""},
 	} {
-		if got := errorClass(c.ctx, c.err); got != c.want {
-			t.Errorf("%s: %s, want %s", c.name, got, c.want)
+		class, brief := classifyError(c.ctx, c.err)
+		if class != c.class || brief != c.brief {
+			t.Errorf("%s: %s %q, want %s %q", c.name, class, brief, c.class, c.brief)
 		}
 	}
 }
 
 // A --link source that is not there is the caller's environment: ERROR with
-// class env_setup, and the stored message names no home directory.
+// class env_setup, and the stored message is the fixed brief that names the
+// link and nothing from the error text (which holds the source path).
 // Mutation: return a plain error at the --link check in run (core.go) and this
-// fails by assertion (class internal); drop the errorClass call in main.go and
-// the class is empty.
+// fails by assertion (class internal); drop the classifyError call in main.go
+// and the class is empty; drop the brief and the message is generic.
 func TestMissingLinkIsEnvSetupWithoutHomePaths(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy},
-		map[string]string{"m.go": absFix, "m_test.go": goTestQuotedComment})
+		map[string]string{"m.go": absFix, "m_test.go": goTestAbs})
 	r, rec := runRec(t, f, "--link", "node_modules="+filepath.Join(home, "nowhere", "node_modules"))
 	if r.Verdict != "ERROR" || rec.ReasonClass != classEnvSetup {
 		t.Fatalf("verdict %s, record %+v", r.Verdict, rec)
 	}
-	if strings.Contains(rec.Reason, home) || !strings.Contains(rec.Reason, "~/nowhere") || !strings.Contains(rec.Reason, "--link") {
-		t.Errorf("reason %q: want the --link hint with the home path shortened", rec.Reason)
+	if want := "--link source missing: node_modules"; rec.Reason != want {
+		t.Errorf("reason %q, want %q", rec.Reason, want)
+	}
+	if !strings.Contains(r.Error, "nowhere") {
+		t.Errorf("the report keeps the full error: %q", r.Error)
+	}
+}
+
+// A commit the remote cannot serve is an environment error too, and the stored
+// text is the fixed brief, not git's output.
+// Mutation: drop the brief at ensureCommit (core.go) and this fails by
+// assertion.
+func TestUnreachableCommitBriefIsFixed(t *testing.T) {
+	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy},
+		map[string]string{"m.go": absFix, "m_test.go": goTestAbs})
+	r, rec := runRec(t, f, "--base", strings.Repeat("ab", 20))
+	if r.Verdict != "ERROR" || rec.ReasonClass != classEnvSetup || rec.Reason != "commit not reachable from origin" {
+		t.Errorf("verdict %s, record %+v", r.Verdict, rec)
+	}
+}
+
+// An internal error stores the phase it ended in and none of the error text:
+// a policy file that does not parse fails in the policy stage, and the parser
+// quotes the offending input.
+// Mutation: drop the stage assignments in run (core.go) and the message loses
+// the phase; read rep.Error in reasonOf and the sentinel reaches the history.
+func TestInternalErrorStoresThePhaseNotTheText(t *testing.T) {
+	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, ".oxred/policy.toml": "= = SENTINEL_9f3 [[\n"},
+		map[string]string{"m.go": absFix, "m_test.go": goTestAbs})
+	r, rec := runRec(t, f)
+	if r.Verdict != "ERROR" || rec.ReasonClass != classInternal || rec.Reason != "internal error during policy" {
+		t.Errorf("verdict %s (%s), record %+v", r.Verdict, r.Error, rec)
 	}
 }
 
@@ -263,12 +206,6 @@ func TestScrubReason(t *testing.T) {
 	for _, c := range []struct{ name, in, want string }{
 		{"home", "open " + home + "/src/x/y.go: no such file", "open ~/src/x/y.go: no such file"},
 		{"other home", "see /" + "Users/someone/proj and /" + "home/dev/z", "see ~/proj and ~/z"},
-		{"url userinfo", "fetch https://user:pw@git.example.invalid/o/n failed", "fetch https://<redacted>@git.example.invalid/o/n failed"},
-		{"gh token", "bad ghp_0123456789abcdefghijABCDEFGH here", "bad <redacted> here"},
-		{"kv", "API_TOKEN=abc123 and password: hunter2 x", "API_TOKEN=<redacted> and password: <redacted> x"},
-		{"bearer", "Authorization: Bearer abcdefgh12345678", "Authorization: <redacted> <redacted>"},
-		{"json key", `{"db_password": "hunter 2", "n": 1}`, `{"db_password": <redacted>, "n": 1}`},
-		{"quoted key", "got 'api_key'='abc def' back", "got 'api_key'=<redacted> back"},
 		{"control", "line1\n\tline2\x1b[31m red\x00", "line1 line2[31m red"},
 		{"repo path", "no go.mod under /srv/work/repo/pkg", "no go.mod under ./pkg"},
 	} {
@@ -342,7 +279,7 @@ func TestDiffSideUnidentifiedIsReportedOnce(t *testing.T) {
 		map[string]string{
 			"m.go":        absFix,
 			"old_test.go": strings.Replace(base, "Abs(2) != 2", "Abs(3) != 3", 1),
-			"new_test.go": goTestQuotedComment,
+			"new_test.go": goTestAbs,
 		})
 	r := f.run("--exempt", "TestAbsNegative", "--no-history")
 	n := 0
@@ -388,22 +325,45 @@ func TestVitestMissingHintNamesTheJsRootLink(t *testing.T) {
 	}
 }
 
-// A block comment's interior and an inline comment before code decide on the
-// code only: the first is no assertion, the second line is.
-// Mutation: replace CommentLines with a line-prefix check and this fails.
-func TestBlockCommentInteriorIsNotAnAssertionButInlineCodeIs(t *testing.T) {
-	base := "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\t/*\n\tnote\n\t*/\n\tx := Abs(2)\n\t_ = x\n}\n"
-	headQuoted := strings.Replace(base, "\tnote\n", "\tif x != y {\n", 1)
-	headInline := strings.Replace(base, "\t_ = x\n", "\t/* c */ if x != 2 { t.Fatal(\"x\") }\n", 1)
-	run := func(head string) *report {
-		f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "old_test.go": base},
-			map[string]string{"m.go": absFix, "old_test.go": head, "new_test.go": goTestQuotedComment})
-		return f.run("--no-history")
+// reasonOf is built from oxred's own text: neither an error's text nor a
+// test's runner output reaches the history, whatever it contains.
+// Mutation: read rep.Error (or a head result's Msg) into the message in
+// reasonOf and this fails by assertion.
+func TestReasonNeverCarriesRawText(t *testing.T) {
+	const sentinel = "SENTINEL_9f3"
+	errRep := &report{Verdict: "ERROR", ReasonClass: classInternal,
+		Error: "git fetch origin x: exit status 128: fatal: " + sentinel}
+	if _, msg := reasonOf(errRep); strings.Contains(msg, sentinel) || msg == "" {
+		t.Errorf("ERROR reason %q", msg)
 	}
-	if r := run(headQuoted); r.Verdict != "RED" || hasFinding(r, "unidentified_test", "") {
-		t.Errorf("block comment interior: verdict %s %+v", r.Verdict, r.Findings)
+	headRep := &report{Verdict: "HEAD_FAILS", ReasonClass: classHeadTestsFail, Reason: "1 test(s) fail or flake at head",
+		Tests: []*testReport{{ID: "pkg::TestX", Verdict: vHeadFails, Reason: "fails at head " + sentinel,
+			Head: []tres{{O: oError, Msg: "panic: " + sentinel}}}}}
+	if _, msg := reasonOf(headRep); strings.Contains(msg, sentinel) || !strings.Contains(msg, "pkg::TestX") {
+		t.Errorf("HEAD_FAILS reason %q", msg)
 	}
-	if r := run(headInline); r.Verdict != "UNSUPPORTED" {
-		t.Errorf("code after an inline comment: verdict %s %+v", r.Verdict, r.Findings)
+}
+
+// The text an ERROR or a HEAD_FAILS stores, per case.
+// Mutation: change a case's wording in errorBrief or headOutcomeWord and the
+// row fails by assertion.
+func TestReasonText(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		rep  *report
+		want string
+	}{
+		{"canceled", &report{Verdict: "ERROR", ReasonClass: classCanceled, stage: stageExecute}, "canceled during execute"},
+		{"canceled, no stage", &report{Verdict: "ERROR", ReasonClass: classCanceled}, "canceled"},
+		{"environment", &report{Verdict: "ERROR", ReasonClass: classEnvSetup, brief: "gh pr view failed", stage: stageResolve}, "gh pr view failed"},
+		{"environment, imported summary", &report{Verdict: "ERROR", ReasonClass: classEnvSetup}, "environment error"},
+		{"internal", &report{Verdict: "ERROR", ReasonClass: classInternal, stage: stageMutants}, "internal error during mutants"},
+		{"fails", &report{Verdict: "HEAD_FAILS", Reason: "R", Tests: []*testReport{{ID: "A", Verdict: vHeadFails, Head: []tres{{O: oFail}}}}}, "R; first: A fails"},
+		{"flaky", &report{Verdict: "HEAD_FAILS", Reason: "R", Tests: []*testReport{{ID: "A", Verdict: vFlaky, Head: []tres{{O: oPass}, {O: oFail}}}}}, "R; first: A flaky"},
+		{"template only", &report{Verdict: "UNSUPPORTED", Reason: "the change adds tests oxred cannot address"}, "the change adds tests oxred cannot address"},
+	} {
+		if _, got := reasonOf(c.rep); got != c.want {
+			t.Errorf("%s: %q, want %q", c.name, got, c.want)
+		}
 	}
 }

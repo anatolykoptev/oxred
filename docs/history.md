@@ -26,7 +26,7 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | `line_mutants_tried`, `line_mutants_survived` | the review-only line mutant pass |
 | `policy_failures` | number of `.oxred/policy.toml` rules that failed; absent when the policy stage did not run or every rule passed |
 | `reason_class` | for every run that is not `RED`: what the verdict rests on, one of `env_setup`, `tool_unsupported_tests`, `revert_build`, `head_tests_fail`, `head_build_error`, `canceled`, `internal`, `judged`, `nothing_to_judge` (see [verdicts](verdicts.md#json-shape)); absent on `RED` runs and on version 1 rows |
-| `reason` | the run's reason (an `ERROR`'s error), one line, cut to 240 characters. Secrets (URL credentials, tokens, `key=value` pairs naming a secret) are redacted, and home directories and the checkout path are shortened to `~` and `.` before it is stored |
+| `reason` | oxred's own one-line account of the run, cut to 240 characters. A run with a verdict stores its reason text (a `HEAD_FAILS` adds the first failing test's ID and how it failed: `fails`, `errors` or `flaky`). An `ERROR` stores the phase it ended in (`internal error during policy`, `canceled during execute`), or for an environment error a fixed line such as `--link source missing: node_modules`. Never the raw error or a test's output: those stay in the run's own report. Home directories and the checkout path are shortened to `~` and `.` |
 | `findings` | detector name to hit count |
 | `duration_s` | wall time of the run |
 | `repo_dir` | absolute path of the checkout the run used |

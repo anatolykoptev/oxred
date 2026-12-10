@@ -119,52 +119,61 @@ func (rep *report) classFor(verdict string) string {
 	return classInternal
 }
 
+// The phases of run(), recorded on the report as it advances so a failed run
+// can say where it ended without quoting the error. Fixed words, never
+// derived from input.
+const (
+	stageResolve  = "resolve"
+	stageDiff     = "diff"
+	stagePolicy   = "policy"
+	stageClone    = "clone"
+	stageLink     = "link"
+	stageIdentify = "identify"
+	stageExecute  = "execute"
+	stageCoverage = "coverage"
+	stageMutants  = "mutants"
+)
+
 // envError marks an error that comes from the caller's environment (an
 // unreachable PR or commit, a --link source that is not there): the run ends
-// ERROR with class env_setup, not internal.
-type envError struct{ msg string }
+// ERROR with class env_setup, not internal. msg is the full error for the
+// report; brief is the fixed line the history stores in its place.
+type envError struct{ msg, brief string }
 
 func (e *envError) Error() string { return e.msg }
 
-// errorClass is the class of a run that ended in err: cut short by a signal or
-// deadline (checked on the context as well, because the error a child process
-// returns after its context was cancelled does not wrap the cancellation), an
-// environment error, or oxred's own failure.
-func errorClass(ctx context.Context, err error) string {
+// classifyError is the class of a run that ended in err, and the fixed brief
+// of an environment error: cut short by a signal or deadline (checked on the
+// context as well, because the error a child process returns after its
+// context was cancelled does not wrap the cancellation), an environment
+// error, or oxred's own failure.
+func classifyError(ctx context.Context, err error) (class, brief string) {
 	var ee *envError
 	switch {
 	case ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
-		return classCanceled
+		return classCanceled, ""
 	case errors.As(err, &ee):
-		return classEnvSetup
+		return classEnvSetup, ee.brief
 	}
-	return classInternal
+	return classInternal, ""
 }
 
 // reasonMax bounds the recorded message in runes.
 const reasonMax = 240
 
 var (
-	// userinfo in a URL (a remote with a token) and well-known token shapes.
-	reURLUser   = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@`)
-	reTokens    = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})`)
-	reBearer    = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	reSecretKV  = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|passwd|api[_-]?key|apikey|authorization|credential)[A-Za-z0-9_.-]*["']?\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)`)
 	reHomePath  = regexp.MustCompile(`(?:/Users|/home)/[^/\s:"'()\[\]]+`)
 	reTmpPath   = regexp.MustCompile(`(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T/`)
 	reSpaceRuns = regexp.MustCompile(`\s+`)
 )
 
-// scrubReason makes a message safe to store in the history and to print on a
-// terminal: secrets redacted, home directories and the checkout path
-// shortened, control characters and line breaks gone, cut to reasonMax runes.
-// The redaction runs before the cut, so a cut cannot leave half a secret.
+// scrubReason makes oxred's own reason text safe for the history and a
+// terminal: home directories and the checkout path shortened, control
+// characters and line breaks gone, cut to reasonMax runes. It is not a secret
+// filter: reasonOf builds the text from typed fields only, so no runner or
+// error output reaches it.
 func scrubReason(s, repoPath string) string {
 	s = strings.ToValidUTF8(s, "?")
-	s = reURLUser.ReplaceAllString(s, "${1}<redacted>@")
-	s = reTokens.ReplaceAllString(s, "<redacted>")
-	s = reBearer.ReplaceAllString(s, "$1 <redacted>")
-	s = reSecretKV.ReplaceAllString(s, "${1}<redacted>")
 	if repoPath != "" && repoPath != "/" {
 		s = strings.ReplaceAll(s, strings.TrimRight(repoPath, "/"), ".")
 	}
@@ -190,9 +199,12 @@ func scrubReason(s, repoPath string) string {
 }
 
 // reasonOf is the class and the stored message of a finished run; both empty
-// for a RED run. The message is the run's reason (an ERROR's error), with the
-// first failing test's own words added for the verdicts whose run-level text
-// is generic.
+// for a RED run. The message is built from oxred's own text only: the run's
+// reason (a template), the phase an ERROR ended in, an environment error's
+// fixed brief, and for HEAD_FAILS the first failing test's ID and how it
+// failed. It never reads the raw error (rep.Error) or a test's runner output:
+// those can carry anything the repo, a remote or a child process printed,
+// including secrets, and stay in the report only.
 func reasonOf(rep *report) (class, msg string) {
 	if rep.Verdict == "RED" || rep.Verdict == "" {
 		return "", ""
@@ -201,33 +213,54 @@ func reasonOf(rep *report) (class, msg string) {
 	if class == "" {
 		class = verdictClass(rep.Verdict)
 	}
-	msg = rep.Reason
-	if rep.Error != "" {
-		msg = rep.Error
-	}
-	if rep.Verdict == "HEAD_FAILS" {
+	switch rep.Verdict {
+	case "ERROR":
+		msg = errorBrief(rep, class)
+	case "HEAD_FAILS":
+		msg = rep.Reason
 		for _, t := range rep.Tests {
 			if t.Verdict != vHeadFails && t.Verdict != vFlaky {
 				continue
 			}
-			detail := t.Reason
-			for _, h := range t.Head {
-				if h.O == oError && h.Msg != "" {
-					detail = firstLine(h.Msg)
-					break
-				}
-			}
-			msg = strings.TrimSpace(msg + ": " + t.ID + ": " + detail)
+			msg += "; first: " + t.ID + " " + headOutcomeWord(t)
 			break
 		}
+	default:
+		msg = rep.Reason
 	}
 	return class, scrubReason(msg, rep.Repo)
 }
 
-func firstLine(s string) string {
-	s = strings.TrimSpace(s)
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i]
+// errorBrief is the stored text of an ERROR run: fixed words and the phase.
+// A summary imported from a file carries neither, and gets the class alone.
+func errorBrief(rep *report, class string) string {
+	at := ""
+	if rep.stage != "" {
+		at = " during " + rep.stage
 	}
-	return s
+	switch class {
+	case classCanceled:
+		return "canceled" + at
+	case classEnvSetup:
+		if rep.brief != "" {
+			return rep.brief
+		}
+		return "environment error" + at
+	}
+	return "internal error" + at
+}
+
+// headOutcomeWord says how a test failed at head, in oxred's words: flaky
+// (the head runs disagree), fails (an assertion or test failure) or errors
+// (it did not build, collect or start).
+func headOutcomeWord(t *testReport) string {
+	if t.Verdict == vFlaky {
+		return "flaky"
+	}
+	for _, h := range t.Head {
+		if h.O == oFail {
+			return "fails"
+		}
+	}
+	return "errors"
 }

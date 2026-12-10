@@ -271,6 +271,12 @@ type report struct {
 	Gates     string         `json:"gates"` // "on", or "off: ..." under --no-p2p
 	Setup     []string       `json:"setup,omitempty"`
 	RunDir    string         `json:"run_dir,omitempty"`
+
+	// stage is the phase run() was in when it last advanced; brief is the
+	// fixed one-line text of an environment error. Both feed the history's
+	// reason (reasonOf); neither is reported: they are oxred's own words.
+	stage string
+	brief string
 }
 
 type runSummary struct {
@@ -328,7 +334,7 @@ func resolveRefs(ctx context.Context, o *options) (base, head string, err error)
 		cmd.Env = cleanEnv()
 		b, e := cmd.Output()
 		if e != nil {
-			return "", "", &envError{fmt.Sprintf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e)}
+			return "", "", &envError{msg: fmt.Sprintf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e), brief: "gh pr view failed"}
 		}
 		var v struct{ BaseRefOid, HeadRefOid, URL, Title string }
 		if e := json.Unmarshal(b, &v); e != nil {
@@ -356,7 +362,7 @@ func ensureCommit(ctx context.Context, repo, ref string) (string, error) {
 		return sha, nil
 	}
 	if _, err := gitCmd(ctx, repo, "fetch", "--quiet", "origin", ref); err != nil {
-		return "", &envError{fmt.Sprintf("commit %s not in %s and fetching it from origin failed: %v (pass a commit the remote can serve)", ref, repo, err)}
+		return "", &envError{msg: fmt.Sprintf("commit %s not in %s and fetching it from origin failed: %v (pass a commit the remote can serve)", ref, repo, err), brief: "commit not reachable from origin"}
 	}
 	return gitOut(ctx, repo, "rev-parse", "--verify", ref+"^{commit}")
 }
@@ -372,6 +378,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		rep.Gates = noP2PGates
 	}
 	defer func() { rep.DurationS = time.Since(start).Round(time.Second).Seconds() }()
+	rep.stage = stageResolve
 	baseRef, headRef, err := resolveRefs(ctx, o)
 	if err != nil {
 		return rep, err
@@ -390,6 +397,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		return rep, err
 	}
 	rep.Head, rep.MergeBase, rep.BaseRef = head, mb, base
+	rep.stage = stageDiff
 	bl := &blobs{repo: o.repo, m: map[string][]byte{}, ok: map[string]bool{}}
 	r := &runner{rc: &runCtx{opt: o, repo: o.repo, head: head, base: base, mb: mb, bl: bl}, rep: rep, status: map[string]byte{}}
 	if r.changes, err = changedFiles(ctx, o.repo, mb, head); err != nil {
@@ -398,6 +406,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.classifyFiles(); err != nil {
 		return rep, err
 	}
+	rep.stage = stagePolicy
 	// The policy stage reads .oxred/policy.toml at the base commit and checks
 	// the change against it. It needs no tree, so it runs before the clone;
 	// a config that does not parse fails the run here, before any test runs.
@@ -424,6 +433,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 		return r.finish("NO_TESTS", "the diff changes no test file of a supported runner"), nil
 	}
+	rep.stage = stageClone
 	run, err := newRunDir()
 	if err != nil {
 		return rep, err
@@ -447,13 +457,14 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if real, err := filepath.EvalSymlinks(t.dir); err == nil {
 		r.rc.wtReal = real
 	}
+	rep.stage = stageLink
 	for _, l := range o.links {
 		name, src, _ := strings.Cut(l, "=")
 		if src == "" {
 			src = filepath.Join(o.repo, name)
 		}
 		if !fileExists(src) {
-			return rep, &envError{fmt.Sprintf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src)}
+			return rep, &envError{msg: fmt.Sprintf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src), brief: "--link source missing: " + name}
 		}
 		if err := t.link(ctx, name, src); err != nil {
 			return rep, err
@@ -485,6 +496,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 		rep.Setup = append(rep.Setup, goModDownload(ctx, r.rc.iso, t.dir, baseMods)...)
 	}
+	rep.stage = stageIdentify
 	if err := r.identify(ctx); err != nil {
 		var gap *envGapError
 		if errors.As(err, &gap) {
@@ -495,6 +507,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if len(r.targets) == 0 {
 		return r.finish("NO_TESTS", "the changed test files add or change no test function"), nil
 	}
+	rep.stage = stageExecute
 	if err := r.execute(ctx, t); err != nil {
 		var gap *envGapError
 		if errors.As(err, &gap) {
@@ -504,6 +517,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	}
 	// findings must exist before overall(): a --fail-on uncovered_change gates
 	// the verdict like every other detector
+	rep.stage = stageCoverage
 	if err := r.coverage(ctx, t); err != nil {
 		return rep, err
 	}
@@ -511,6 +525,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	// never change the verdict already decided, their surviving_mutant findings
 	// gate only through an explicit --fail-on, and a runner error here is an
 	// ERROR like any other.
+	rep.stage = stageMutants
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}
