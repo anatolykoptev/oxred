@@ -311,9 +311,11 @@ func stateRecord(now time.Time, source string, last timedRec, it recheckItem) hi
 }
 
 // appendStateIfChanged appends the observation unless the PR's newest state
-// record already says the same (source, head and state): a repeat lookup writes
-// nothing, an outcome after an observation of the same head is still written, while a reopened PR or a new push is a change and is recorded. The
-// check and the append are one step under the history lock.
+// record already says the same (source, head, state and close time): a repeat
+// lookup writes nothing, an outcome after an observation of the same head is
+// still written (its source differs), while a reopened PR, a new push or a close
+// time filled in later is a change and is recorded. The check and the append
+// are one step under the history lock.
 func appendStateIfChanged(path string, h histRecord) (bool, error) {
 	added := false
 	err := withHistory(path, func(f *os.File) error {
@@ -326,7 +328,7 @@ func appendStateIfChanged(path string, h histRecord) (bool, error) {
 			if !isStateSource(e.Source) || e.PR != h.PR || canonRepo(e.Repo, "") != canonRepo(h.Repo, "") {
 				continue
 			}
-			if e.Head == h.Head && e.PRState == h.PRState && e.Source == h.Source {
+			if e.Head == h.Head && e.PRState == h.PRState && e.Source == h.Source && e.PRClosedAt == h.PRClosedAt {
 				return nil
 			}
 			break

@@ -358,6 +358,23 @@ func TestRecheckOnlyFollowsFlaggedPRs(t *testing.T) {
 	}
 }
 
+func TestAppendStateIfChangedRepairsAnEmptyCloseTime(t *testing.T) {
+	empty := observationRec("acme/widget", 5, "old1", "NOT_RED", "2026-12-02T09:00:00Z", prMerged)
+	h := recheckHistory(t, empty)
+	repaired := empty
+	repaired.PRClosedAt = "2026-12-02T09:00:00Z"
+	if added, err := appendStateIfChanged(h, repaired); err != nil || !added {
+		t.Fatalf("a filled-in close time must be recorded: added=%v err=%v", added, err)
+	}
+	if added, err := appendStateIfChanged(h, repaired); err != nil || added {
+		t.Fatalf("the same lookup twice must write once: added=%v err=%v", added, err)
+	}
+	st := stateRecs(t, h)
+	if len(st) != 2 || st[1].PRClosedAt != "2026-12-02T09:00:00Z" || st[1].Head != "old1" || st[1].PRState != prMerged || st[1].Source != sourceObserved {
+		t.Errorf("state records = %+v", st)
+	}
+}
+
 func TestAppendStateIfChangedWritesOnlyChanges(t *testing.T) {
 	h := filepath.Join(t.TempDir(), "h.jsonl")
 	o := outcomeRec("acme/widget", 5, "old1", "NOT_RED", "2026-12-02T09:00:00Z", prMerged)
