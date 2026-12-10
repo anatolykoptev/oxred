@@ -57,7 +57,7 @@ func (f *fakeRerun) run(args []string, meta runMeta) int {
 }
 
 func ghJSON(state, head, merged, closed string) string {
-	return fmt.Sprintf(`{"state":%q,"headRefOid":%q,"baseRefOid":"base1","mergedAt":%q,"closedAt":%q}`, state, head, merged, closed)
+	return fmt.Sprintf(`{"state":%q,"headRefOid":%q,"baseRefOid":"base1","mergedAt":%q,"closedAt":%q,"title":"feat: a PR title"}`, state, head, merged, closed)
 }
 
 var recheckNow = time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
@@ -123,7 +123,9 @@ func TestRecheckHeadChangedRerunsUnderThePlannedIdentity(t *testing.T) {
 		t.Errorf("meta = %+v, want %+v", rr.metas[0], want)
 	}
 	got := rr.args[0]
-	for _, w := range []string{"--base=base1", "--head=new2", "--repo=/work/acme/widget"} {
+	// the policy stage's title rules need the title, which the pinned re-run
+	// cannot look up itself
+	for _, w := range []string{"--base=base1", "--head=new2", "--repo=/work/acme/widget", "--title=feat: a PR title"} {
 		if !contains(got, w) {
 			t.Errorf("args lack %s: %v", w, got)
 		}
@@ -358,6 +360,23 @@ func TestRecheckOnlyFollowsFlaggedPRs(t *testing.T) {
 	}
 }
 
+func TestAppendStateIfChangedRepairsAnEmptyCloseTime(t *testing.T) {
+	empty := observationRec("acme/widget", 5, "old1", "NOT_RED", "2026-12-02T09:00:00Z", prMerged)
+	h := recheckHistory(t, empty)
+	repaired := empty
+	repaired.PRClosedAt = "2026-12-02T09:00:00Z"
+	if added, err := appendStateIfChanged(h, repaired); err != nil || !added {
+		t.Fatalf("a filled-in close time must be recorded: added=%v err=%v", added, err)
+	}
+	if added, err := appendStateIfChanged(h, repaired); err != nil || added {
+		t.Fatalf("the same lookup twice must write once: added=%v err=%v", added, err)
+	}
+	st := stateRecs(t, h)
+	if len(st) != 2 || st[1].PRClosedAt != "2026-12-02T09:00:00Z" || st[1].Head != "old1" || st[1].PRState != prMerged || st[1].Source != sourceObserved {
+		t.Errorf("state records = %+v", st)
+	}
+}
+
 func TestAppendStateIfChangedWritesOnlyChanges(t *testing.T) {
 	h := filepath.Join(t.TempDir(), "h.jsonl")
 	o := outcomeRec("acme/widget", 5, "old1", "NOT_RED", "2026-12-02T09:00:00Z", prMerged)
@@ -486,5 +505,28 @@ func TestRecheckRotatesPastAFailedReplay(t *testing.T) {
 	recheck(t, gh, rr, h, "--max", "1")
 	if len(rr.metas) != 1 || rr.metas[0].pr != 2 {
 		t.Errorf("the PR with no earlier attempt must go first, metas=%+v", rr.metas)
+	}
+}
+
+// The PR title is PR state like the head: a stored --title (from an earlier
+// re-run) is dropped and the title GitHub reports now is the one the re-run
+// gets, so a title fixed on GitHub is seen by the next re-run.
+func TestRecheckTitleIsCurrentNotStored(t *testing.T) {
+	rec := flaggedWithArgs("acme/widget", 5, "old1")
+	rec.Args = append(rec.Args, "--title", "chore: stale stored title")
+	h := recheckHistory(t, rec)
+	gh := &fakeGH{prs: map[string]string{"acme/widget#5": ghJSON("OPEN", "new2", "", "")}}
+	rr := &fakeRerun{}
+	if code, _, _ := recheck(t, gh, rr, h); code != 0 || len(rr.args) != 1 {
+		t.Fatalf("code=%d reruns=%d", code, len(rr.args))
+	}
+	var titles []string
+	for _, a := range rr.args[0] {
+		if strings.HasPrefix(a, "--title") {
+			titles = append(titles, a)
+		}
+	}
+	if len(titles) != 1 || titles[0] != "--title=feat: a PR title" {
+		t.Errorf("title flags %v, want only the current --title=feat: a PR title", titles)
 	}
 }

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.3](https://github.com/anatolykoptev/oxred/compare/v0.2.2...v0.2.3) (2026-12-10)
+
+
+### Added
+
+* add a composite GitHub Action and a README comparison ([#67](https://github.com/anatolykoptev/oxred/issues/67)) ([5cddd68](https://github.com/anatolykoptev/oxred/commit/5cddd680eb55ba15807fb2492d7ec87fe54d6c48))
+* check repo-declared paired-change rules from .oxred/policy.toml ([#64](https://github.com/anatolykoptev/oxred/issues/64)) ([ca6936c](https://github.com/anatolykoptev/oxred/commit/ca6936c338b3875155483779248c764de79034ba))
+
 ## [0.2.2](https://github.com/anatolykoptev/oxred/compare/v0.2.1...v0.2.2) (2026-12-09)
 
 

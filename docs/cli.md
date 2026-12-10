@@ -26,6 +26,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--go-tags TAGS` | build tags for `go test` |
 | `--timeout D` | timeout per test command (default 10m): SIGTERM to the whole process group, SIGKILL 30 s later |
 | `--max-mutants N` | cap on single-unit reverts in the last fallback and, separately, on the line mutants of the changed Go lines (default 16; each pass capped separately) |
+| `--title TEXT` | the pull request title, for the [policy stage](#policy-rules-oxredpolicytoml): title rules and exempt markers read it. `--pr` resolves it from GitHub (and rejects `--title`); a `--base`/`--head` run passes it here, and `recheck` passes the current GitHub title on every re-run, never a stored one |
 | `--agent NAME` | who wrote the PR, free text (`qwen4`, `devin`, `sonnet`, `opus`, `human`): recorded in the [history](history.md) as `agent`; `stats --agent` filters on it, and `recheck` re-runs with it because it is part of the stored arguments |
 | `--json FILE` | write the JSON summary there instead of stdout |
 | `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error, and so is the advisory-only `possibly_duplicate_test` |
@@ -51,6 +52,51 @@ gh pr view N --json baseRefOid,headRefOid          # BASE = baseRefOid, HEAD = h
 git fetch origin <baseRefOid> <headRefOid>         # oxred also fetches a missing commit itself
 git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
 ```
+
+## Policy rules (`.oxred/policy.toml`)
+
+A repository can declare mechanical paired-change rules that oxred checks as a stage of its own, so repo-policy misses surface before the LLM reviewers see the PR. The rules live in `.oxred/policy.toml`, and oxred reads them from the PR's **base** commit (`git show <base>:.oxred/policy.toml`), never the head, so a PR cannot relax its own rules. No file at base means the stage is skipped and nothing in the output changes; a file that declares no rules behaves the same. A file that does not parse — or a rule with a missing or duplicate `id`, an unknown `kind`, or a bad glob or regex — fails the run as `ERROR` (exit 3) before any test runs: a broken policy must not pass silently.
+
+```toml
+# .oxred/policy.toml
+[[rules]]
+id = "sw-bump"               # required, unique across the file
+kind = "paired"              # paired | title | new_file | mode
+when = "web/**"              # trigger globs: a string or an array of doublestar
+                             # globs over repo-relative paths (** works); empty
+                             # means every changed path
+then = "sw.js"               # some changed path must match this glob too
+then_line = "CACHE_VERSION"  # optional: that path's diff must also ADD a line
+                             # matching this regex (a cache version bump)
+exempt = "[no-sw-bump]"      # optional literal marker; present in the PR title,
+                             # it skips this rule
+
+[[rules]]
+id = "title-marker"
+kind = "title"               # the PR title must match pattern
+when = "src/**"              # optional: the rule applies only when these globs changed
+pattern = "^feat(.+)?: .+"   # regex the title must match
+
+[[rules]]
+id = "docs-front-matter"
+kind = "new_file"            # an ADDED file matching when ...
+when = "docs/**"
+then = "docs/INDEX.md"       # ... requires this file to change too
+front_matter = ["title", "updated"]  # optional: ... and the added file must carry
+                                     # these keys in its leading --- YAML block
+
+[[rules]]
+id = "keep-exec"
+kind = "mode"                # a changed file matching when (empty: every changed
+                             # file) must not lose its executable bit
+when = "scripts/**"          # (100755 → 100644 in the diff fails)
+```
+
+The stage checks the same merge-base..head diff as the tests, and its verdict is folded in after the test verdicts, so a policy failure never replaces a failing test verdict. Its results are the `policy` section of the JSON — one entry per rule: `id`, `kind`, `ok`, `files`, `message`, `exempt_hint` — plus `policy_ok`. A failed rule turns a run that flags nothing (`RED`, `NO_PROD_CHANGE`, `UNSUPPORTED`, `INCONCLUSIVE`) into `POLICY_FAIL` (exit 22); any other verdict is kept (it is already nonzero and flagging) and carries `policy_ok: false`. The history counts the failed rules (`policy_failures`), which `oxred stats` sums. The text report prints one line per failed rule, naming the files and the exempt marker.
+
+The `front_matter` check parses the block between the leading `---` and the closing `---` as a YAML mapping and checks its top-level keys; a block that is not closed, not valid YAML or not a mapping has no keys. The keys are read from the parsed node tree: a duplicate key counts once and a `<<` merge key is a key of its own, not expanded. The `mode` rule follows renames (the destination path is what `when` scopes), and a rule field its kind does not read (`then_line` outside `paired`, say) is a config error.
+
+Title rules and exempt markers need the PR title: `--pr` resolves it from GitHub, `recheck` passes the current title on its re-runs, and a `--base`/`--head` run gives it with `--title`. Without one, title rules are skipped — reported `ok` with a message — and exempt markers never apply.
 
 ## `oxred stats`
 
@@ -94,6 +140,6 @@ Follows the PRs whose latest conclusive run (not `ERROR`) flagged a problem, so 
 | head changed (open, merged or closed) | re-runs oxred in the stored `repo_dir` with the stored flags, pinned to the base and head just resolved (the run does no second lookup), and records it under the planned repo and PR with `trigger: recheck` and `prev_head` |
 | merged or closed, head unchanged | appends an `outcome` record (`pr_state`, `pr_closed_at`) |
 
-A state record is written only when the PR's newest one differs in head or state, so a repeat lookup writes nothing; a reopened PR or a later push is looked up and recorded again. A run recorded before `args` existed is skipped with that reason, and so is one whose stored checkout belongs to another repository than the PR's. The re-run rebuilds the stored flags: cwd-relative paths (`--holdout`, `--link` sources) resolve against the stored `cwd`, the checkout, history file, base and head are set by recheck, `--python` is replayed as given (a relative interpreter is resolved inside the clone, as in the original run), and anything after a `--` is dropped. `--max N` (default 3) caps the re-runs of one call, run one after another; the rest are listed as deferred. PRs are taken in order of their last recheck attempt, oldest and never-attempted first, so a PR whose replay keeps failing does not hold the slots every call. Each PR's lookups run under their own 2-minute deadline; a PR whose lookup fails is listed with a `gh:` reason, counted in `lookup_failed` and named in a stderr warning, and does not stop the PRs after it. A PR run with `--pr` is recorded under the repository `gh` resolved it against (which can be an upstream, not the checkout's origin); `recheck` skips a run whose checkout belongs to another repository than that. `--dry-run` prints the plan and writes nothing. There is no daemon: an orchestrator calls `oxred recheck` on its tick.
+A state record is written when the PR's newest one differs in head, PR state, source or close time, so a repeat lookup writes nothing and a close time filled in later is recorded; a reopened PR or a later push is looked up and recorded again. For a merged or closed PR whose head is unchanged, the `outcome` record is still written once after an earlier `observation` of that head (its source differs); repeating the same outcome lookup writes nothing. A run recorded before `args` existed is skipped with that reason, and so is one whose stored checkout belongs to another repository than the PR's. The re-run rebuilds the stored flags: cwd-relative paths (`--holdout`, `--link` sources) resolve against the stored `cwd`, the checkout, history file, base and head are set by recheck, `--python` is replayed as given (a relative interpreter is resolved inside the clone, as in the original run), and anything after a `--` is dropped. `--max N` (default 3) caps the re-runs of one call, run one after another; the rest are listed as deferred. PRs are taken in order of their last recheck attempt, oldest and never-attempted first, so a PR whose replay keeps failing does not hold the slots every call. Each PR's lookups run under their own 2-minute deadline; a PR whose lookup fails is listed with a `gh:` reason, counted in `lookup_failed` and named in a stderr warning, and does not stop the PRs after it. A PR run with `--pr` is recorded under the repository `gh` resolved it against (which can be an upstream, not the checkout's origin); `recheck` skips a run whose checkout belongs to another repository than that. `--dry-run` prints the plan and writes nothing. There is no daemon: an orchestrator calls `oxred recheck` on its tick.
 
 Exit codes: `0` on success (whatever the re-runs found), `2` for bad flags, `21` (`GH_UNAVAILABLE`) when `gh` is missing or not authenticated.
