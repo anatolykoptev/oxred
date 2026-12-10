@@ -505,13 +505,13 @@ func run(ctx context.Context, o *options) (*report, error) {
 // policyReplaces reports whether a failed policy rule turns this verdict into
 // POLICY_FAIL: the ones that do not flag a problem with the change (a pass, or
 // nothing oxred could judge: RED, NO_PROD_CHANGE, UNSUPPORTED, INCONCLUSIVE),
-// derived from the verdict classification in stats.go. Every other verdict is
+// the unjudged class of the verdict classification in stats.go. Every other verdict is
 // already nonzero and flagging, so it is kept (POLICY_FAIL would hide it) and
 // policy_ok: false plus the policy section carry the failure; the tool
 // outcomes stay too.
 func policyReplaces(verdict string) bool {
 	_, known := exitCodes[verdict]
-	return known && notFlagging[verdict] && !toolOutcome[verdict]
+	return known && unjudged[verdict]
 }
 
 // policyVerdict applies the policy stage to the decided verdict. finish calls

@@ -19,23 +19,21 @@ import (
 	"time"
 )
 
-// notFlagging lists the verdicts that do not flag a problem with the change:
-// RED is the pass, NO_PROD_CHANGE and UNSUPPORTED have nothing oxred can
-// judge, INCONCLUSIVE is no finding, USAGE and ERROR are tool outcomes. Every
-// other verdict in exitCodes flags one. flagsProblem derives from this and the
-// exitCodes table, so a new verdict is "flagged" unless listed here.
-var notFlagging = map[string]bool{
-	"RED": true, "NO_PROD_CHANGE": true, "UNSUPPORTED": true, "INCONCLUSIVE": true,
-	"USAGE": true, "ERROR": true, "GH_UNAVAILABLE": true,
-}
-
-// toolOutcome lists the verdicts that report the tool, not the change: no
-// finding a policy failure could sit next to.
-var toolOutcome = map[string]bool{"USAGE": true, "ERROR": true, "GH_UNAVAILABLE": true}
+// The verdict classification, the one place that says which verdicts flag a
+// problem with the change. unjudged lists the verdicts that do not: RED is the
+// pass, NO_PROD_CHANGE and UNSUPPORTED have nothing oxred can judge,
+// INCONCLUSIVE is no finding. toolOutcome lists the verdicts that report the
+// tool, not the change (USAGE, ERROR, GH_UNAVAILABLE). Every other verdict in
+// exitCodes flags a problem, so a new verdict is "flagged" unless listed here.
+// A failed policy rule replaces exactly the unjudged ones (policyReplaces).
+var (
+	unjudged    = map[string]bool{"RED": true, "NO_PROD_CHANGE": true, "UNSUPPORTED": true, "INCONCLUSIVE": true}
+	toolOutcome = map[string]bool{"USAGE": true, "ERROR": true, "GH_UNAVAILABLE": true}
+)
 
 func flagsProblem(verdict string) bool {
 	_, known := exitCodes[verdict]
-	return known && !notFlagging[verdict]
+	return known && !unjudged[verdict] && !toolOutcome[verdict]
 }
 
 type statsOut struct {

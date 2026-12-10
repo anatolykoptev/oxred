@@ -124,6 +124,10 @@ func parsePolicyConfig(src []byte) (*policyConfig, error) {
 			return nil, fmt.Errorf("%s: duplicate id", where)
 		}
 		seen[r.ID] = true
+		allow, known := kindFields[r.Kind]
+		if !known {
+			return nil, fmt.Errorf("%s: unknown kind %q (paired, title, new_file, mode)", where, r.Kind)
+		}
 		switch r.Kind {
 		case "paired":
 			if len(r.Then) == 0 {
@@ -138,12 +142,9 @@ func parsePolicyConfig(src []byte) (*policyConfig, error) {
 				return nil, fmt.Errorf("%s: a new_file rule needs then or front_matter", where)
 			}
 		case "mode":
-		default:
-			return nil, fmt.Errorf("%s: unknown kind %q (paired, title, new_file, mode)", where, r.Kind)
 		}
 		// A field the rule's kind does not read would be accepted and do
 		// nothing: reject it instead.
-		allow := kindFields[r.Kind]
 		for name, set := range map[string]bool{
 			"when": len(r.When) > 0 && !allow.when, "then": len(r.Then) > 0 && !allow.then,
 			"then_line": r.ThenLine != "" && !allow.thenLine, "pattern": r.Pattern != "" && !allow.pattern,
@@ -444,7 +445,13 @@ func frontMatterKeys(content []byte) map[string]bool {
 		if ln == "" || ln[0] == ' ' || ln[0] == '\t' || ln[0] == '#' || ln[0] == '-' {
 			continue
 		}
-		if i := strings.Index(ln, ":"); i > 0 {
+		// A YAML mapping entry is "key:" at the end of the line or "key: value";
+		// "key:value" is a plain scalar, not a key.
+		i := strings.Index(ln, ": ")
+		if i < 0 && strings.HasSuffix(ln, ":") {
+			i = len(ln) - 1
+		}
+		if i > 0 {
 			k := strings.TrimSpace(ln[:i])
 			if n := len(k); n >= 2 && (k[0] == '"' || k[0] == '\'') && k[n-1] == k[0] {
 				k = k[1 : n-1]

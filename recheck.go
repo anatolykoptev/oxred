@@ -346,8 +346,9 @@ func appendStateIfChanged(path string, h histRecord) (bool, error) {
 // planned, and fills the item with the result; the run appends its own record.
 func doRerun(env recheckEnv, histPath string, g *prGroup, last timedRec, it *recheckItem) {
 	args := rerunArgs(last.Args, last.Cwd, last.RepoDir, histPath, it.base, it.NewHead)
-	if it.title != "" {
-		// the re-run pins base and head, so the PR title travels as a flag
+	if it.title != "" && !hasTitleFlag(args) {
+		// the re-run pins base and head, so the PR title travels as a flag;
+		// an explicit --title of the stored run stays in force
 		args = append(args, "--title="+it.title)
 	}
 	meta := runMeta{trigger: triggerRecheck, prevHead: last.Head, repo: g.key.repo, pr: g.key.pr}
@@ -378,4 +379,14 @@ func writeRecheck(w io.Writer, o recheckOut) {
 		}
 		fmt.Fprintf(w, "%s#%d  %s%s: %s%s\n", it.Repo, it.PR, it.Action, state, it.Reason, extra)
 	}
+}
+
+// hasTitleFlag reports whether a replayed argv already carries --title.
+func hasTitleFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--title" || strings.HasPrefix(a, "--title=") {
+			return true
+		}
+	}
+	return false
 }
