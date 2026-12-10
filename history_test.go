@@ -261,6 +261,73 @@ func TestJSONAndHistoryCollisionIsUsageError(t *testing.T) {
 	}
 }
 
+// A --history symlink pointing at the not-yet-created --json file is the same
+// file even though neither exists yet: the check resolves the dangling
+// symlink to its target, not just the parent directory.
+// Mutation: drop the Readlink hop in resolveLinks (history.go:230), leaving
+// the parent-directory resolution, and
+// TestHistorySymlinkToAbsentJSONIsUsageError fails by assertion.
+func TestHistorySymlinkToAbsentJSONIsUsageError(t *testing.T) {
+	dir := t.TempDir()
+	jsonPath := filepath.Join(dir, "summary.json") // does not exist yet
+	link := filepath.Join(dir, "alias.jsonl")
+	if err := os.Symlink(jsonPath, link); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	code := realMain([]string{"--base", "a", "--head", "b", "--history", link, "--json", jsonPath}, &bytes.Buffer{}, &stderr)
+	if code != exitCodes["USAGE"] || !strings.Contains(stderr.String(), "same file") {
+		t.Errorf("dangling --history symlink: exit %d, stderr %q", code, stderr.String())
+	}
+	if _, err := os.Lstat(jsonPath); !os.IsNotExist(err) {
+		t.Errorf("the --json file was created or written: %v", err)
+	}
+	if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("the symlink was modified or replaced: %v", err)
+	}
+}
+
+// The history file and the host lock file must not be the same file: the run
+// flocks both, so one inode would block it on its own lock. Refused up front
+// with a USAGE error, by name and by link. --prod names a file the diff does
+// not change, so that a run without the check stops at its own USAGE error
+// (a different stderr message) instead of deadlocking in the history append.
+// Mutation: drop the lockPath check in refuseAliasedPaths (main.go:209) and
+// TestHistoryAtHostLockIsUsageError fails by assertion.
+func TestHistoryAtHostLockIsUsageError(t *testing.T) {
+	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
+	dir := t.TempDir()
+	lock := filepath.Join(dir, "lock")
+	if err := os.WriteFile(lock, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "h-link.jsonl") // same inode as the lock, by link
+	if err := os.Symlink(lock, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, hp := range []string{lock, link} { // the lock's own name, then a link to it
+		t.Setenv("OXRED_LOCK", lock)
+		var stderr bytes.Buffer
+		code := realMain([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--history", hp, "--prod", "no-such-file.go"}, &bytes.Buffer{}, &stderr)
+		if code != exitCodes["USAGE"] || !strings.Contains(stderr.String(), "same file") {
+			t.Errorf("--history %s at the host lock: exit %d, stderr %q", hp, code, stderr.String())
+		}
+	}
+	if b, _ := os.ReadFile(lock); len(b) != 0 {
+		t.Error("the lock file was written")
+	}
+	// A distinct history path runs as usual and records the run.
+	h := filepath.Join(dir, "real-h.jsonl")
+	t.Setenv("OXRED_LOCK", lock)
+	code, verdict, _ := runHist(t, "--history", h)
+	if code == exitCodes["USAGE"] || verdict == "USAGE" {
+		t.Errorf("a distinct history path was refused: exit %d verdict %s", code, verdict)
+	}
+	if recs, _, err := readHistory(h); err != nil || len(recs) != 1 {
+		t.Errorf("distinct history not written: %d records, err %v", len(recs), err)
+	}
+}
+
 // Creating the history directory must not rescue a --json path in it: the
 // exit code is the one --no-history gives.
 func TestHistoryDoesNotChangeSummaryWriteOutcome(t *testing.T) {

@@ -191,8 +191,9 @@ func appendHistory(path string, h histRecord) error {
 }
 
 // samePath reports whether two paths name the same file, existing or not:
-// the same inode, or the same name once the parent directory's symlinks are
-// resolved.
+// the same inode, or the same name once every symlink in both paths is
+// resolved -- including a dangling last component, whose target need not
+// exist yet.
 func samePath(a, b string) bool {
 	if sa, ea := os.Stat(a); ea == nil {
 		if sb, eb := os.Stat(b); eb == nil {
@@ -204,12 +205,35 @@ func samePath(a, b string) bool {
 		if err != nil {
 			return p
 		}
-		if d, err := filepath.EvalSymlinks(filepath.Dir(abs)); err == nil {
-			return filepath.Join(d, filepath.Base(abs))
-		}
-		return abs
+		return resolveLinks(abs, 0)
 	}
 	return canon(a) == canon(b)
+}
+
+// resolveLinks resolves every symlink in p. A last component that does not
+// exist yet is followed one hop at a time, so a symlink to a not-yet-created
+// target resolves to that target; a component that cannot be resolved (an
+// absent directory, a symlink cycle) is left as it is.
+func resolveLinks(p string, depth int) string {
+	if depth > 40 { // a symlink cycle: stop where we are
+		return p
+	}
+	if r, err := filepath.EvalSymlinks(p); err == nil {
+		return r
+	}
+	dir, base := filepath.Dir(p), filepath.Base(p)
+	rd, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return p // the directory itself does not resolve: nothing left to resolve
+	}
+	cand := filepath.Join(rd, base)
+	if tgt, err := os.Readlink(cand); err == nil {
+		if !filepath.IsAbs(tgt) {
+			tgt = filepath.Join(rd, tgt)
+		}
+		return resolveLinks(tgt, depth+1)
+	}
+	return cand
 }
 
 // canonRepo is the one repo identity used for import dedup, grouping and
