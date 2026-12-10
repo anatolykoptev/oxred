@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Runs oxred on every pull request of this repository (the composite action
+# of docs/github-action.md, pinned to a full release tag). Informational:
+# `fail-on: none` keeps a verdict from failing the job; a broken run (no
+# readable verdict, ERROR, USAGE) still does. The text report lands in the job
+# summary; the JSON summary is uploaded by the action as artifact `oxred-<pr>`
+# holding `oxred-<pr>.json`: for this repository (named oxred) that is the
+# `<repo>-<pr>.json` file name `oxred stats --import` reads the repo and pull
+# request number from. A repository with another name needs its own upload
+# step to get the `oxred-<pr>` artifact name.
+name: oxred
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oxred-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  oxred:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the action needs both the PR base and head commits
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - uses: anatolykoptev/oxred@v0.2.3
+        with:
+          fail-on: none
+          json-path: oxred-${{ github.event.pull_request.number }}.json
