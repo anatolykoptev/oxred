@@ -46,13 +46,17 @@ type histRecord struct {
 	Tests          int            `json:"tests"`
 	TestsByVerdict map[string]int `json:"tests_by_verdict,omitempty"`
 	// CoverageCovered/Total are omitted when no coverage was measured.
-	CoverageCovered     int            `json:"coverage_covered,omitempty"`
-	CoverageTotal       int            `json:"coverage_total,omitempty"`
-	UncoveredLines      int            `json:"uncovered_lines,omitempty"`
-	LineMutantsTried    int            `json:"line_mutants_tried,omitempty"`
-	LineMutantsSurvived int            `json:"line_mutants_survived,omitempty"`
-	Findings            map[string]int `json:"findings,omitempty"` // detector -> hits
-	DurationS           float64        `json:"duration_s"`
+	CoverageCovered     int `json:"coverage_covered,omitempty"`
+	CoverageTotal       int `json:"coverage_total,omitempty"`
+	UncoveredLines      int `json:"uncovered_lines,omitempty"`
+	LineMutantsTried    int `json:"line_mutants_tried,omitempty"`
+	LineMutantsSurvived int `json:"line_mutants_survived,omitempty"`
+	// PolicyFailures counts the .oxred/policy.toml rules that failed; absent
+	// when the policy stage did not run or every rule passed. `oxred stats`
+	// sums it so policy failures are countable even on a kept verdict.
+	PolicyFailures int            `json:"policy_failures,omitempty"`
+	Findings       map[string]int `json:"findings,omitempty"` // detector -> hits
+	DurationS      float64        `json:"duration_s"`
 	// RepoDir and Args let `oxred recheck` re-run the same check later: the
 	// absolute checkout path and the run's argv after the binary name, verbatim.
 	// Args holds no secret: oxred has no secret-bearing flag (a test over the
@@ -107,6 +111,7 @@ func recordOf(rep *report) histRecord {
 	if rep.LineMutants != nil {
 		h.LineMutantsTried, h.LineMutantsSurvived = rep.LineMutants.Tried, rep.LineMutants.Survived
 	}
+	h.PolicyFailures = len(rep.policyFailed())
 	for _, f := range rep.Findings {
 		if h.Findings == nil {
 			h.Findings = map[string]int{}

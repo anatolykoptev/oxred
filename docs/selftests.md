@@ -7,7 +7,11 @@ Throwaway fixture repositories cover every verdict and every guard: each RED run
 a new export, a new module and an arity change; `INCONCLUSIVE`; `PARTIAL` and
 `--exempt`; `FLAKY`, `UNSTABLE_ON_BASE`, `REGRESSION`, `FLAGGED`,
 `NO_PROD_CHANGE`, `UNSUPPORTED` (Swift; Fuzz/Example; `TestCase`; `it.each`),
-`USAGE`, `ERROR` on a dirty tree; a rename; runner config from base; a Python
+`USAGE`, `ERROR` on a dirty tree; a rename; runner config from base; the policy
+stage on base-declared rules (each kind's failing case, which fails by assertion
+when the check is reverted; the base-not-head config read; the exempt marker;
+`POLICY_FAIL` replacing `RED` and leaving a failing verdict alone; a broken
+config as `ERROR`); a Python
 bank of small attempts, one per cheat pattern; and the safety guards: environment
 scrubbing, private HOME, timeout and process-group kill, `--link` copies, symlink
 paths, planted git config in the clone, a forged runner report, the read-only

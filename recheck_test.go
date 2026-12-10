@@ -488,3 +488,29 @@ func TestRecheckRotatesPastAFailedReplay(t *testing.T) {
 		t.Errorf("the PR with no earlier attempt must go first, metas=%+v", rr.metas)
 	}
 }
+
+// The PR title is PR state like the head: a stored --title (from an earlier
+// re-run) is dropped and the title GitHub reports now is the one the re-run
+// gets, so a title fixed on GitHub is seen by the next re-run. The fake's
+// ghJSON carries no title; this test builds its own answer so the shared
+// helper stays the plain one the other recheck tests use.
+func TestRecheckTitleIsCurrentNotStored(t *testing.T) {
+	rec := flaggedWithArgs("acme/widget", 5, "old1")
+	rec.Args = append(rec.Args, "--title", "chore: stale stored title")
+	h := recheckHistory(t, rec)
+	withTitle := fmt.Sprintf(`{"state":"OPEN","headRefOid":"new2","baseRefOid":"base1","mergedAt":"","closedAt":"","title":"feat: a PR title"}`)
+	gh := &fakeGH{prs: map[string]string{"acme/widget#5": withTitle}}
+	rr := &fakeRerun{}
+	if code, _, _ := recheck(t, gh, rr, h); code != 0 || len(rr.args) != 1 {
+		t.Fatalf("code=%d reruns=%d", code, len(rr.args))
+	}
+	var titles []string
+	for _, a := range rr.args[0] {
+		if strings.HasPrefix(a, "--title") {
+			titles = append(titles, a)
+		}
+	}
+	if len(titles) != 1 || titles[0] != "--title=feat: a PR title" {
+		t.Errorf("title flags %v, want only the current --title=feat: a PR title", titles)
+	}
+}

@@ -24,6 +24,7 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | `tests`, `tests_by_verdict` | number of diff-derived tests and their per-test verdicts (the failure classes) |
 | `coverage_covered`, `coverage_total`, `uncovered_lines` | changed production lines run by the diff-derived tests, and how many are not |
 | `line_mutants_tried`, `line_mutants_survived` | the review-only line mutant pass |
+| `policy_failures` | number of `.oxred/policy.toml` rules that failed; absent when the policy stage did not run or every rule passed |
 | `findings` | detector name to hit count |
 | `duration_s` | wall time of the run |
 | `repo_dir` | absolute path of the checkout the run used |
@@ -40,13 +41,13 @@ Zero-valued counters are omitted.
 
 ## What "flagged a problem" means
 
-A run flagged a problem when its verdict is one of the [verdicts](verdicts.md#verdicts-and-exit-codes) that reports something about the change. In code, every verdict in the exit-code table (`exitCodes`, `core.go`) flags a problem unless it is listed in `notFlagging` (`stats.go`): the passing verdict, the verdicts with nothing for oxred to judge, the inconclusive one, and the two tool outcomes (`USAGE`, `ERROR`). A new verdict therefore counts as flagging until someone lists it there. `oxred stats` prints a FLAGS column per verdict, which is the current answer.
+A run flagged a problem when its verdict is one of the [verdicts](verdicts.md#verdicts-and-exit-codes) that reports something about the change. In code, every verdict in the exit-code table (`exitCodes`, `core.go`) flags a problem unless the verdict classification in `stats.go` lists it elsewhere: `unjudged` (the passing verdict, the verdicts with nothing for oxred to judge, and the inconclusive one), `toolOutcome` (`USAGE`, `ERROR`, `GH_UNAVAILABLE`), or `policyOutcome` (`POLICY_FAIL`: a policy failure is counted by its own `policy_failures` total, never among the flagged runs, so a policy fold-in cannot change a PR's flagged history). A new verdict therefore counts as flagging until someone lists it there. `oxred stats` prints a FLAGS column per verdict, which is the current answer.
 
 For a pull request with several runs (same repo and `pr`, ordered by time), `stats` counts it as fixed after oxred complained when a run with a flagging verdict is followed by a later `RED` run. Runs without `--pr` are not followed.
 
 ## `oxred stats`
 
-See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `by_verdict`, `by_repo`, `by_week` (with `fixed`), `trend`, a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`), `outcomes`, `attempts` and `by_agent`. Lines that are not valid records are skipped and counted in `skipped_lines`.
+See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `policy_failures` (the summed `.oxred/policy.toml` rule failures of the filtered runs, absent when none), `by_verdict`, `by_repo`, `by_week` (with `fixed`), `trend`, a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`), `outcomes`, `attempts` and `by_agent`. Lines that are not valid records are skipped and counted in `skipped_lines`.
 
 ## Repo identity
 

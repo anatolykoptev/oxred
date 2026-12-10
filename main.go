@@ -84,6 +84,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs.IntVar(&o.pr, "pr", 0, "pull request number (needs gh)")
 	fs.StringVar(&o.base, "base", "", "base revision")
 	fs.StringVar(&o.head, "head", "", "head revision")
+	fs.StringVar(&o.prTitle, "title", "", "pull request title for the policy stage's title rules and exempt markers, for a --base/--head run (--pr resolves it from GitHub and rejects --title)")
 	fs.Var(&v.prod, "prod", "narrow the production set to this path or dir (repeatable; default: every changed non-test file)")
 	fs.Var(&v.links, "link", "NAME[=SRC]: copy SRC (default REPO/NAME) into the clone, e.g. node_modules or .venv (repeatable; APFS clone/reflink when possible)")
 	fs.StringVar(&o.holdout, "holdout", "", "dir of held-out test files (repo-relative layout) copied in at head only; they must pass both head runs")
@@ -141,6 +142,10 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	if fs.NArg() > 0 || (o.pr == 0 && (o.base == "" || o.head == "")) || (o.pr > 0 && (o.base != "" || o.head != "")) {
 		fmt.Fprintln(stderr, "oxred: give --pr N, or both --base and --head")
 		fs.Usage()
+		return exitCodes["USAGE"]
+	}
+	if o.pr > 0 && o.prTitle != "" {
+		fmt.Fprintln(stderr, "oxred: --title is for --base/--head runs: --pr resolves the title from GitHub")
 		return exitCodes["USAGE"]
 	}
 	abs, err := filepath.Abs(o.repo)
@@ -374,6 +379,20 @@ func writeHuman(out io.Writer, r *report) {
 			loc += " " + f.Test
 		}
 		fmt.Fprintf(w, "  finding %s %s: %s\n", f.Detector, loc, f.Text)
+	}
+	// One line per failed policy rule, naming the files and the exempt marker.
+	for _, p := range r.Policy {
+		if p.OK {
+			continue
+		}
+		line := fmt.Sprintf("  policy %s (%s) failed: %s", p.ID, p.Kind, p.Message)
+		if len(p.Files) > 0 {
+			line += "; files: " + strings.Join(p.Files, ", ")
+		}
+		if p.ExemptHint != "" {
+			line += "; exempt: add " + p.ExemptHint + " to the PR title"
+		}
+		fmt.Fprintln(w, line)
 	}
 	_, _ = io.WriteString(out, terminalSafe(buf.String()))
 }
