@@ -1,0 +1,81 @@
+# GitHub Action
+
+The composite action at the repository root runs oxred on a pull request: it installs oxred, runs the check on the PR's base and head commits, appends the text report to the job summary, uploads the JSON summary as an artifact, and fails the job when the verdict is in `fail-on`.
+
+## Usage
+
+The caller's workflow sets up Go and the project's language toolchain; the action installs oxred only. Copy-paste workflow:
+
+```yaml
+name: oxred
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  oxred:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # the action needs both the PR base and head commits
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27' # oxred needs Go 1.27.4 or newer to build
+      - uses: anatolykoptev/oxred@v0.2.2
+```
+
+For TypeScript/JavaScript and Python repositories the workflow also sets up the project's toolchain and links the install into oxred's throwaway clone with `args`, so the clone runs against the dependencies the checkout has:
+
+```yaml
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+      - run: npm ci
+      - uses: anatolykoptev/oxred@v0.2.2
+        with:
+          args: --link node_modules
+```
+
+Python: set up Python and the project's venv (or pass `--python PATH`), then `args: --link .venv`. The adapters and their runtime requirements are in the [install section of the README](../README.md#install) and the [CLI reference](cli.md#flags).
+
+## Inputs
+
+| Input | Default | Meaning |
+|---|---|---|
+| `base` | the PR's base commit from the event | The base revision to check: any commit. oxred compares `merge-base(base, head)` with `head`. The self-test workflow passes its scripted fixture commits. |
+| `head` | the PR's head commit from the event | The head revision to check: any commit. |
+| `version` | the action's own ref, else the latest release | The oxred version to install: any ref `go install github.com/anatolykoptev/oxred@REF` accepts — a release tag (`v0.2.2`), a commit SHA, or `latest`. |
+| `args` | (empty) | Extra oxred flags, word-split on whitespace and passed through verbatim (e.g. `--link node_modules --agent human`). A flag value containing whitespace is not supported. |
+| `fail-on` | `NOT_RED,PARTIAL,HEAD_FAILS` | Comma-separated [verdicts](verdicts.md) that fail the job. `none` fails on no verdict. The `ERROR` and `USAGE` verdicts always fail the job whatever this list says: oxred could not judge, and a tool failure is not a passing check. |
+| `json-path` | `oxred-report.json` | Where oxred writes its JSON summary, relative to the workspace. |
+
+## Outputs
+
+| Output | Meaning |
+|---|---|
+| `verdict` | The run's verdict ([verdicts](verdicts.md)); empty when oxred wrote none. |
+| `exit-code` | oxred's exit code ([verdicts](verdicts.md)); 0 is `RED`. |
+
+## What the action runs
+
+```
+oxred --repo $GITHUB_WORKSPACE --base <base> --head <head> --json <json-path> <args>
+```
+
+- `base` and `head` default to `github.event.pull_request.base.sha` and `github.event.pull_request.head.sha`, so the action needs a `pull_request` event and a checkout with `fetch-depth: 0` so both commits exist in the workspace; with neither the inputs nor the event providing them, it fails with a usage error.
+- The text report (oxred's stderr) is appended to the job summary, fenced.
+- The JSON summary is uploaded as an artifact named after the JSON file without its extension (`oxred-report` by default). A workflow that runs the action more than once gives each run a different `json-path`, which also gives each artifact a different name (artifact names must be unique in a workflow run).
+- The job fails when the verdict is in `fail-on`, and always on `ERROR`/`USAGE`. The verdict is read from the JSON with `jq` when the runner has it, and from the [exit-code table](verdicts.md#verdicts-and-exit-codes) of [verdicts](verdicts.md) otherwise.
+- oxred never modifies the checkout: it runs in a throwaway shared clone ([safety](safety.md)). Its macOS sandbox (`sandbox-exec`) does not apply on GitHub-hosted Linux runners; the JSON records `sandbox: off` there.
+
+## Version resolution
+
+The `version` input wins. When it is empty, the action installs the tag its own checkout is pinned to (`git describe --tags --exact-match` in the action's directory — this resolves when the action is pinned to a release tag and its checkout carries the tag), and the latest release (`go install ...@latest`) otherwise. Pin the action to a release tag (`uses: anatolykoptev/oxred@v0.2.2`) and leave `version` empty to run exactly that version; set `version` to run a different one.
+
+## Self-test
+
+[.github/workflows/action-selftest.yml](../.github/workflows/action-selftest.yml) runs this action on the fixture module in [action-selftest/](../action-selftest/), passing the `base`/`head` inputs its scripted commit pair uses. The workflow scripts a base/head commit pair inside the job: one head adds a behaviour change to the fixture's `Add` with a test that fails on the reverted code (expected verdict `RED`), the other commutes `Add`'s operands so no test notices (expected verdict `NOT_RED`, and the default `fail-on` must fail the job). The fixture module lives in `action-selftest/`, not under `testdata/`: oxred classifies `testdata/` paths as test-side and never reverts them, which would leave nothing to revert and the `RED` case unreachable.

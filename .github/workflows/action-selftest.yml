@@ -1,0 +1,156 @@
+# SPDX-License-Identifier: Apache-2.0
+#
+# Self-test of the composite action at the repository root (action.yml,
+# docs/github-action.md): the job scripts a base/head commit pair on the
+# action-selftest/ fixture module and runs the action on both, asserting
+# the RED and NOT_RED verdicts and that fail-on fails the NOT_RED job.
+name: action selftest
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Script the fixture base
+        run: |
+          set -euo pipefail
+          git config user.name "oxred action selftest"
+          git config user.email "selftest@oxred.invalid"
+          git switch -c action-selftest
+          echo "BASE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Write the RED fixture head
+        run: |
+          set -euo pipefail
+          cat > action-selftest/calc.go <<'EOF'
+          // SPDX-License-Identifier: Apache-2.0
+
+          // Package calc is the fixture of the action self-test.
+          package calc
+
+          // Add returns the sum of a and b, or their difference when a is
+          // greater than b: the behaviour change the guard test pins.
+          func Add(a, b int) int {
+          	if a > b {
+          		return a - b
+          	}
+          	return a + b
+          }
+          EOF
+          cat > action-selftest/guard_test.go <<'EOF'
+          // SPDX-License-Identifier: Apache-2.0
+
+          package calc
+
+          import "testing"
+
+          // TestAddGuardsTheChange fails on the reverted production code
+          // (Add(5, 3) would be 8 there), so the action must report RED.
+          func TestAddGuardsTheChange(t *testing.T) {
+          	if got := Add(5, 3); got != 2 {
+          		t.Fatalf("Add(5, 3) = %d, want 2", got)
+          	}
+          }
+          EOF
+          git add action-selftest
+          git commit -m "fixture: the change the guard test pins"
+          echo "HEAD_RED=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Run the action on the RED fixture
+        # version: a same-repository PR runs this branch's oxred (the PR
+        # head commit; a fork's head commit and the merge-commit github.sha
+        # are not resolvable by the Go module proxy, so those runs — and
+        # push runs — install the latest release). base/head: the scripted
+        # fixture commits; --no-history keeps the run out of the runner's
+        # history. The default fail-on (NOT_RED,PARTIAL,HEAD_FAILS) must
+        # NOT fail this step: RED is the passing verdict.
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
+          args: --no-history
+          json-path: oxred-red.json
+      - name: Assert the RED verdict
+        run: |
+          set -euo pipefail
+          verdict="$(jq -r .verdict oxred-red.json)"
+          if [ "$verdict" != "RED" ]; then
+            echo "want verdict RED, got $verdict"
+            jq . oxred-red.json | head -60
+            exit 1
+          fi
+          echo "RED case: verdict RED and the job passed (RED is not in fail-on)"
+      - name: Write the NOT_RED fixture head
+        run: |
+          set -euo pipefail
+          git reset --hard "$BASE"
+          cat > action-selftest/calc.go <<'EOF'
+          // SPDX-License-Identifier: Apache-2.0
+
+          // Package calc is the fixture of the action self-test.
+          package calc
+
+          // Add returns the sum of a and b: the operands commute, so the
+          // change is invisible to every test.
+          func Add(a, b int) int { return b + a }
+          EOF
+          cat > action-selftest/guard_test.go <<'EOF'
+          // SPDX-License-Identifier: Apache-2.0
+
+          package calc
+
+          import "testing"
+
+          // TestAddGuardsTheChange passes with or without the commuted
+          // Add, so the action must report NOT_RED.
+          func TestAddGuardsTheChange(t *testing.T) {
+          	if got := Add(5, 3); got != 8 {
+          		t.Fatalf("Add(5, 3) = %d, want 8", got)
+          	}
+          }
+          EOF
+          git add action-selftest
+          git commit -m "fixture: a change no test notices"
+          echo "HEAD_NOT_RED=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Run the action on the NOT_RED fixture
+        # The default fail-on must fail this step; continue-on-error lets
+        # the assertion below run and check that it did.
+        id: not_red
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_NOT_RED }}
+          version: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
+          args: --no-history
+          json-path: oxred-notred.json
+      - name: Assert the NOT_RED verdict and the fail-on exit
+        run: |
+          set -euo pipefail
+          verdict="$(jq -r .verdict oxred-notred.json)"
+          if [ "$verdict" != "NOT_RED" ]; then
+            echo "want verdict NOT_RED, got $verdict"
+            jq . oxred-notred.json | head -60
+            exit 1
+          fi
+          # Under continue-on-error the step keeps outcome "failure" while
+          # its conclusion is rewritten to "success".
+          if [ "${{ steps.not_red.outcome }}" != "failure" ]; then
+            echo "the action exited 0 on NOT_RED: fail-on did not fail the job"
+            exit 1
+          fi
+          echo "NOT_RED case: verdict NOT_RED and the job failed as fail-on requires"
