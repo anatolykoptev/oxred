@@ -41,9 +41,10 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 
 ## Environment
 
-- `OXRED_LOCK` — lock file path. By default the lock lives under the user cache directory.
+- `OXRED_LOCK` — lock file path. By default the lock lives under the user cache directory; the run slots and the FIFO ticket queue live beside it.
 - `OXRED_HISTORY` — history file path (below `--history`, above the default `$XDG_STATE_HOME/oxred/history.jsonl`; on macOS without `XDG_STATE_HOME`, `~/Library/Application Support/oxred/history.jsonl`; elsewhere `~/.local/state/oxred/history.jsonl`).
-- `OXRED_LOCK_WAIT` — how long to wait for another oxred run, as a Go duration. Default `30m`.
+- `OXRED_LOCK_WAIT` — how long to wait for an oxred run slot, as a Go duration. Default `30m`. The wait is measured from arrival, and waiters are admitted in arrival order.
+- `OXRED_SLOTS` — how many runs may hold the host lock at once (integer, default `2`). Runs queue in arrival order (FIFO) beside the lock file, and the head ticket takes the first free slot (`lock.0`..`lock.N-1`, each an flock); a late starter never jumps a waiter. `OXRED_SLOTS=1` reproduces the old one-run-at-a-time behaviour. A crashed waiter is detected by pid liveness and its ticket reaped, and a crashed holder's slot is released by the kernel, so neither wedges the queue.
 
 Resolving a pull request by hand:
 
