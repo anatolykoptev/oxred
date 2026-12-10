@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -96,9 +98,23 @@ func TestRunMainJSONIsTerminalSafe(t *testing.T) {
 	const ref = "\x1b]0;x\x07-no-such-ref"
 	var stdout, stderr bytes.Buffer
 	runMain([]string{"--repo", f.dir, "--base", ref, "--head", "HEAD", "--no-history"}, &stdout, &stderr, runMeta{})
+	doc, strs := terminalSafeJSONDoc(t, stdout.Bytes())
+	if m, _ := doc.(map[string]any); m == nil || !bytes.Contains([]byte(m["error"].(string)), []byte("no-such-ref")) {
+		t.Fatalf("the ref did not reach the report, so the test proves nothing: %v", doc)
+	}
+	if strs == 0 {
+		t.Fatal("no strings walked")
+	}
+}
+
+// terminalSafeJSONDoc decodes a JSON document, asserts that every key and
+// string in it equals terminalSafe of itself, and returns the document and the
+// number of strings walked.
+func terminalSafeJSONDoc(t *testing.T, b []byte) (any, int) {
+	t.Helper()
 	var doc any
-	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
-		t.Fatalf("stdout is not JSON: %v\n%s\nstderr: %s", err, stdout.String(), stderr.String())
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("not JSON: %v\n%s", err, b)
 	}
 	var strs int
 	var walk func(v any)
@@ -121,10 +137,59 @@ func TestRunMainJSONIsTerminalSafe(t *testing.T) {
 		}
 	}
 	walk(doc)
-	if m, _ := doc.(map[string]any); m == nil || !bytes.Contains([]byte(m["error"].(string)), []byte("no-such-ref")) {
-		t.Fatalf("the ref did not reach the report, so the test proves nothing: %v", doc)
+	return doc, strs
+}
+
+// taintedHistory is a history file whose own name and whose agent label carry
+// terminal escapes; the name is echoed by recheck and stats, the label by
+// stats. It returns the path and the record written.
+func taintedHistory(t *testing.T) string {
+	t.Helper()
+	h := filepath.Join(t.TempDir(), "h\x1b]0;x\x07.jsonl")
+	if err := appendHistory(h, mk("o/a", 9, "aaaaaaaa", "NOT_RED", "2026-12-01T10:00:00Z", "dev\x1b[31min", "--repo", "/work/o/a", "--pr", "9")); err != nil {
+		t.Fatal(err)
 	}
-	if strs == 0 {
-		t.Fatal("no strings walked")
+	return h
+}
+
+// The recheck, stats and stats --pr writers are each their own call site of
+// marshalReport; a tainted history path (and agent label) must come out
+// terminal-safe from every one of them.
+//
+// Mutation: replace marshalReport with a bare json.MarshalIndent at
+// recheck.go (recheckRun, --json) or at stats.go (statsMain, the totals or the
+// --pr branch) and the matching test fails by assertion.
+func TestRecheckJSONIsTerminalSafe(t *testing.T) {
+	var out, errb bytes.Buffer
+	code := recheckRun([]string{"--history", taintedHistory(t), "--json", "--dry-run"}, &out, &errb, recheckEnvOf(&fakeGH{}, &fakeRerun{}))
+	if code != 0 {
+		t.Fatalf("code %d: %s", code, errb.String())
+	}
+	doc, _ := terminalSafeJSONDoc(t, out.Bytes())
+	if m, _ := doc.(map[string]any); m == nil || !strings.HasSuffix(m["history"].(string), "h]0;x.jsonl") {
+		t.Fatalf("the tainted path did not reach the output, so the test proves nothing: %v", doc)
+	}
+}
+
+func TestStatsJSONIsTerminalSafe(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := statsMain([]string{"--history", taintedHistory(t), "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("code %d: %s", code, errb.String())
+	}
+	doc, _ := terminalSafeJSONDoc(t, out.Bytes())
+	m, _ := doc.(map[string]any)
+	if m == nil || !strings.HasSuffix(m["history"].(string), "h]0;x.jsonl") || !strings.Contains(out.String(), "dev[31min") {
+		t.Fatalf("the tainted path and agent did not reach the output, so the test proves nothing: %s", out.String())
+	}
+}
+
+func TestStatsPRTimelineJSONIsTerminalSafe(t *testing.T) {
+	var out, errb bytes.Buffer
+	if code := statsMain([]string{"--history", taintedHistory(t), "--pr", "o/a#9", "--json"}, &out, &errb); code != 0 {
+		t.Fatalf("code %d: %s", code, errb.String())
+	}
+	terminalSafeJSONDoc(t, out.Bytes())
+	if !strings.Contains(out.String(), "dev[31min") {
+		t.Fatalf("the tainted agent did not reach the output, so the test proves nothing: %s", out.String())
 	}
 }
