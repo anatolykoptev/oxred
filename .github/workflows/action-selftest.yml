@@ -3,7 +3,8 @@
 # Self-test of the composite action at the repository root (action.yml,
 # docs/github-action.md): the job scripts a base/head commit pair on the
 # action-selftest/ fixture module and runs the action on both, asserting
-# the RED and NOT_RED verdicts and that fail-on fails the NOT_RED job.
+# the RED and NOT_RED verdicts, that the default fail-on fails the NOT_RED
+# job, and that fail-on: none lets it pass with the outputs set.
 name: action selftest
 
 on:
@@ -75,7 +76,7 @@ jobs:
         # are not resolvable by the Go module proxy, so those runs — and
         # push runs — install the latest release). base/head: the scripted
         # fixture commits; --no-history keeps the run out of the runner's
-        # history. The default fail-on (NOT_RED,PARTIAL,HEAD_FAILS) must
+        # history. The default fail-on (NOT_RED,PARTIAL,HEAD_FAILS,POLICY_FAIL) must
         # NOT fail this step: RED is the passing verdict.
         uses: ./
         with:
@@ -154,3 +155,28 @@ jobs:
             exit 1
           fi
           echo "NOT_RED case: verdict NOT_RED and the job failed as fail-on requires"
+      - name: Run the action on the NOT_RED fixture with fail-on none
+        # A verdict outside fail-on must not fail the job (oxred exits 10
+        # here): the step passes, the outputs are set and the JSON is
+        # uploaded.
+        id: not_red_none
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_NOT_RED }}
+          version: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
+          args: --no-history
+          fail-on: none
+          json-path: oxred-notred-none.json
+      - name: Assert the fail-on none outputs
+        env:
+          VERDICT: ${{ steps.not_red_none.outputs.verdict }}
+          EXIT_CODE: ${{ steps.not_red_none.outputs.exit-code }}
+        run: |
+          set -euo pipefail
+          if [ "$VERDICT" != "NOT_RED" ] || [ "$EXIT_CODE" != "10" ]; then
+            echo "want outputs NOT_RED / 10, got $VERDICT / $EXIT_CODE"
+            exit 1
+          fi
+          test -s oxred-notred-none.json
+          echo "fail-on none: the job passed on NOT_RED with verdict and exit-code set"

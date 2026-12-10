@@ -32,9 +32,10 @@ inputs:
     description: >-
       The oxred version to install: any ref `go install
       github.com/anatolykoptev/oxred@REF` accepts (a release tag such as
-      v0.2.2, a commit SHA, or `latest`). Empty installs the tag the
-      action's own checkout is pinned to when that can be determined, and
-      the latest release otherwise.
+      v0.2.2, a commit SHA, or `latest`). Empty installs the version the
+      workflow pinned the action to (`uses: anatolykoptev/oxred@v0.2.2`
+      installs v0.2.2; a commit SHA pin installs that commit) and the
+      latest release when the action is referenced by a branch or as `./`.
     required: false
     default: ''
   args:
@@ -51,7 +52,7 @@ inputs:
       the job whatever this list says: oxred could not judge, and a tool
       failure is not a passing check.
     required: false
-    default: 'NOT_RED,PARTIAL,HEAD_FAILS'
+    default: 'NOT_RED,PARTIAL,HEAD_FAILS,POLICY_FAIL'
   json-path:
     description: >-
       Where oxred writes its JSON summary, relative to the workspace. The
@@ -76,13 +77,19 @@ runs:
       shell: bash
       env:
         OXRED_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
       run: |
         set -euo pipefail
         version="$OXRED_VERSION"
-        if [ -z "$version" ] && [ -n "${GITHUB_ACTION_PATH:-}" ]; then
-          # The action pinned to a release tag installs that same tag; a
-          # branch or SHA pin resolves to nothing here and falls through.
-          version="$(git -C "$GITHUB_ACTION_PATH" describe --tags --exact-match 2>/dev/null || true)"
+        if [ -z "$version" ]; then
+          # The ref the workflow pinned the action to: a release tag (or a
+          # major tag such as v0, which go resolves to its latest release)
+          # or a commit SHA installs that same version. A branch ref, or
+          # no ref (uses: ./), installs the latest release.
+          case "$ACTION_REF" in
+            v[0-9]*) version="$ACTION_REF" ;;
+            *) if printf '%s' "$ACTION_REF" | grep -Eq '^[0-9a-f]{40}$'; then version="$ACTION_REF"; fi ;;
+          esac
         fi
         if [ -z "$version" ]; then
           version=latest
@@ -124,8 +131,10 @@ runs:
         report="${json%.*}.txt"
         # $OXRED_ARGS is word-split on purpose: the input is a flag list.
         echo "oxred --repo $GITHUB_WORKSPACE --base $base --head $head --json $json${OXRED_ARGS:+ $OXRED_ARGS}"
-        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$json" $OXRED_ARGS 2> "$report"
-        code=$?
+        # Bash steps run with -e: capture the exit code instead of letting a
+        # nonzero verdict end the step before fail-on has been applied.
+        code=0
+        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$json" $OXRED_ARGS 2> "$report" || code=$?
         cat "$report"
         {
           echo "### oxred (exit $code)"
@@ -150,6 +159,7 @@ runs:
             18) echo FLAGGED ;;
             19) echo INCONCLUSIVE ;;
             20) echo NO_PROD_CHANGE ;;
+            22) echo POLICY_FAIL ;;
             *) echo "" ;;
           esac
         }

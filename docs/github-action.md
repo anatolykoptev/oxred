@@ -48,9 +48,9 @@ Python: set up Python and the project's venv (or pass `--python PATH`), then `ar
 |---|---|---|
 | `base` | the PR's base commit from the event | The base revision to check: any commit. oxred compares `merge-base(base, head)` with `head`. The self-test workflow passes its scripted fixture commits. |
 | `head` | the PR's head commit from the event | The head revision to check: any commit. |
-| `version` | the action's own ref, else the latest release | The oxred version to install: any ref `go install github.com/anatolykoptev/oxred@REF` accepts — a release tag (`v0.2.2`), a commit SHA, or `latest`. |
+| `version` | the ref the workflow pinned the action to, else the latest release | The oxred version to install: any ref `go install github.com/anatolykoptev/oxred@REF` accepts — a release tag (`v0.2.2`), a commit SHA, or `latest`. |
 | `args` | (empty) | Extra oxred flags, word-split on whitespace and passed through verbatim (e.g. `--link node_modules --agent human`). A flag value containing whitespace is not supported. |
-| `fail-on` | `NOT_RED,PARTIAL,HEAD_FAILS` | Comma-separated [verdicts](verdicts.md) that fail the job. `none` fails on no verdict. The `ERROR` and `USAGE` verdicts always fail the job whatever this list says: oxred could not judge, and a tool failure is not a passing check. |
+| `fail-on` | `NOT_RED,PARTIAL,HEAD_FAILS,POLICY_FAIL` | Comma-separated [verdicts](verdicts.md) that fail the job. `none` fails on no verdict. The `ERROR` and `USAGE` verdicts always fail the job whatever this list says: oxred could not judge, and a tool failure is not a passing check. |
 | `json-path` | `oxred-report.json` | Where oxred writes its JSON summary, relative to the workspace. |
 
 ## Outputs
@@ -74,8 +74,8 @@ oxred --repo $GITHUB_WORKSPACE --base <base> --head <head> --json <json-path> <a
 
 ## Version resolution
 
-The `version` input wins. When it is empty, the action installs the tag its own checkout is pinned to (`git describe --tags --exact-match` in the action's directory — this resolves when the action is pinned to a release tag and its checkout carries the tag), and the latest release (`go install ...@latest`) otherwise. Pin the action to a release tag (`uses: anatolykoptev/oxred@v0.2.2`) and leave `version` empty to run exactly that version; set `version` to run a different one.
+The `version` input wins. When it is empty, the action installs the ref the workflow pinned it to (`github.action_ref`: a release tag such as `v0.2.2`, a major tag, or a commit SHA), and the latest release (`go install ...@latest`) when the action is referenced by a branch or as `./`. Pin the action to a release tag (`uses: anatolykoptev/oxred@v0.2.2`) and leave `version` empty to run exactly that version; set `version` to run a different one.
 
 ## Self-test
 
-[.github/workflows/action-selftest.yml](../.github/workflows/action-selftest.yml) runs this action on the fixture module in [action-selftest/](../action-selftest/), passing the `base`/`head` inputs its scripted commit pair uses. The workflow scripts a base/head commit pair inside the job: one head adds a behaviour change to the fixture's `Add` with a test that fails on the reverted code (expected verdict `RED`), the other commutes `Add`'s operands so no test notices (expected verdict `NOT_RED`, and the default `fail-on` must fail the job). The fixture module lives in `action-selftest/`, not under `testdata/`: oxred classifies `testdata/` paths as test-side and never reverts them, which would leave nothing to revert and the `RED` case unreachable.
+[.github/workflows/action-selftest.yml](../.github/workflows/action-selftest.yml) runs this action on the fixture module in [action-selftest/](../action-selftest/), passing the `base`/`head` inputs its scripted commit pair uses. The workflow scripts a base/head commit pair inside the job: one head adds a behaviour change to the fixture's `Add` with a test that fails on the reverted code (expected verdict `RED`), the other commutes `Add`'s operands so no test notices (expected verdict `NOT_RED`: the default `fail-on` must fail the job, and `fail-on: none` must let it pass with the `verdict` and `exit-code` outputs set). The fixture module lives in `action-selftest/`, not under `testdata/`: oxred classifies `testdata/` paths as test-side and never reverts them, which would leave nothing to revert and the `RED` case unreachable.
