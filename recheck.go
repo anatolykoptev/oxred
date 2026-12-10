@@ -220,7 +220,11 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 		fmt.Fprintf(stderr, "oxred recheck: warning: %d PR(s) could not be looked up and were not rechecked\n", out.LookupFailed)
 	}
 	if *asJSON {
-		b, _ := json.MarshalIndent(out, "", "  ")
+		b, err := marshalReport(out)
+		if err != nil {
+			fmt.Fprintln(stderr, "oxred recheck:", err)
+			return exitCodes["ERROR"]
+		}
 		fmt.Fprintln(stdout, string(b))
 	} else {
 		writeRecheck(stdout, out)

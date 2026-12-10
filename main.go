@@ -180,14 +180,18 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		rep.Error = err.Error()
 	}
 	writeHuman(stderr, rep)
-	b, _ := json.MarshalIndent(rep, "", "  ")
+	b, merr := marshalReport(rep)
 	code := rep.ExitCode
-	if o.jsonOut != "" {
+	switch {
+	case merr != nil:
+		fmt.Fprintln(stderr, "oxred:", merr)
+		code = exitCodes["ERROR"]
+	case o.jsonOut != "":
 		if err := os.WriteFile(o.jsonOut, append(b, '\n'), 0o644); err != nil {
 			fmt.Fprintln(stderr, "oxred:", err)
 			code = exitCodes["ERROR"]
 		}
-	} else {
+	default:
 		fmt.Fprintln(stdout, string(b))
 	}
 	// History goes last: creating its directory must not change whether the
@@ -278,6 +282,12 @@ func lockHost(stderr io.Writer) (func(), error) {
 		}
 		time.Sleep(2 * time.Second)
 	}
+}
+
+// marshalReport is the one writer of machine-readable JSON (the run report,
+// recheck and stats output): everything oxred prints as JSON leaves through it.
+func marshalReport(v any) ([]byte, error) {
+	return json.MarshalIndent(v, "", "  ")
 }
 
 func terminalSafe(s string) string {
