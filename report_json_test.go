@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -79,5 +80,51 @@ func TestReportJSONRoundTripsSanitised(t *testing.T) {
 		gj, _ := json.MarshalIndent(got, "", "  ")
 		wj, _ := json.MarshalIndent(want, "", "  ")
 		t.Errorf("decoded report differs from the sanitised fill\n got: %s\nwant: %s", gj, wj)
+	}
+}
+
+// A real run's stdout is terminal-safe: --base names a ref that does not
+// exist and carries an OSC sequence, git's error text echoes it into the
+// report's error field, and every key and string of the decoded document must
+// equal terminalSafe of itself.
+//
+// Mutation: write the report in runMain with an inline json.MarshalIndent
+// instead of marshalReport and the error field comes back with the ESC and BEL
+// bytes.
+func TestRunMainJSONIsTerminalSafe(t *testing.T) {
+	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
+	const ref = "\x1b]0;x\x07-no-such-ref"
+	var stdout, stderr bytes.Buffer
+	runMain([]string{"--repo", f.dir, "--base", ref, "--head", "HEAD", "--no-history"}, &stdout, &stderr, runMeta{})
+	var doc any
+	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
+		t.Fatalf("stdout is not JSON: %v\n%s\nstderr: %s", err, stdout.String(), stderr.String())
+	}
+	var strs int
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case string:
+			strs++
+			if terminalSafe(x) != x {
+				t.Errorf("string %q is not terminal-safe", x)
+			}
+		case []any:
+			for _, e := range x {
+				walk(e)
+			}
+		case map[string]any:
+			for k, e := range x {
+				walk(k)
+				walk(e)
+			}
+		}
+	}
+	walk(doc)
+	if m, _ := doc.(map[string]any); m == nil || !bytes.Contains([]byte(m["error"].(string)), []byte("no-such-ref")) {
+		t.Fatalf("the ref did not reach the report, so the test proves nothing: %v", doc)
+	}
+	if strs == 0 {
+		t.Fatal("no strings walked")
 	}
 }

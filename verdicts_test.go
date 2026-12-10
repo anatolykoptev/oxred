@@ -817,16 +817,15 @@ func (taintedRunner) run(context.Context, *runCtx, []string, []string) (runResul
 
 // The machine report carries the runner's own text: head, base and holdout
 // msgs are copied from the run result and unit_errors is summarised in
-// runVariant. The report is sanitised where it is serialised (tres.MarshalJSON,
-// and the summary copy of the unit errors), so the ESC sequence and the bidi
-// override that untrusted output emits stay out of the JSON a consumer decodes
-// and prints, while newlines and the visible text survive. The raw text stays
-// in the run result: the verdict logic classifies on it (missingPyModule,
-// failKind) and a stripped rune must not change a verdict.
+// runVariant. The report is made terminal-safe where it is written
+// (marshalReport), so the ESC sequence and the bidi override that untrusted
+// output emits stay out of the JSON a consumer decodes and prints, while
+// newlines and the visible text survive. The run result keeps the raw text:
+// the verdict logic classifies on it (missingPyModule, failKind) and a
+// stripped rune must not change a verdict.
 //
-// Mutation: drop terminalSafe from tres.MarshalJSON (adapter.go) or from the
-// sum.UnitErrs copy in runVariant (execute.go) and the decoded msg or
-// unit_errors carries \x1b and \u202e back; sanitise res.Tests in runVariant
+// Mutation: skip sanitiseJSON in marshalReport and the decoded msg and
+// unit_errors carry \x1b and \u202e back; sanitise res.Tests in runVariant
 // instead and the raw-evidence assertion fails.
 func TestReportSanitisesUntrustedRunnerText(t *testing.T) {
 	r := &runner{rc: &runCtx{}, rep: &report{}, ads: []adapter{taintedRunner{}}}
@@ -845,7 +844,7 @@ func TestReportSanitisesUntrustedRunnerText(t *testing.T) {
 		t.Errorf("the run result's unit error was sanitised before classification: %q", got)
 	}
 	// what the head verdict copies into the report, and the run summary
-	doc, err := json.Marshal(&report{
+	doc, err := marshalReport(&report{
 		Verdict: "HEAD_FAILS",
 		Tests:   []*testReport{{ID: "fx::TestTainted", Head: []tres{res.get("fx::TestTainted", "fx")}}},
 		Runs:    r.rep.Runs,
