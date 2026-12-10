@@ -18,7 +18,7 @@ Pass/fail comes from the runner's structured output, never from matching prose. 
 | Tool | What it does | How oxred differs |
 |---|---|---|
 | [redgreen-check](https://github.com/b84330808/redgreen-check) | Revert-and-rerun: the change's tests must pass at head and fail in a worktree with only the non-test changes reverted (pytest, jest, vitest, go, cargo) | The same check, and redgreen-check covers more runners (jest, cargo); oxred adds the [verdict taxonomy](docs/verdicts.md), environment setup into the throwaway clone ([`--link`, `--python`](docs/cli.md)), [run history](docs/history.md) with `stats` and `recheck`, and [diff-level integrity findings](docs/detectors.md) |
-| Mutation testing ([Stryker](https://stryker-mutator.io/), [PIT](https://pitest.org/), [mutmut](https://github.com/boxed/mutmut)) | Injects synthetic bugs into production code; the tests must kill them | oxred reverts the real change instead of inventing bugs; its mutants of the changed Go lines are [review-only](docs/verdicts.md) and never change the verdict |
+| Mutation testing ([Stryker](https://stryker-mutator.io/), [PIT](https://pitest.org/), [mutmut](https://github.com/boxed/mutmut)) | Injects synthetic bugs into production code; the tests must kill them | oxred reverts the real change instead of inventing bugs; its mutants of the changed Go lines are [review-only](docs/verdicts.md) and change the verdict only under an explicit `--fail-on surviving_mutant` |
 | Diff mutation ([Reapr](https://github.com/reapr-corp/reapr), [TraceAxiom Verify](https://traceaxiom.com/verify), in development) | Scopes mutation to the PR diff: Reapr runs the project's StrykerJS/cargo-mutants config on changed lines; Verify also runs base and head and accepts only when the tests catch at least 60% of the breaks | oxred gates on the real revert, not a mutant-kill score, and has no threshold |
 | LLM review bots ([CodeRabbit](https://www.coderabbit.ai/), [Devin Review](https://docs.devin.ai/work-with-devin/devin-review)) | A model reads the diff and posts review findings | oxred's pass/fail comes from the runner's structured output, never from prose |
 
@@ -53,7 +53,7 @@ The JSON summary goes to stdout (or to `--json`), and a short human report goes 
 
 An exit code of 0 is the `RED` verdict: every non-exempt diff-derived test failed on the reverted production code, twice, by a real test failure. Every other verdict is nonzero; read the [verdict reference](docs/verdicts.md) before automating around it.
 
-On GitHub, the [composite action](docs/github-action.md) runs this check on every pull request. Runs on one host queue in arrival order and share `OXRED_SLOTS` parallel slots (default 2); see the [CLI reference](docs/cli.md).
+On GitHub, the [composite action](docs/github-action.md) runs this check from a pull request workflow. Runs that share a lock path queue in arrival order and are admitted `OXRED_SLOTS` at a time (default 2); see the [CLI reference](docs/cli.md).
 
 ## Documentation
 
