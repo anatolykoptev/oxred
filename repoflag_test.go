@@ -23,7 +23,7 @@ func TestRepoOwnerNameIsUsageError(t *testing.T) {
 func TestRepoNotAPathCases(t *testing.T) {
 	dir := t.TempDir()
 	for v, wantMsg := range map[string]bool{
-		"a/b": true, "anatolykoptev/oxdrum-site": true,
+		"a/b": true, "someowner/some-repo": true,
 		".": false, dir: false, "./a/b": false, "../x": false, "/abs/a/b": false, "plain": false,
 	} {
 		if got := repoNotAPath(v) != ""; got != wantMsg {

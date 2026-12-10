@@ -275,6 +275,29 @@ func TestVitestHintSkipsExplicitLink(t *testing.T) {
 	}
 }
 
+// tsFixture: wsFixture without the fx-dep import, plus a typescript package
+// under dir (relative to the caller's checkout) with the given index.js ("" =
+// manifest only, no entry file).
+func tsFixture(t *testing.T, dir, index string) *fixture {
+	t.Helper()
+	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
+	ts := filepath.Join(f.dir, dir, "node_modules", "typescript")
+	if err := os.MkdirAll(ts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ts, "package.json"), []byte("{\"name\":\"typescript\",\"main\":\"index.js\"}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if index != "" {
+		if err := os.WriteFile(filepath.Join(ts, "index.js"), []byte(index), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+const tsStubLoadable = "exports.createSourceFile = function () {}\n"
+
 // typescript lives only in the caller's checkout: the clone has no
 // node_modules, so tsparse cannot resolve it while parsing the spec. That is
 // an environment gap naming --link, not an ERROR; linking gives the verdict.
@@ -282,14 +305,7 @@ func TestVitestHintSkipsExplicitLink(t *testing.T) {
 // tsGap return a plain error) and this fails by assertion (ERROR, exit 3).
 func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
 	nm := nodeModules(t)
-	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
-	ts := filepath.Join(f.dir, "node_modules", "typescript")
-	if err := os.MkdirAll(ts, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(ts, "package.json"), []byte("{\"name\":\"typescript\"}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	f := tsFixture(t, ".", tsStubLoadable)
 	r := f.run()
 	if r.Verdict != "INCONCLUSIVE" || r.ExitCode != 19 {
 		t.Fatalf("verdict %s exit %d (%s), want INCONCLUSIVE 19", r.Verdict, r.ExitCode, r.Reason)
@@ -302,6 +318,33 @@ func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
 	// the hint works
 	r = f.run("--link", "node_modules="+nm)
 	expect(t, r, "RED", map[string]string{"abs of a negative": vRed})
+}
+
+// The caller's own typescript is broken (manifest without its entry file, or
+// an entry that throws on load): linking cannot repair it, so it is an ERROR,
+// not an environment gap.
+// Mutation: make callerTypescriptDir test only for the manifest and both
+// subtests fail by assertion (INCONCLUSIVE).
+func TestVitestParseBrokenCallerTypescriptErrors(t *testing.T) {
+	for name, index := range map[string]string{"manifest_only": "", "load_throws": "throw new Error('boom')\n"} {
+		t.Run(name, func(t *testing.T) {
+			r := tsFixture(t, ".", index).run()
+			if r.Verdict != "ERROR" || !strings.Contains(r.Error, "install typescript") {
+				t.Fatalf("verdict %s error %q, want ERROR naming the install", r.Verdict, r.Error)
+			}
+		})
+	}
+}
+
+// --js-root web with typescript hoisted to the repo root: the link to pass is
+// the root node_modules, not web/node_modules.
+// Mutation: derive the name from --js-root again and this fails by assertion.
+func TestVitestParseHoistedTypescriptNamesRootLink(t *testing.T) {
+	f := tsFixture(t, ".", tsStubLoadable)
+	r := f.run("--js-root", "web")
+	if r.Verdict != "INCONCLUSIVE" || !strings.Contains(r.Reason, "--link node_modules[=SRC]") || strings.Contains(r.Reason, "web/node_modules") {
+		t.Fatalf("verdict %s reason %q, want INCONCLUSIVE naming --link node_modules only", r.Verdict, r.Reason)
+	}
 }
 
 // typescript missing from the caller's checkout too: linking cannot help, so

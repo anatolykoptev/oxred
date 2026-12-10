@@ -7,11 +7,20 @@
 const fs = require('fs')
 const path = require('path')
 const [root, file] = process.argv.slice(2)
-let ts
+// exit 4: typescript does not resolve from ROOT (oxred decides whether that is
+// an unlinked node_modules); exit 3: it resolves but cannot be used.
+let tsPath
 try {
-  ts = require(require.resolve('typescript', { paths: [root] }))
+  tsPath = require.resolve('typescript', { paths: [root] })
 } catch (e) {
   process.stderr.write('typescript not resolvable from ' + root + ': ' + e.message + '\n')
+  process.exit(4)
+}
+let ts
+try {
+  ts = require(tsPath)
+} catch (e) {
+  process.stderr.write('typescript at ' + tsPath + ' failed to load: ' + e.message + '\n')
   process.exit(3)
 }
 if (typeof ts.createSourceFile !== 'function') {
