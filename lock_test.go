@@ -2,11 +2,7 @@
 
 package main
 
-// Tests for the host lock: N slot files behind a FIFO ticket queue. The
-// ordering test must fail when the queue is reverted to poll-and-grab
-// (today's pre-#70 behaviour): every waiter then wakes on its own poll
-// phase, so a late arrival takes the lock from a waiter ahead of it often
-// enough that the repeated-order assertion below breaks.
+// Tests for the host lock: N slot files behind a FIFO ticket queue.
 
 import (
 	"fmt"
@@ -148,82 +144,40 @@ func TestLockHostOneSlotSerialises(t *testing.T) {
 	wg.Wait()
 }
 
-// TestLockHostFIFOOrder: runs started in sequence acquire in that order;
-// a late starter never jumps a waiter already in the queue.
+// TestLockHostFIFOOrder: a run that arrives after a holder released, but
+// before the waiter ahead of it has polled again, must not jump that waiter.
+// Poll-and-grab (the pre-#70 lock) fails this: the newcomer's first attempt
+// takes the free lock while the earlier waiter is still asleep.
 func TestLockHostFIFOOrder(t *testing.T) {
-	p := lockTestEnv(t)
+	lockTestEnv(t)
 	t.Setenv("OXRED_SLOTS", "1")
-	const (
-		waiters    = 3
-		iterations = 25
-		stagger    = 20 * time.Millisecond
-	)
-	qd := queueDir(p)
-	for iter := 0; iter < iterations; iter++ {
-		acquired := make(chan int, waiters)
-		release := make(chan struct{})
-		holderGot := make(chan struct{})
+	// Long enough that the late arrival lands inside the waiter's sleep.
+	lockPollInterval = 400 * time.Millisecond
+	for iter := 0; iter < 3; iter++ {
+		acquired := make(chan int, 2)
+		relHolder := make(chan struct{})
+		rel := []chan struct{}{make(chan struct{}), make(chan struct{})}
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			unlock, err := lockHost(io.Discard)
-			if err != nil {
-				t.Errorf("iteration %d: holder: %v", iter, err)
-				return
-			}
-			close(holderGot)
-			<-release
-			unlock()
-		}()
-		// The holder must be inside before the waiters arrive, or a waiter
-		// could take the slot and the holder would queue behind it.
-		select {
-		case <-holderGot:
-		case <-time.After(30 * time.Second):
-			t.Fatalf("iteration %d: holder never acquired", iter)
+		spawnRun(t, &wg, acquired, 0, relHolder)
+		if got := waitAcquire(t, acquired, "the holder never acquired"); got != 0 {
+			t.Fatalf("iteration %d: expected the holder, got %d", iter, got)
 		}
-		for i := 1; i <= waiters; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				unlock, err := lockHost(io.Discard)
-				if err != nil {
-					t.Errorf("iteration %d: waiter: %v", iter, err)
-					return
-				}
-				acquired <- idx
-				unlock()
-			}(i)
-			time.Sleep(stagger)
+		// The waiter arrives while the holder holds, and sleeps its poll.
+		spawnRun(t, &wg, acquired, 1, rel[0])
+		time.Sleep(100 * time.Millisecond)
+		close(relHolder)
+		// The late run arrives after the release, inside the waiter's sleep.
+		time.Sleep(50 * time.Millisecond)
+		spawnRun(t, &wg, acquired, 2, rel[1])
+		first := waitAcquire(t, acquired, "no run acquired after the holder released")
+		if first != 1 {
+			t.Fatalf("iteration %d: run %d acquired first, want the earlier waiter (1)", iter, first)
 		}
-		// With the FIFO queue every waiter is ticketed before the holder
-		// releases, which fixes the arrival order. Without the queue (no
-		// queue dir) there is nothing to wait for; the order assertion
-		// below then has to catch the jumping itself.
-		if _, err := os.Stat(qd); err == nil {
-			deadline := time.Now().Add(10 * time.Second)
-			for time.Now().Before(deadline) {
-				entries, rerr := os.ReadDir(qd)
-				if rerr != nil {
-					break
-				}
-				if len(entries) >= waiters {
-					break
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
+		close(rel[0])
+		if second := waitAcquire(t, acquired, "the late run never acquired"); second != 2 {
+			t.Fatalf("iteration %d: expected the late run second, got %d", iter, second)
 		}
-		close(release)
-		got := make([]int, 0, waiters)
-		for range waiters {
-			got = append(got, waitAcquire(t, acquired, fmt.Sprintf("a waiter never acquired (order so far %v)", got)))
-		}
-		for i, id := range got {
-			if id != i+1 {
-				t.Fatalf("iteration %d: acquired order %v, want arrival order [1..%d]", iter, got, waiters)
-			}
-		}
+		close(rel[1])
 		wg.Wait()
 	}
 }
