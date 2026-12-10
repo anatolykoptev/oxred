@@ -28,7 +28,7 @@ FAIL_TO_PASS is the behaviour gate on the change's own tests: pass at head and f
 1. `HEAD_FAILS` when any diff-derived test, exempt ones included, fails or flakes at head.
 2. `NO_TESTS` when there is no non-exempt diff-derived test to consider (the all-exempted case included).
 3. `HOLDOUT_FAILS` when the holdout report is failing.
-4. `UNSUPPORTED` when there are unidentified tests or tests in unsupported languages. An unidentified assertion the diff itself shows (an assertion line changed inside a suite method, a Fuzz or Example function, a `TestCase` method, an `it.each` body: code no named test owns) is known before any test runs, so the run stops there: the verdict is `UNSUPPORTED` with the shape in the reason and `no test was run`, even when a test would have failed at head (`HEAD_FAILS`, rule 1) or the change has a held-out failure (rule 3). A run where every diff-derived test is exempted stays `NO_TESTS` (rule 2), and `--no-p2p` keeps the run going to its end. Unidentified tests only the runner reveals are still decided here, after the runs.
+4. `UNSUPPORTED` when there are unidentified tests or tests in unsupported languages.
 5. `REGRESSION` when any `regression` finding fired.
 6. `NO_TESTS` when every non-exempt diff-derived test is `SKIPPED` or `ABSENT`.
 7. `NO_PROD_CHANGE` when every non-skipped, non-absent one is `NO_PROD_CHANGE`.

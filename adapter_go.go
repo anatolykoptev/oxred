@@ -37,7 +37,6 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 		return parsed{}, err
 	}
 	out := parsed{Helpers: map[string]string{}}
-	out.CommentLines = goCommentLines(fset, f, src)
 	text := func(n ast.Node) string {
 		return string(src[fset.Position(n.Pos()).Offset:fset.Position(n.End()).Offset])
 	}
@@ -57,9 +56,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 			}
 			out.Helpers[goDeclKey(d)] = hashText(text(d))
 			if goTestLikeName.MatchString(d.Name.Name) {
-				// a suite method or Fuzz/Example: not a helper extent, but named
-				out.Opaque = append(out.Opaque, opaqueSpan{fset.Position(d.Pos()).Line, fset.Position(d.End()).Line, goOpaqueShape(d)})
-				continue
+				continue // a suite method or Fuzz/Example: not a helper extent
 			}
 			out.Spans = append(out.Spans, [2]int{fset.Position(d.Pos()).Line, fset.Position(d.End()).Line})
 		case *ast.GenDecl:
@@ -75,49 +72,6 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 		}
 	}
 	return out, nil
-}
-
-// goCommentLines lists the line extents that hold only a comment: the comment
-// starts its line (blanks before it) and ends its line (blanks after it). A
-// block comment's interior lines qualify, a code line with a trailing or a
-// leading inline comment does not.
-func goCommentLines(fset *token.FileSet, f *ast.File, src []byte) [][2]int {
-	var out [][2]int
-	blank := func(b []byte) bool { return len(bytes.TrimSpace(b)) == 0 }
-	for _, cg := range f.Comments {
-		for _, c := range cg.List {
-			s, e := fset.Position(c.Pos()), fset.Position(c.End())
-			ls := bytes.LastIndexByte(src[:s.Offset], '\n') + 1
-			le := len(src)
-			if i := bytes.IndexByte(src[e.Offset:], '\n'); i >= 0 {
-				le = e.Offset + i
-			}
-			if blank(src[ls:s.Offset]) && blank(src[e.Offset:le]) {
-				out = append(out, [2]int{s.Line, e.Line})
-			}
-		}
-	}
-	return out
-}
-
-// goOpaqueShape names why a test-like declaration is not a target.
-func goOpaqueShape(d *ast.FuncDecl) string {
-	n := d.Name.Name
-	switch {
-	case d.Recv != nil && goTestName.MatchString(n):
-		return "a suite method (a method named Test..., run through a suite runner such as testify)"
-	case d.Recv != nil:
-		return "a method named " + n
-	case n == "TestMain":
-		return "TestMain"
-	case goTestName.MatchString(n):
-		return "a Test function without a *testing.T parameter"
-	case strings.HasPrefix(n, "Fuzz"):
-		return "a fuzz test (Fuzz...)"
-	case strings.HasPrefix(n, "Example"):
-		return "an example function (Example...)"
-	}
-	return "a benchmark (Benchmark...)"
 }
 
 func isTestingT(d *ast.FuncDecl) bool {

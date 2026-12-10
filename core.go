@@ -313,20 +313,6 @@ type runner struct {
 	// unidentified: tests the runner reports that the diff parse did not find;
 	// unsupportedTests: changed test files in languages without an adapter.
 	unidentified, unsupportedTests []string
-	// staticUnidentified: why each diff-side unidentified finding is one (file,
-	// line and shape); known right after identify, before any test runs.
-	staticUnidentified []string
-}
-
-// hasNonExempt: some diff-derived test is not exempted (an all-exempt run is
-// NO_TESTS, whatever else it finds).
-func (r *runner) hasNonExempt() bool {
-	for _, tg := range r.targets {
-		if !tg.tr.Exempt {
-			return true
-		}
-	}
-	return false
 }
 
 func (r *runner) cmd(s string) {
@@ -508,21 +494,6 @@ func run(ctx context.Context, o *options) (*report, error) {
 	}
 	if len(r.targets) == 0 {
 		return r.finish("NO_TESTS", "the changed test files add or change no test function"), nil
-	}
-	// A changed assertion no named test owns is known from the diff alone, so
-	// say so before any test runs: the run could only end UNSUPPORTED later (or
-	// HEAD_FAILS, which hides the reason the change cannot be vouched for).
-	// --no-p2p asks for the run without the unidentified-test gate, so it keeps
-	// the run (and its review-only passes) going.
-	if len(r.staticUnidentified) > 0 && r.hasNonExempt() && !o.noP2P {
-		why := r.staticUnidentified
-		more := ""
-		if len(why) > 3 {
-			more = fmt.Sprintf(" (+%d more)", len(why)-3)
-			why = why[:3]
-		}
-		r.rep.Tried = append(r.rep.Tried, tried{Variant: "unidentified_tests", Result: "no test was run: the diff changes assertions oxred cannot attribute to a named test"})
-		return r.finishAs(classToolUnsupported, "UNSUPPORTED", fmt.Sprintf("the change adds tests oxred cannot address (%d unidentified): %s%s; no test was run", len(r.unidentified), strings.Join(why, "; "), more)), nil
 	}
 	if err := r.execute(ctx, t); err != nil {
 		var gap *envGapError
