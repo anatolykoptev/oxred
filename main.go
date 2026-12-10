@@ -159,12 +159,8 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		return exitCodes["USAGE"]
 	}
 	o.repo = abs
-	if !fv.noHistory && o.jsonOut != "" {
-		// --json truncates its file: it must never be the history.
-		if hp, herr := historyPath(fv.historyFile); herr == nil && samePath(o.jsonOut, hp) {
-			fmt.Fprintf(stderr, "oxred: --json and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
-			return exitCodes["USAGE"]
-		}
+	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr) {
+		return exitCodes["USAGE"]
 	}
 	unlock, err := lockHost(stderr)
 	if err != nil {
@@ -201,6 +197,39 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		recordRun(stderr, fv.historyFile, o, rep)
 	}
 	return code
+}
+
+// refuseAliasedPaths prints one USAGE message and returns true when --json or
+// the host lock (the lock file or a run slot file) names the same file as the
+// history: --json truncates its file, so it must never be the history, and the
+// run flocks the history file (withHistory) and the host lock (lockHost), so
+// one inode for both would block the run on its own lock.
+func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.Writer) bool {
+	if noHistory {
+		return false
+	}
+	hp, err := historyPath(historyFlag)
+	if err != nil {
+		return false
+	}
+	if jsonOut != "" && samePath(jsonOut, hp) {
+		fmt.Fprintf(stderr, "oxred: --json and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
+		return true
+	}
+	if lp, lerr := lockPath(); lerr == nil {
+		// The lock file and every run slot file lock.<i> are flocked by the run.
+		files := []string{lp}
+		for i := 0; i < lockSlots(); i++ {
+			files = append(files, fmt.Sprintf("%s.%d", lp, i))
+		}
+		for _, f := range files {
+			if samePath(hp, f) {
+				fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // lockPath is one fixed path per user (not under TMPDIR: agent shells get
