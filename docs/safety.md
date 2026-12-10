@@ -75,10 +75,12 @@ Separate from the macOS sandbox profile, oxred enforces:
 - **A bounded FIFO queue of runs per user**: a lock file under the user cache
   directory is the mutex over a ticket queue; `OXRED_SLOTS` (default 2) slot
   files (`lock.0`..`lock.N-1`, each an flock) gate the parallel runs. Waiters
-  are admitted in arrival order — a late starter never jumps a waiter — the
-  wait is bounded by `OXRED_LOCK_WAIT`, measured from arrival, and announced
-  with a message. A crashed waiter is reaped by pid liveness and a crashed
-  holder's slot is released by the kernel, so neither wedges the queue.
+  are admitted in arrival order — a late starter never jumps a queued
+  waiter — the wait is bounded by `OXRED_LOCK_WAIT`, measured from arrival
+  (the queue mutex included), and announced with a message. A queued run holds
+  an flock on its ticket, so a crashed waiter's ticket is reaped even when its
+  pid is reused, and a crashed holder's slot is released by the kernel, so
+  neither wedges the queue.
 
 ## The macOS sandbox profile
 

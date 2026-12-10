@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -149,35 +150,63 @@ func TestLockHostOneSlotSerialises(t *testing.T) {
 // Poll-and-grab (the pre-#70 lock) fails this: the newcomer's first attempt
 // takes the free lock while the earlier waiter is still asleep.
 func TestLockHostFIFOOrder(t *testing.T) {
-	lockTestEnv(t)
+	p := lockTestEnv(t)
 	t.Setenv("OXRED_SLOTS", "1")
 	// Long enough that the late arrival lands inside the waiter's sleep.
 	lockPollInterval = 400 * time.Millisecond
+	qd := queueDir(p)
 	for iter := 0; iter < 3; iter++ {
 		acquired := make(chan int, 2)
-		relHolder := make(chan struct{})
-		rel := []chan struct{}{make(chan struct{}), make(chan struct{})}
 		var wg sync.WaitGroup
-		spawnRun(t, &wg, acquired, 0, relHolder)
-		if got := waitAcquire(t, acquired, "the holder never acquired"); got != 0 {
-			t.Fatalf("iteration %d: expected the holder, got %d", iter, got)
-		}
+		rel := []chan struct{}{make(chan struct{}), make(chan struct{}), make(chan struct{})}
+		closed := make([]sync.Once, len(rel))
+		closeRel := func(i int) { closed[i].Do(func() { close(rel[i]) }) }
+		// Never leave a worker blocked if an assertion below fails.
+		defer func() {
+			for i := range rel {
+				closeRel(i)
+			}
+			wg.Wait()
+		}()
+		held := make(chan struct{})
+		holderDone := make(chan struct{})
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(holderDone)
+			unlock, err := lockHost(io.Discard)
+			if err != nil {
+				t.Errorf("holder: %v", err)
+				close(held)
+				return
+			}
+			close(held)
+			<-rel[0]
+			unlock()
+		}()
+		<-held
 		// The waiter arrives while the holder holds, and sleeps its poll.
-		spawnRun(t, &wg, acquired, 1, rel[0])
-		time.Sleep(100 * time.Millisecond)
-		close(relHolder)
+		spawnRun(t, &wg, acquired, 1, rel[1])
+		// Wait for its ticket; with the pre-#70 lock there is no queue, so
+		// fall through after a moment and let the order assertion decide.
+		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if es, err := os.ReadDir(qd); err == nil && len(es) == 1 {
+				break
+			}
+		}
+		closeRel(0)
+		<-holderDone
 		// The late run arrives after the release, inside the waiter's sleep.
-		time.Sleep(50 * time.Millisecond)
-		spawnRun(t, &wg, acquired, 2, rel[1])
+		spawnRun(t, &wg, acquired, 2, rel[2])
 		first := waitAcquire(t, acquired, "no run acquired after the holder released")
 		if first != 1 {
 			t.Fatalf("iteration %d: run %d acquired first, want the earlier waiter (1)", iter, first)
 		}
-		close(rel[0])
+		closeRel(1)
 		if second := waitAcquire(t, acquired, "the late run never acquired"); second != 2 {
 			t.Fatalf("iteration %d: expected the late run second, got %d", iter, second)
 		}
-		close(rel[1])
+		closeRel(2)
 		wg.Wait()
 	}
 }
@@ -225,5 +254,87 @@ func TestLockHostReapsStaleTickets(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("queue not drained after acquisition: %d entries", len(entries))
+	}
+}
+
+// TestLockHostReapsTicketOfReusedPid: a ticket whose pid names a live
+// process but which nobody holds (the waiter died and its pid was reused)
+// must be reaped, not kept alive by a pid check.
+func TestLockHostReapsTicketOfReusedPid(t *testing.T) {
+	p := lockTestEnv(t)
+	t.Setenv("OXRED_SLOTS", "1")
+	t.Setenv("OXRED_LOCK_WAIT", "2s")
+	qd := queueDir(p)
+	if err := os.MkdirAll(qd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// This test process is certainly alive; no one holds the ticket.
+	stale := filepath.Join(qd, "00000001-"+strconv.Itoa(os.Getpid()))
+	if err := os.WriteFile(stale, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockHost(io.Discard)
+	if err != nil {
+		t.Fatalf("a ticket with a reused pid wedged the queue: %v", err)
+	}
+	unlock()
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("the unheld ticket was not reaped: %v", err)
+	}
+}
+
+// TestLockHostIgnoresForeignQueueEntries: a stray file in the queue
+// directory is neither a ticket nor a reason to block the head.
+func TestLockHostIgnoresForeignQueueEntries(t *testing.T) {
+	p := lockTestEnv(t)
+	t.Setenv("OXRED_SLOTS", "1")
+	t.Setenv("OXRED_LOCK_WAIT", "2s")
+	qd := queueDir(p)
+	if err := os.MkdirAll(qd, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stray := filepath.Join(qd, ".DS_Store")
+	if err := os.WriteFile(stray, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unlock, err := lockHost(io.Discard)
+	if err != nil {
+		t.Fatalf("a stray queue entry wedged the queue: %v", err)
+	}
+	unlock()
+	if _, err := os.Stat(stray); err != nil {
+		t.Errorf("the stray entry was touched: %v", err)
+	}
+}
+
+// TestLockHostWaitBoundsTheQueueMutex: the wait deadline covers the queue
+// mutex too. An older binary holds the lock file for a whole run; a new run
+// must give up at OXRED_LOCK_WAIT instead of blocking behind it.
+func TestLockHostWaitBoundsTheQueueMutex(t *testing.T) {
+	p := lockTestEnv(t)
+	t.Setenv("OXRED_LOCK_WAIT", "300ms")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		unlock, err := lockHost(io.Discard)
+		if err == nil {
+			unlock()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("lockHost acquired while the mutex file was held")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("lockHost blocked past OXRED_LOCK_WAIT on the queue mutex")
 	}
 }
