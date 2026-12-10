@@ -30,19 +30,6 @@ type tres struct {
 	Msg string  `json:"msg,omitempty"`
 }
 
-// MarshalJSON keeps terminal control and format runes out of the machine
-// report: Msg is untrusted compiler/test-runner text, and a consumer that
-// decodes the JSON and prints a msg would print it raw. Sanitising here, where
-// every report path serialises, leaves the raw Msg in memory for the verdict
-// logic that reads it (missingPyModule, failKind, the human report's
-// repeated-error key); terminalSafe keeps \n and \t.
-func (t tres) MarshalJSON() ([]byte, error) {
-	type plain tres // no methods: avoids recursing into MarshalJSON
-	p := plain(t)
-	p.Msg = terminalSafe(p.Msg)
-	return json.Marshal(p)
-}
-
 // runResult is one test-command run. Keys are unit + "::" + name.
 type runResult struct {
 	Tests   map[string]tres

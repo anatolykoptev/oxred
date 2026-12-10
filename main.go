@@ -286,8 +286,51 @@ func lockHost(stderr io.Writer) (func(), error) {
 
 // marshalReport is the one writer of machine-readable JSON (the run report,
 // recheck and stats output): everything oxred prints as JSON leaves through it.
+//
+// The text of a report includes untrusted compiler/test-runner output, so the
+// bytes are made terminal-safe here, at the writer, as writeHuman does for the
+// human report; in-memory data stays raw (classification, the repeated-error
+// key and the history read the raw text).
 func marshalReport(v any) ([]byte, error) {
-	return json.MarshalIndent(v, "", "  ")
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return sanitiseJSON(b)
+}
+
+// sanitiseJSON applies terminalSafe to every string literal of a JSON
+// document, keys and values alike, keeping key order and indentation. A
+// literal that does not decode is an error: the raw bytes are never passed on.
+func sanitiseJSON(b []byte) ([]byte, error) {
+	out := make([]byte, 0, len(b))
+	for i := 0; i < len(b); {
+		if b[i] != '"' {
+			out = append(out, b[i])
+			i++
+			continue
+		}
+		j := i + 1
+		for ; j < len(b) && b[j] != '"'; j++ {
+			if b[j] == '\\' {
+				j++ // skip the escaped byte
+			}
+		}
+		if j >= len(b) {
+			return nil, errors.New("sanitise report: unterminated string literal")
+		}
+		var s string
+		if err := json.Unmarshal(b[i:j+1], &s); err != nil {
+			return nil, fmt.Errorf("sanitise report: %w", err)
+		}
+		lit, err := json.Marshal(terminalSafe(s))
+		if err != nil {
+			return nil, fmt.Errorf("sanitise report: %w", err)
+		}
+		out = append(out, lit...)
+		i = j + 1
+	}
+	return out, nil
 }
 
 func terminalSafe(s string) string {

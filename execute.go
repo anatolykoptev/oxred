@@ -117,7 +117,7 @@ func (r *runner) runVariant(ctx context.Context, t *tree, v variant, units map[a
 	if len(res.UnitErr) > 0 {
 		sum.UnitErrs = map[string]string{}
 		for u, e := range res.UnitErr {
-			sum.UnitErrs[u] = terminalSafe(tail(e, 4)) // the machine report only: res.UnitErr keeps the raw text
+			sum.UnitErrs[u] = tail(e, 4)
 		}
 	}
 	r.rep.Runs = append(r.rep.Runs, sum)
