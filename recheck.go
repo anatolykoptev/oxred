@@ -73,6 +73,7 @@ type recheckItem struct {
 	Verdict  string `json:"verdict,omitempty"`   // of the re-run
 	ExitCode *int   `json:"exit_code,omitempty"` // of the re-run
 	base     string // the base GitHub reported, for the re-run
+	title    string // the PR title GitHub reports, for the policy stage's title rules
 	closedAt string // the PR's merge or close time
 }
 
@@ -91,6 +92,7 @@ type ghPR struct {
 	BaseRefOid string `json:"baseRefOid"`
 	MergedAt   string `json:"mergedAt"`
 	ClosedAt   string `json:"closedAt"`
+	Title      string `json:"title"`
 }
 
 func recheckMain(args []string, stdout, stderr io.Writer) int {
@@ -261,7 +263,7 @@ func planRecheck(ctx context.Context, env recheckEnv, g *prGroup, last timedRec)
 		it.Reason = fmt.Sprintf("checkout %s belongs to %q, not %q", last.RepoDir, got, g.key.repo)
 		return it
 	}
-	b, err := env.gh(ctx, "pr", "view", fmt.Sprint(g.key.pr), "-R", g.key.repo, "--json", "state,headRefOid,baseRefOid,mergedAt,closedAt")
+	b, err := env.gh(ctx, "pr", "view", fmt.Sprint(g.key.pr), "-R", g.key.repo, "--json", "state,headRefOid,baseRefOid,mergedAt,closedAt,title")
 	var v ghPR
 	if err == nil {
 		err = json.Unmarshal(b, &v)
@@ -270,7 +272,7 @@ func planRecheck(ctx context.Context, env recheckEnv, g *prGroup, last timedRec)
 		it.Reason = "gh: " + err.Error()
 		return it
 	}
-	it.PRState, it.NewHead, it.base = strings.ToLower(v.State), v.HeadRefOid, v.BaseRefOid
+	it.PRState, it.NewHead, it.base, it.title = strings.ToLower(v.State), v.HeadRefOid, v.BaseRefOid, v.Title
 	// the end time belongs to the observation whatever the replay decision is:
 	// a PR that closes on a new head must not lose when it ended
 	switch v.State {
@@ -346,6 +348,12 @@ func appendStateIfChanged(path string, h histRecord) (bool, error) {
 // planned, and fills the item with the result; the run appends its own record.
 func doRerun(env recheckEnv, histPath string, g *prGroup, last timedRec, it *recheckItem) {
 	args := rerunArgs(last.Args, last.Cwd, last.RepoDir, histPath, it.base, it.NewHead)
+	if it.title != "" {
+		// the re-run pins base and head, so the PR title travels as a flag;
+		// it is PR state like the head (--title is replaced, never replayed),
+		// so a title fixed on GitHub is the one the next re-run sees
+		args = append(args, "--title="+it.title)
+	}
 	meta := runMeta{trigger: triggerRecheck, prevHead: last.Head, repo: g.key.repo, pr: g.key.pr}
 	code := env.rerun(args, meta)
 	it.Done, it.ExitCode = true, &code
