@@ -205,40 +205,62 @@ func samePath(a, b string) bool {
 			return os.SameFile(sa, sb)
 		}
 	}
-	canon := func(p string) string {
-		abs, err := filepath.Abs(p)
+	return resolveLinks(a) == resolveLinks(b)
+}
+
+// maxLinkHops bounds the symlinks followed by resolveLinks (a cycle stops
+// there); the kernel's own limit is of the same order.
+const maxLinkHops = 40
+
+// resolveLinks is realpath for a path whose tail may not exist yet. It walks
+// the components in order, as the kernel does: a symlink (a dangling one
+// too) is expanded in place before the next component is applied, so ".."
+// after a link follows the link's target, and a relative target is read
+// against the directory that holds the link. The components below the first
+// one that does not exist are kept as written, since an absent directory
+// holds no links. A symlink cycle stops the walk where it is.
+func resolveLinks(p string) string {
+	if !filepath.IsAbs(p) {
+		wd, err := os.Getwd()
 		if err != nil {
 			return p
 		}
-		return resolveLinks(abs, 0)
+		p = wd + string(filepath.Separator) + p // not Join: it would clean ".." away before the walk
 	}
-	return canon(a) == canon(b)
-}
-
-// resolveLinks resolves every symlink in p. A last component that does not
-// exist yet is followed one hop at a time, so a symlink to a not-yet-created
-// target resolves to that target; a component that cannot be resolved (an
-// absent directory, a symlink cycle) is left as it is.
-func resolveLinks(p string, depth int) string {
-	if depth > 40 { // a symlink cycle: stop where we are
-		return p
-	}
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
-	}
-	dir, base := filepath.Dir(p), filepath.Base(p)
-	rd, err := filepath.EvalSymlinks(dir)
-	if err != nil {
-		return p // the directory itself does not resolve: nothing left to resolve
-	}
-	cand := filepath.Join(rd, base)
-	if tgt, err := os.Readlink(cand); err == nil {
-		if !filepath.IsAbs(tgt) {
-			tgt = filepath.Join(rd, tgt)
+	root := filepath.VolumeName(p) + string(filepath.Separator)
+	cur := root
+	pending := strings.Split(p[len(filepath.VolumeName(p)):], string(filepath.Separator))
+	hops := 0
+	for len(pending) > 0 {
+		c := pending[0]
+		pending = pending[1:]
+		switch c {
+		case "", ".":
+			continue
+		case "..":
+			cur = filepath.Dir(cur) // cur holds no links, so the lexical parent is the real one
+			continue
 		}
-		return resolveLinks(tgt, depth+1)
+		next := filepath.Join(cur, c)
+		fi, err := os.Lstat(next)
+		if err != nil { // absent: nothing below it can be a link
+			return filepath.Join(append([]string{next}, pending...)...)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			cur = next
+			continue
+		}
+		hops++
+		tgt, err := os.Readlink(next)
+		if hops > maxLinkHops || err != nil {
+			return filepath.Join(append([]string{next}, pending...)...)
+		}
+		if filepath.IsAbs(tgt) {
+			cur = root
+		}
+		pending = append(strings.Split(tgt, string(filepath.Separator)), pending...)
 	}
-	return cand
+	return cur
 }
 
 // canonRepo is the one repo identity used for import dedup, grouping and

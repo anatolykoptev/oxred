@@ -264,8 +264,8 @@ func TestJSONAndHistoryCollisionIsUsageError(t *testing.T) {
 // A --history symlink pointing at the not-yet-created --json file is the same
 // file even though neither exists yet: the check resolves the dangling
 // symlink to its target, not just the parent directory.
-// Mutation: drop the Readlink hop in resolveLinks (history.go:230), leaving
-// the parent-directory resolution, and
+// Mutation: in resolveLinks, treat a symlink component that does not resolve
+// as a plain name (drop the Readlink expansion), and
 // TestHistorySymlinkToAbsentJSONIsUsageError fails by assertion.
 func TestHistorySymlinkToAbsentJSONIsUsageError(t *testing.T) {
 	dir := t.TempDir()
@@ -287,12 +287,64 @@ func TestHistorySymlinkToAbsentJSONIsUsageError(t *testing.T) {
 	}
 }
 
+// resolveLinks walks the path as the kernel does: a missing directory below a
+// symlinked one is still the same place under both names, and ".." after a
+// symlink follows the link's target, not the link's parent.
+// Mutation: resolve only the existing prefix with filepath.EvalSymlinks and
+// leave the rest as written (or clean ".." before the walk) and the matching
+// case below fails by assertion.
+func TestSamePathWalksComponentsInOrder(t *testing.T) {
+	dir := t.TempDir()
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = r
+	}
+	mk := func(p string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(dir, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ln := func(target, name string) {
+		t.Helper()
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("real/sub")
+	ln("real", "alias")               // alias -> real; real/new does not exist
+	ln("real/sub", "via")             // via -> real/sub
+	ln("via/../out", "h")             // h -> via/../out == real/out (the link is followed before ..)
+	ln("real/sub/../elsewhere", "h2") // a link that resolves lexically too: real/elsewhere
+	cases := []struct {
+		name string
+		a, b string
+		same bool
+	}{
+		{"absent dir below a symlinked dir", filepath.Join(dir, "alias/new/lock"), filepath.Join(dir, "real/new/lock"), true},
+		{".. after a symlink follows the target", filepath.Join(dir, "h"), filepath.Join(dir, "real/out"), true},
+		{".. after a symlink is not the link's parent", filepath.Join(dir, "h"), filepath.Join(dir, "out"), false},
+		{"relative target read against the link's directory", filepath.Join(dir, "h2"), filepath.Join(dir, "real/elsewhere"), true},
+		{"distinct absent names", filepath.Join(dir, "alias/new/a"), filepath.Join(dir, "real/new/b"), false},
+	}
+	for _, c := range cases {
+		if got := samePath(c.a, c.b); got != c.same {
+			t.Errorf("%s: samePath(%s, %s) = %v, want %v", c.name, c.a, c.b, got, c.same)
+		}
+	}
+	// A symlink cycle terminates and is not the same as an unrelated path.
+	ln("loop2", "loop1")
+	ln("loop1", "loop2")
+	if samePath(filepath.Join(dir, "loop1"), filepath.Join(dir, "real/out")) {
+		t.Error("a symlink cycle matched an unrelated path")
+	}
+}
+
 // The history file and the host lock file must not be the same file: the run
 // flocks both, so one inode would block it on its own lock. Refused up front
 // with a USAGE error, by name and by link. --prod names a file the diff does
 // not change, so that a run without the check stops at its own USAGE error
 // (a different stderr message) instead of deadlocking in the history append.
-// Mutation: drop the lockPath check in refuseAliasedPaths (main.go:209) and
+// Mutation: drop the samePath(hp, lp) branch of refuseAliasedPaths and
 // TestHistoryAtHostLockIsUsageError fails by assertion.
 func TestHistoryAtHostLockIsUsageError(t *testing.T) {
 	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
