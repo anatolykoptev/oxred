@@ -1154,6 +1154,9 @@ func (r *runner) findUnidentified(baseRes, headA runResult) {
 		atBase[key(u, baseTestName(n))] = true
 	}
 	seen := map[string]bool{}
+	// r.unidentified already holds the diff-side entries (identify); only the
+	// ones found here get this finding, or each diff-side one is reported twice.
+	first := len(r.unidentified)
 	for k := range headA.Tests {
 		u, n := splitKey(k)
 		bk := key(u, baseTestName(n))
@@ -1163,8 +1166,8 @@ func (r *runner) findUnidentified(baseRes, headA runResult) {
 		seen[bk] = true
 		r.unidentified = append(r.unidentified, bk)
 	}
-	sort.Strings(r.unidentified)
-	for _, k := range r.unidentified {
+	sort.Strings(r.unidentified[first:])
+	for _, k := range r.unidentified[first:] {
 		u, n := splitKey(k)
 		r.rep.Findings = append(r.rep.Findings, finding{Detector: "unidentified_test", File: u, Test: n,
 			Text: "new test reported by the runner but not found in the diff", Note: "suite method, TestCase class, Fuzz/Example or a computed name: oxred cannot check it"})
