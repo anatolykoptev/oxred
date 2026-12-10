@@ -792,6 +792,85 @@ func TestWriteHumanEscapesTerminalControl(t *testing.T) {
 	}
 }
 
+// taintedRunner is a stand-in runner whose output carries what untrusted
+// compiler/test output can carry: an ESC sequence and a right-to-left
+// override, around visible text that must survive.
+type taintedRunner struct{}
+
+func (taintedRunner) name() string            { return "tainted" }
+func (taintedRunner) owns(string) bool        { return true }
+func (taintedRunner) unit(path string) string { return path }
+func (taintedRunner) parse(context.Context, *runCtx, string, []byte) (parsed, error) {
+	return parsed{}, nil
+}
+func (taintedRunner) cover(context.Context, *runCtx, []string, []string, map[string][]int) (coverResult, error) {
+	return coverResult{}, nil
+}
+func (taintedRunner) scope(context.Context, *runCtx, string) []string { return nil }
+func (taintedRunner) run(context.Context, *runCtx, []string, []string) (runResult, error) {
+	msg := "\x1b[31mfailing\u202e line one\nline two"
+	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
+	res.Tests[key("fx", "TestTainted")] = tres{O: oFail, Msg: msg}
+	res.UnitErr["broken.py"] = msg
+	return res, nil
+}
+
+// The machine report carries the runner's own text: head, base and holdout
+// msgs are copied from the run result via runResult.get, unit_errors is
+// summarised inside runVariant, and both leave runVariant through res. So
+// sanitising there keeps the ESC sequence and the bidi override that
+// untrusted output emits out of the JSON a consumer decodes and prints,
+// while newlines and the visible text survive.
+//
+// Mutation: remove the terminalSafe pass over res.Tests and res.UnitErr at
+// the end of runVariant and this fails by assertion (the decoded msg and
+// unit_errors carry the \x1b and the \u202e back).
+func TestRunVariantSanitisesUntrustedRunnerText(t *testing.T) {
+	r := &runner{rc: &runCtx{}, rep: &report{}, ads: []adapter{taintedRunner{}}}
+	tr := &tree{dir: t.TempDir(), touched: map[string]bool{}}
+	res, err := r.runVariant(context.Background(), tr, variant{name: "head"},
+		map[adapter][]string{taintedRunner{}: {"fx"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// what the head verdict copies into the report, and the run summary
+	doc, err := json.Marshal(&report{
+		Verdict: "HEAD_FAILS",
+		Tests:   []*testReport{{ID: "fx::TestTainted", Head: []tres{res.get("fx::TestTainted", "fx")}}},
+		Runs:    r.rep.Runs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Tests []struct {
+			Head []tres `json:"head"`
+		} `json:"tests"`
+		Runs []runSummary `json:"runs"`
+	}
+	if err := json.Unmarshal(doc, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Tests) != 1 || len(out.Tests[0].Head) != 1 || len(out.Runs) != 1 {
+		t.Fatalf("decoded %+v, want one head tres and one run summary", out)
+	}
+	msgs := map[string]string{
+		"msg":         out.Tests[0].Head[0].Msg,
+		"unit_errors": out.Runs[0].UnitErrs["broken.py"],
+	}
+	for name, s := range msgs {
+		if strings.ContainsAny(s, "\x1b\u202e") {
+			t.Errorf("%s carries terminal control characters: %q", name, s)
+		}
+		if !strings.Contains(s, "failing") || !strings.Contains(s, "line one") {
+			t.Errorf("%s lost the visible text: %q", name, s)
+		}
+		if !strings.Contains(s, "line one\nline two") {
+			t.Errorf("%s lost its newline: %q", name, s)
+		}
+	}
+}
+
 // cgo under the sandbox needs the C toolchain resolved outside it.
 func TestCToolchainEnv(t *testing.T) {
 	env := strings.Join(cToolchainEnv(context.Background(), "/run/cache"), "\n")
