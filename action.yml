@@ -33,9 +33,10 @@ inputs:
       The oxred version to install: any ref `go install
       github.com/anatolykoptev/oxred@REF` accepts (a release tag such as
       v0.2.2, a commit SHA, or `latest`). Empty installs the version the
-      workflow pinned the action to (`uses: anatolykoptev/oxred@v0.2.2`
-      installs v0.2.2; a commit SHA pin installs that commit) and the
-      latest release when the action is referenced by a branch or as `./`.
+      workflow pinned the action to when that is a full release tag or a
+      commit SHA (`uses: anatolykoptev/oxred@v0.3.0` installs v0.3.0), and
+      the latest release when the action is referenced by a major tag, a
+      branch, or as `./`.
     required: false
     default: ''
   args:
@@ -48,11 +49,14 @@ inputs:
   fail-on:
     description: >-
       Comma-separated verdicts that fail the job (docs/verdicts.md).
-      `none` fails on no verdict. The ERROR and USAGE verdicts always fail
-      the job whatever this list says: oxred could not judge, and a tool
-      failure is not a passing check.
+      `none` fails on no verdict. ERROR, USAGE and a run that wrote no
+      readable verdict always fail the job whatever this list says: oxred
+      could not judge, and a tool failure is not a passing check. The
+      default is every verdict that flags a problem with the change;
+      NO_TESTS, UNSUPPORTED, INCONCLUSIVE and NO_PROD_CHANGE (nothing oxred
+      can judge, as on a docs-only pull request) do not fail it.
     required: false
-    default: 'NOT_RED,PARTIAL,HEAD_FAILS,POLICY_FAIL'
+    default: 'NOT_RED,PARTIAL,BUILD_ONLY,HEAD_FAILS,HOLDOUT_FAILS,REGRESSION,FLAGGED,POLICY_FAIL'
   json-path:
     description: >-
       Where oxred writes its JSON summary, relative to the workspace. The
@@ -82,14 +86,13 @@ runs:
         set -euo pipefail
         version="$OXRED_VERSION"
         if [ -z "$version" ]; then
-          # The ref the workflow pinned the action to: a release tag (or a
-          # major tag such as v0, which go resolves to its latest release)
-          # or a commit SHA installs that same version. A branch ref, or
-          # no ref (uses: ./), installs the latest release.
-          case "$ACTION_REF" in
-            v[0-9]*) version="$ACTION_REF" ;;
-            *) if printf '%s' "$ACTION_REF" | grep -Eq '^[0-9a-f]{40}$'; then version="$ACTION_REF"; fi ;;
-          esac
+          # The ref the workflow pinned the action to installs that same
+          # version when it names one exactly: a full release tag (v1.2.3) or
+          # a commit SHA. A major tag (v1), a branch, or no ref (uses: ./)
+          # installs the latest release.
+          if printf '%s' "$ACTION_REF" | grep -Eq '^(v[0-9]+\.[0-9]+\.[0-9]+|[0-9a-f]{40})$'; then
+            version="$ACTION_REF"
+          fi
         fi
         if [ -z "$version" ]; then
           version=latest
@@ -129,12 +132,19 @@ runs:
           *) json="$GITHUB_WORKSPACE/$json" ;;
         esac
         report="${json%.*}.txt"
-        # $OXRED_ARGS is word-split on purpose: the input is a flag list.
+        # A report left by an earlier run must never stand in for this one.
+        rm -f "$json" "$report"
+        # $OXRED_ARGS is word-split on purpose (the input is a flag list), but
+        # never glob-expanded against the checkout.
+        set -f
+        # shellcheck disable=SC2206
+        extra_args=($OXRED_ARGS)
+        set +f
         echo "oxred --repo $GITHUB_WORKSPACE --base $base --head $head --json $json${OXRED_ARGS:+ $OXRED_ARGS}"
         # Bash steps run with -e: capture the exit code instead of letting a
         # nonzero verdict end the step before fail-on has been applied.
         code=0
-        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$json" $OXRED_ARGS 2> "$report" || code=$?
+        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$json" "${extra_args[@]}" 2> "$report" || code=$?
         cat "$report"
         {
           echo "### oxred (exit $code)"
@@ -143,35 +153,14 @@ runs:
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
 
-        # The verdict comes from the JSON when the runner has jq, and from
-        # the exit-code table of docs/verdicts.md otherwise.
-        verdict_from_exit() {
-          case "$1" in
-            0) echo RED ;;
-            10) echo NOT_RED ;;
-            11) echo PARTIAL ;;
-            12) echo BUILD_ONLY ;;
-            13) echo HEAD_FAILS ;;
-            14) echo NO_TESTS ;;
-            15) echo UNSUPPORTED ;;
-            16) echo HOLDOUT_FAILS ;;
-            17) echo REGRESSION ;;
-            18) echo FLAGGED ;;
-            19) echo INCONCLUSIVE ;;
-            20) echo NO_PROD_CHANGE ;;
-            22) echo POLICY_FAIL ;;
-            *) echo "" ;;
-          esac
-        }
+        # The verdict is the JSON's, never a copy of the exit-code table: this
+        # run's report must exist and name one (jq is on GitHub-hosted runners).
         verdict=""
-        if [ -s "$json" ] && command -v jq > /dev/null 2>&1; then
+        if command -v jq > /dev/null 2>&1 && [ -s "$json" ]; then
           verdict="$(jq -r '.verdict // empty' "$json" 2>/dev/null || true)"
         fi
         if [ -z "$verdict" ]; then
-          verdict="$(verdict_from_exit "$code")"
-        fi
-        if [ -z "$verdict" ]; then
-          echo "::error::oxred wrote no verdict and its exit code $code is not in the verdict table (docs/verdicts.md)"
+          echo "::error::oxred wrote no readable verdict to $OXRED_JSON (exit $code; the action needs jq on the runner): the job fails whatever fail-on says"
           if [ "$code" -eq 0 ]; then
             code=1
           fi
@@ -209,4 +198,5 @@ runs:
       with:
         name: ${{ steps.oxred.outputs.artifact }}
         path: ${{ inputs.json-path }}
-        if-no-files-found: warn
+        include-hidden-files: true
+        if-no-files-found: error

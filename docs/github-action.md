@@ -25,7 +25,7 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version: '1.27' # oxred needs Go 1.27.4 or newer to build
-      - uses: anatolykoptev/oxred@v0.2.2
+      - uses: anatolykoptev/oxred@main # pin to a release tag once one ships the action
 ```
 
 For TypeScript/JavaScript and Python repositories the workflow also sets up the project's toolchain and links the install into oxred's throwaway clone with `args`, so the clone runs against the dependencies the checkout has:
@@ -35,7 +35,7 @@ For TypeScript/JavaScript and Python repositories the workflow also sets up the 
         with:
           node-version: '22'
       - run: npm ci
-      - uses: anatolykoptev/oxred@v0.2.2
+      - uses: anatolykoptev/oxred@main # pin to a release tag once one ships the action
         with:
           args: --link node_modules
 ```
@@ -48,9 +48,9 @@ Python: set up Python and the project's venv (or pass `--python PATH`), then `ar
 |---|---|---|
 | `base` | the PR's base commit from the event | The base revision to check: any commit. oxred compares `merge-base(base, head)` with `head`. The self-test workflow passes its scripted fixture commits. |
 | `head` | the PR's head commit from the event | The head revision to check: any commit. |
-| `version` | the ref the workflow pinned the action to, else the latest release | The oxred version to install: any ref `go install github.com/anatolykoptev/oxred@REF` accepts — a release tag (`v0.2.2`), a commit SHA, or `latest`. |
+| `version` | the ref the workflow pinned the action to, else the latest release | The oxred version to install: any ref `go install github.com/anatolykoptev/oxred@REF` accepts — a release tag (`v0.3.0`), a commit SHA, or `latest`. |
 | `args` | (empty) | Extra oxred flags, word-split on whitespace and passed through verbatim (e.g. `--link node_modules --agent human`). A flag value containing whitespace is not supported. |
-| `fail-on` | `NOT_RED,PARTIAL,HEAD_FAILS,POLICY_FAIL` | Comma-separated [verdicts](verdicts.md) that fail the job. `none` fails on no verdict. The `ERROR` and `USAGE` verdicts always fail the job whatever this list says: oxred could not judge, and a tool failure is not a passing check. |
+| `fail-on` | `NOT_RED,PARTIAL,BUILD_ONLY,HEAD_FAILS,HOLDOUT_FAILS,REGRESSION,FLAGGED,POLICY_FAIL` | Comma-separated [verdicts](verdicts.md) that fail the job: by default every verdict that flags a problem with the change. `NO_TESTS`, `UNSUPPORTED`, `INCONCLUSIVE` and `NO_PROD_CHANGE` (nothing oxred can judge, as on a docs-only pull request) do not fail it; add them to make them. `none` fails on no verdict. `ERROR`, `USAGE` and a run that wrote no readable verdict always fail the job whatever this list says: oxred could not judge, and a tool failure is not a passing check. |
 | `json-path` | `oxred-report.json` | Where oxred writes its JSON summary, relative to the workspace. |
 
 ## Outputs
@@ -69,13 +69,13 @@ oxred --repo $GITHUB_WORKSPACE --base <base> --head <head> --json <json-path> <a
 - `base` and `head` default to `github.event.pull_request.base.sha` and `github.event.pull_request.head.sha`, so the action needs a `pull_request` event and a checkout with `fetch-depth: 0` so both commits exist in the workspace; with neither the inputs nor the event providing them, it fails with a usage error.
 - The text report (oxred's stderr) is appended to the job summary, fenced.
 - The JSON summary is uploaded as an artifact named after the JSON file without its extension (`oxred-report` by default). A workflow that runs the action more than once gives each run a different `json-path`, which also gives each artifact a different name (artifact names must be unique in a workflow run).
-- The job fails when the verdict is in `fail-on`, and always on `ERROR`/`USAGE`. The verdict is read from the JSON with `jq` when the runner has it, and from the [exit-code table](verdicts.md#verdicts-and-exit-codes) of [verdicts](verdicts.md) otherwise.
+- The job fails when the verdict is in `fail-on`, and always on `ERROR`/`USAGE`. The verdict is read from the run's JSON with `jq` (preinstalled on GitHub-hosted runners); a stale report from an earlier run is removed first, and a run that writes no readable verdict fails the job.
 - oxred never modifies the checkout: it runs in a throwaway shared clone ([safety](safety.md)). Its macOS sandbox (`sandbox-exec`) does not apply on GitHub-hosted Linux runners; the JSON records `sandbox: off` there.
 
 ## Version resolution
 
-The `version` input wins. When it is empty, the action installs the ref the workflow pinned it to (`github.action_ref`: a release tag such as `v0.2.2`, a major tag, or a commit SHA), and the latest release (`go install ...@latest`) when the action is referenced by a branch or as `./`. Pin the action to a release tag (`uses: anatolykoptev/oxred@v0.2.2`) and leave `version` empty to run exactly that version; set `version` to run a different one.
+The `version` input wins. When it is empty, the action installs the ref the workflow pinned it to (`github.action_ref`: a full release tag such as `v0.3.0`, or a commit SHA), and the latest release (`go install ...@latest`) when the action is referenced by a major tag, a branch, or as `./`. Pin the action to a full release tag (`uses: anatolykoptev/oxred@v0.3.0`) and leave `version` empty to run exactly that version; set `version` to run a different one.
 
 ## Self-test
 
-[.github/workflows/action-selftest.yml](../.github/workflows/action-selftest.yml) runs this action on the fixture module in [action-selftest/](../action-selftest/), passing the `base`/`head` inputs its scripted commit pair uses. The workflow scripts a base/head commit pair inside the job: one head adds a behaviour change to the fixture's `Add` with a test that fails on the reverted code (expected verdict `RED`), the other commutes `Add`'s operands so no test notices (expected verdict `NOT_RED`: the default `fail-on` must fail the job, and `fail-on: none` must let it pass with the `verdict` and `exit-code` outputs set). The fixture module lives in `action-selftest/`, not under `testdata/`: oxred classifies `testdata/` paths as test-side and never reverts them, which would leave nothing to revert and the `RED` case unreachable.
+[.github/workflows/action-selftest.yml](../.github/workflows/action-selftest.yml) runs this action on the fixture module in [action-selftest/](../action-selftest/), passing the `base`/`head` inputs its scripted commit pair uses. The workflow scripts a base/head commit pair inside the job: one head adds a behaviour change to the fixture's `Add` with a test that fails on the reverted code (expected verdict `RED`), the other commutes `Add`'s operands so no test notices (expected verdict `NOT_RED`: the default `fail-on` must fail the job, and `fail-on: none` must let it pass with the `verdict` and `exit-code` outputs set). The default `version` resolution is not exercised there: every call passes `version` explicitly. The fixture module lives in `action-selftest/`, not under `testdata/`: oxred classifies `testdata/` paths as test-side and never reverts them, which would leave nothing to revert and the `RED` case unreachable.

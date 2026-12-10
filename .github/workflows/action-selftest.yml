@@ -19,6 +19,13 @@ jobs:
   selftest:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      # The oxred the action installs for all three runs: this commit on a
+      # push and on a same-repository pull request (the PR head commit; the
+      # merge-commit github.sha and a fork's head commit are not resolvable
+      # by the Go module proxy, so a fork's run installs the latest release
+      # with this branch's action.yml).
+      OXRED_VERSION: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,18 +78,14 @@ jobs:
           git commit -m "fixture: the change the guard test pins"
           echo "HEAD_RED=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Run the action on the RED fixture
-        # version: a same-repository PR runs this branch's oxred (the PR
-        # head commit; a fork's head commit and the merge-commit github.sha
-        # are not resolvable by the Go module proxy, so those runs — and
-        # push runs — install the latest release). base/head: the scripted
-        # fixture commits; --no-history keeps the run out of the runner's
-        # history. The default fail-on (NOT_RED,PARTIAL,HEAD_FAILS,POLICY_FAIL) must
-        # NOT fail this step: RED is the passing verdict.
+        # base/head: the scripted fixture commits; --no-history keeps the run
+        # out of the runner's history. The default fail-on must NOT fail
+        # this step: RED is the passing verdict.
         uses: ./
         with:
           base: ${{ env.BASE }}
           head: ${{ env.HEAD_RED }}
-          version: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
+          version: ${{ env.OXRED_VERSION }}
           args: --no-history
           json-path: oxred-red.json
       - name: Assert the RED verdict
@@ -136,7 +139,7 @@ jobs:
         with:
           base: ${{ env.BASE }}
           head: ${{ env.HEAD_NOT_RED }}
-          version: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
+          version: ${{ env.OXRED_VERSION }}
           args: --no-history
           json-path: oxred-notred.json
       - name: Assert the NOT_RED verdict and the fail-on exit
@@ -158,13 +161,13 @@ jobs:
       - name: Run the action on the NOT_RED fixture with fail-on none
         # A verdict outside fail-on must not fail the job (oxred exits 10
         # here): the step passes, the outputs are set and the JSON is
-        # uploaded.
+        # uploaded (the step's own upload fails when the report is missing).
         id: not_red_none
         uses: ./
         with:
           base: ${{ env.BASE }}
           head: ${{ env.HEAD_NOT_RED }}
-          version: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
+          version: ${{ env.OXRED_VERSION }}
           args: --no-history
           fail-on: none
           json-path: oxred-notred-none.json
@@ -179,4 +182,4 @@ jobs:
             exit 1
           fi
           test -s oxred-notred-none.json
-          echo "fail-on none: the job passed on NOT_RED with verdict and exit-code set"
+          echo "fail-on none: the job passed on NOT_RED with verdict and exit-code set, the JSON written"
