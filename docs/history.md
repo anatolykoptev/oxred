@@ -24,6 +24,7 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | `tests`, `tests_by_verdict` | number of diff-derived tests and their per-test verdicts (the failure classes) |
 | `coverage_covered`, `coverage_total`, `uncovered_lines` | changed production lines run by the diff-derived tests, and how many are not |
 | `line_mutants_tried`, `line_mutants_survived` | the review-only line mutant pass |
+| `policy_failures` | number of `.oxred/policy.toml` rules that failed; absent when the policy stage did not run or every rule passed |
 | `findings` | detector name to hit count |
 | `duration_s` | wall time of the run |
 | `repo_dir` | absolute path of the checkout the run used |
@@ -46,7 +47,7 @@ For a pull request with several runs (same repo and `pr`, ordered by time), `sta
 
 ## `oxred stats`
 
-See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `by_verdict`, `by_repo`, `by_week` (with `fixed`), `trend`, a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`), `outcomes`, `attempts` and `by_agent`. Lines that are not valid records are skipped and counted in `skipped_lines`.
+See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `policy_failures` (the summed `.oxred/policy.toml` rule failures of the filtered runs, absent when none), `by_verdict`, `by_repo`, `by_week` (with `fixed`), `trend`, a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`), `outcomes`, `attempts` and `by_agent`. Lines that are not valid records are skipped and counted in `skipped_lines`.
 
 ## Repo identity
 
