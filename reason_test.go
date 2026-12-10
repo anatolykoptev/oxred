@@ -52,21 +52,42 @@ func TestCommentQuotingCodeIsNotAnUnidentifiedAssertion(t *testing.T) {
 	}
 }
 
-// The same hole in the other languages' patterns: a comment line that quotes
+// The same hole in the other languages' patterns: a line comment that quotes
 // an assertion is a comment, a trailing comment after code is not.
 func TestCommentPatterns(t *testing.T) {
 	for _, c := range []struct {
 		lang, line string
 		comment    bool
 	}{
-		{"go", "// if x != y {", true}, {"go", "\t// t.Fatal(\"x\")", true}, {"go", "/* require.Equal(t, 1, 2) */", true},
-		{"go", " * assert.True(t, ok)", true}, {"go", "\tif x != y { // note", false}, {"go", "\tx := a * b", false},
 		{"ts", "  // expect(x).toBe(1)", true}, {"ts", "  expect(x).toBe(1) // ok", false},
 		{"py", "    # self.assertEqual(a, b)", true}, {"py", "    assert a == b  # ok", false},
 	} {
-		p := patterns[c.lang]
-		if got := p.comment.MatchString(c.line); got != c.comment {
+		if got := patterns[c.lang].comment.MatchString(c.line); got != c.comment {
 			t.Errorf("%s %q: comment=%v, want %v", c.lang, c.line, got, c.comment)
+		}
+	}
+}
+
+// Go comment-only lines come from the lexer: block comment interiors count,
+// a line with code beside a comment does not.
+// Mutation: make goCommentLines return nil and this fails by assertion.
+func TestGoCommentLines(t *testing.T) {
+	src := "package fx\n\n// if a != b {\nfunc F() {\n\t/* first\n\tif x != y {\n\t*/\n\t/* inline */ if a != b {\n\t}\n\tx := 1 // if c != d {\n}\n"
+	p, err := goAdapter{}.parse(context.Background(), nil, "m_test.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := func(no int) bool {
+		for _, c := range p.CommentLines {
+			if no >= c[0] && no <= c[1] {
+				return true
+			}
+		}
+		return false
+	}
+	for no, want := range map[int]bool{3: true, 5: true, 6: true, 7: true, 8: false, 10: false} {
+		if in(no) != want {
+			t.Errorf("line %d: comment-only=%v, want %v (%v)", no, in(no), want, p.CommentLines)
 		}
 	}
 }
@@ -246,6 +267,8 @@ func TestScrubReason(t *testing.T) {
 		{"gh token", "bad ghp_0123456789abcdefghijABCDEFGH here", "bad <redacted> here"},
 		{"kv", "API_TOKEN=abc123 and password: hunter2 x", "API_TOKEN=<redacted> and password: <redacted> x"},
 		{"bearer", "Authorization: Bearer abcdefgh12345678", "Authorization: <redacted> <redacted>"},
+		{"json key", `{"db_password": "hunter 2", "n": 1}`, `{"db_password": <redacted>, "n": 1}`},
+		{"quoted key", "got 'api_key'='abc def' back", "got 'api_key'=<redacted> back"},
 		{"control", "line1\n\tline2\x1b[31m red\x00", "line1 line2[31m red"},
 		{"repo path", "no go.mod under /srv/work/repo/pkg", "no go.mod under ./pkg"},
 	} {
@@ -330,5 +353,57 @@ func TestDiffSideUnidentifiedIsReportedOnce(t *testing.T) {
 	}
 	if n != 1 || r.Verdict != "NO_TESTS" {
 		t.Errorf("verdict %s with %d unidentified_test findings, want NO_TESTS with 1: %+v", r.Verdict, n, r.Findings)
+	}
+}
+
+// An exempt environment gap does not decide the verdict, so it must not decide
+// the class either.
+// Mutation: drop `&& !t.Exempt` in classFor and this fails by assertion.
+func TestExemptEnvGapDoesNotClassTheRun(t *testing.T) {
+	rep := &report{Tests: []*testReport{{Verdict: vInconclusive, env: true, Exempt: true}, {Verdict: vInconclusive}}}
+	if c := rep.classFor("INCONCLUSIVE"); c != classRevertBuild {
+		t.Errorf("class %s, want %s", c, classRevertBuild)
+	}
+	rep.Tests[1].env = true
+	if c := rep.classFor("INCONCLUSIVE"); c != classEnvSetup {
+		t.Errorf("class %s, want %s", c, classEnvSetup)
+	}
+}
+
+// With --js-root the missing vitest is the one under the js root, and the
+// hint names that link, not the root's.
+// Mutation: ignore opt.jsRoot in vitestMissingFix and this fails by assertion.
+func TestVitestMissingHintNamesTheJsRootLink(t *testing.T) {
+	rc := &runCtx{opt: &options{jsRoot: "web"}}
+	if got := vitestMissingFix(rc); !strings.Contains(got, "--link web/node_modules") {
+		t.Errorf("hint %q", got)
+	}
+	rc.opt.links = []string{"node_modules=/x"}
+	if got := vitestMissingFix(rc); strings.Contains(got, "your --link") || !strings.Contains(got, "--link web/node_modules") {
+		t.Errorf("a root link is not the js root's: %q", got)
+	}
+	rc.opt.links = []string{"web/node_modules=/x"}
+	if got := vitestMissingFix(rc); !strings.Contains(got, "your --link web/node_modules") {
+		t.Errorf("hint %q", got)
+	}
+}
+
+// A block comment's interior and an inline comment before code decide on the
+// code only: the first is no assertion, the second line is.
+// Mutation: replace CommentLines with a line-prefix check and this fails.
+func TestBlockCommentInteriorIsNotAnAssertionButInlineCodeIs(t *testing.T) {
+	base := "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\t/*\n\tnote\n\t*/\n\tx := Abs(2)\n\t_ = x\n}\n"
+	headQuoted := strings.Replace(base, "\tnote\n", "\tif x != y {\n", 1)
+	headInline := strings.Replace(base, "\t_ = x\n", "\t/* c */ if x != 2 { t.Fatal(\"x\") }\n", 1)
+	run := func(head string) *report {
+		f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "old_test.go": base},
+			map[string]string{"m.go": absFix, "old_test.go": head, "new_test.go": goTestQuotedComment})
+		return f.run("--no-history")
+	}
+	if r := run(headQuoted); r.Verdict != "RED" || hasFinding(r, "unidentified_test", "") {
+		t.Errorf("block comment interior: verdict %s %+v", r.Verdict, r.Findings)
+	}
+	if r := run(headInline); r.Verdict != "UNSUPPORTED" {
+		t.Errorf("code after an inline comment: verdict %s %+v", r.Verdict, r.Findings)
 	}
 }

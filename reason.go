@@ -93,7 +93,7 @@ func (rep *report) classFor(verdict string) string {
 	switch verdict {
 	case "INCONCLUSIVE":
 		for _, t := range rep.Tests {
-			if t.env {
+			if t.env && !t.Exempt { // an exempt test does not decide the verdict
 				return classEnvSetup
 			}
 		}
@@ -149,7 +149,7 @@ var (
 	reURLUser   = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.-]*://)[^/\s@]+@`)
 	reTokens    = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[abprs]-[A-Za-z0-9-]{10,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,})`)
 	reBearer    = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}`)
-	reSecretKV  = regexp.MustCompile(`(?i)\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|passwd|api[_-]?key|apikey|authorization|credential)[A-Za-z0-9_.-]*)(\s*[=:]\s*)\S+`)
+	reSecretKV  = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|passwd|api[_-]?key|apikey|authorization|credential)[A-Za-z0-9_.-]*["']?\s*[=:]\s*)("[^"]*"|'[^']*'|\S+)`)
 	reHomePath  = regexp.MustCompile(`(?:/Users|/home)/[^/\s:"'()\[\]]+`)
 	reTmpPath   = regexp.MustCompile(`(?:/private)?/var/folders/[^/\s]+/[^/\s]+/T/`)
 	reSpaceRuns = regexp.MustCompile(`\s+`)
@@ -164,7 +164,7 @@ func scrubReason(s, repoPath string) string {
 	s = reURLUser.ReplaceAllString(s, "${1}<redacted>@")
 	s = reTokens.ReplaceAllString(s, "<redacted>")
 	s = reBearer.ReplaceAllString(s, "$1 <redacted>")
-	s = reSecretKV.ReplaceAllString(s, "$1$2<redacted>")
+	s = reSecretKV.ReplaceAllString(s, "${1}<redacted>")
 	if repoPath != "" && repoPath != "/" {
 		s = strings.ReplaceAll(s, strings.TrimRight(repoPath, "/"), ".")
 	}

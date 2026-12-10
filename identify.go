@@ -275,16 +275,23 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 			Note: "an assertion changed " + what + ": a test oxred cannot address"})
 	}
 	// A comment-only line is never an assertion, whatever it quotes.
-	skip := func(l string) bool { return p.comment != nil && p.comment.MatchString(l) }
+	skip := func(ps parsed, no int, l string) bool {
+		for _, c := range ps.CommentLines {
+			if no >= c[0] && no <= c[1] {
+				return true
+			}
+		}
+		return p.comment != nil && p.comment.MatchString(l)
+	}
 	for _, h := range hs {
 		for i, l := range h.New {
-			if p.assert.MatchString(l) && !skip(l) && !inside(hp, h.NewStart+i) {
+			if p.assert.MatchString(l) && !skip(hp, h.NewStart+i, l) && !inside(hp, h.NewStart+i) {
 				report(h.NewStart+i, l, shapeAt(hp, h.NewStart+i))
 				return
 			}
 		}
 		for i, l := range h.Old {
-			if p.assert.MatchString(l) && !skip(l) && !inside(bp, h.OldStart+i) {
+			if p.assert.MatchString(l) && !skip(bp, h.OldStart+i, l) && !inside(bp, h.OldStart+i) {
 				report(h.OldStart+i, "- "+l, shapeAt(bp, h.OldStart+i))
 				return
 			}

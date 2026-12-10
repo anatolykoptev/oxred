@@ -20,9 +20,11 @@ type langPatterns struct {
 	memberDecl                   *regexp.Regexp // an indented method / nested def that a pure-addition hunk may open // a pure-addition hunk opening with this is a new declaration, kept
 	apiErr                       []*regexp.Regexp
 	readSrc                      *regexp.Regexp // the test reads source text
-	// comment: a line that is only a comment (no code before the marker). The
-	// assert patterns match code-like text anywhere in a line, so an
+	// comment: a line that is only a line comment, for the languages whose
+	// parse does not report comment lines (parsed.CommentLines does, for Go).
+	// The assert patterns match code-like text anywhere in a line, so an
 	// explanatory comment that quotes `if x != y {` would read as an assertion.
+	// Block comments are left to the runner (a line inside one stays a finding).
 	comment *regexp.Regexp
 	// tautology: an added assertion that cannot fail. A pattern with groups
 	// named a and b fires only when both are the same text (x == x).
@@ -40,7 +42,6 @@ var patterns = map[string]langPatterns{
 		swallowOpen:  regexp.MustCompile(`^\s*if\s+err\s*!=\s*nil\s*\{\s*$`),
 		swallowClose: regexp.MustCompile(`^\s*(\}|return\s*$|return\s+nil\s*$|return\s+nil,\s*nil\s*$|continue\s*$)`),
 		readSrc:      regexp.MustCompile(`os\.ReadFile|ioutil\.ReadFile|os\.Open\(|embed\.FS|fs\.ReadFile`),
-		comment:      regexp.MustCompile(`^\s*(//|/\*|\*(\s|/|$))`),
 		tautology: []*regexp.Regexp{
 			regexp.MustCompile(`(assert|require)\.(True|False)\(\s*t\s*,\s*(true|false)\s*[,)]`),
 			regexp.MustCompile(`(assert|require)\.Equal\(\s*t\s*,\s*(?P<a>[\w."]+)\s*,\s*(?P<b>[\w."]+)\s*[,)]`),
@@ -69,7 +70,7 @@ var patterns = map[string]langPatterns{
 			regexp.MustCompile(`Failed to (?:resolve|load url) (?:import )?"?(?P<mod>[^"\s]+)"?`),
 		},
 		readSrc: regexp.MustCompile(`readFileSync|readFile\(|fs\.promises|Bun\.file|\?raw['"]`),
-		comment: regexp.MustCompile(`^\s*(//|/\*|\*(\s|/|$))`),
+		comment: regexp.MustCompile(`^\s*//`),
 		tautology: []*regexp.Regexp{
 			regexp.MustCompile(`expect\(\s*(true|false|null|undefined|-?\d+(\.\d+)?|'[^']*'|"[^"]*")\s*\)\.(toBe|toEqual|toStrictEqual|toBeTruthy|toBeFalsy|toBeDefined|not\.toBeNull)\(`),
 			regexp.MustCompile(`expect\(\s*(?P<a>[\w.]+)\s*\)\.(?:toBe|toEqual|toStrictEqual)\(\s*(?P<b>[\w.]+)\s*\)`),

@@ -90,6 +90,10 @@ type parsed struct {
 	// the parse does not address (a testify suite method, Fuzz, Example), with
 	// the shape's name, so an unidentified finding can say what it is.
 	Opaque []opaqueSpan
+	// CommentLines: 1-based line extents holding only a comment (nothing but
+	// blanks before or after it), taken from the language's own lexer. Only the
+	// Go parse fills it; the others fall back to langPatterns.comment.
+	CommentLines [][2]int
 }
 
 // opaqueSpan is one such declaration: 1-based lines and a short shape name.
