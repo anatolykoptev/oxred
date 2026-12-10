@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -17,22 +18,22 @@ import (
 //go:embed scripts/tsparse.cjs scripts/pyparse.py
 var scriptFS embed.FS
 
+// scriptOut is what scripts/tsparse.cjs and scripts/pyparse.py print. Every
+// position is a UTF-8 byte offset into the exact bytes the script was given
+// (end exclusive); no script prints a row. The rows are computed here, by
+// source.
 type scriptOut struct {
 	Tests []struct {
 		Name  string   `json:"name"`
 		Start int      `json:"start"`
 		End   int      `json:"end"`
-		Body  string   `json:"body"`
 		Refs  []string `json:"refs"`
 	} `json:"tests"`
-	Helpers map[string]string `json:"helpers"`
-	// Spans is each helper's 1-based line extent, in the file's own line
-	// numbering (git's): read from the parser, never found by searching the
-	// text, which a CRLF file would defeat.
-	Spans map[string][2]int `json:"spans"`
-	// Code is the file with its comments blanked (parsed.Code); null when the
-	// script could not place them.
-	Code *string `json:"code"`
+	// Helpers is each non-test top-level declaration's extent.
+	Helpers map[string][2]int `json:"helpers"`
+	// Comments is the byte range of every comment; null when the script could
+	// not place them.
+	Comments *[][2]int `json:"comments"`
 }
 
 // tsExitUnresolvable is the exit status oxred asks scripts/tsparse.cjs to use
@@ -97,17 +98,46 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 	if err := json.Unmarshal(pr.Stdout, &so); err != nil {
 		return parsed{}, fmt.Errorf("parse %s: %v", path, err)
 	}
+	return so.parsed(path, src, script)
+}
+
+// parsed turns a script's offsets into a parse of src. An extent outside the
+// file is an error, never a guess; comment ranges the file does not confirm
+// leave Code empty (source.mask), so the caller reads the raw diff lines.
+func (so scriptOut) parsed(path string, blob []byte, script string) (parsed, error) {
+	src := newSource(blob)
 	p := parsed{Helpers: map[string]string{}}
-	if so.Code != nil {
-		p.Code = strings.Split(*so.Code, "\n")
+	opens := opensHashComment
+	if script == "scripts/tsparse.cjs" {
+		opens = opensSlashComment
+	}
+	if so.Comments != nil {
+		if rows, ok := src.mask(*so.Comments, opens); ok {
+			p.Code = rows
+		}
 	}
 	for _, t := range so.Tests {
-		p.Tests = append(p.Tests, testDecl{Name: t.Name, Start: t.Start, End: t.End, Body: t.Body, Refs: t.Refs})
+		if !src.inside(t.Start, t.End) {
+			return parsed{}, fmt.Errorf("parse %s: test %q lies outside the file (%d..%d of %d bytes)", path, t.Name, t.Start, t.End, len(blob))
+		}
+		start, end := src.extent(t.Start, t.End)
+		p.Tests = append(p.Tests, testDecl{Name: t.Name, Start: start, End: end, Body: src.text(t.Start, t.End), Refs: t.Refs})
 	}
-	for n, txt := range so.Helpers {
+	names := make([]string, 0, len(so.Helpers))
+	for n := range so.Helpers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		e := so.Helpers[n]
+		if !src.inside(e[0], e[1]) {
+			return parsed{}, fmt.Errorf("parse %s: helper %q lies outside the file (%d..%d of %d bytes)", path, n, e[0], e[1], len(blob))
+		}
+		txt := src.text(e[0], e[1])
 		p.Helpers[n] = hashText(txt)
-		if sp, ok := so.Spans[n]; ok && txt != "" && !testLikeDef.MatchString(txt) {
-			p.Spans = append(p.Spans, sp)
+		if !testLikeDef.MatchString(txt) {
+			start, end := src.extent(e[0], e[1])
+			p.Spans = append(p.Spans, declSpan{n, start, end})
 		}
 	}
 	return p, nil

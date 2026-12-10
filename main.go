@@ -98,7 +98,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs.IntVar(&o.maxMutants, "max-mutants", 16, "cap on single-unit reverts in the last fallback and on the line mutants of the changed Go lines (each pass capped separately)")
 	fs.StringVar(&v.failOn, "fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
 	fs.StringVar(&o.jsonOut, "json", "", "write the JSON summary to this file instead of stdout")
-	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base PASS_TO_PASS run: turns off the REGRESSION and unidentified-test gates (the report explains which gates are off)")
+	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base PASS_TO_PASS run: turns off the REGRESSION gate and the runner-side unidentified-test check (the report explains which gates are off)")
 	fs.BoolVar(&o.noCoverage, "no-coverage", false, "skip the coverage run of the changed lines")
 	fs.BoolVar(&o.noLineMutants, "no-line-mutants", false, "skip the line mutant pass of the changed Go production lines")
 	fs.Var(&v.lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")

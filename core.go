@@ -322,24 +322,12 @@ type runner struct {
 	// headRun: the measured wall time of the head runs, the scale of the line
 	// mutant pass's per-mutant-run timeout (docs/limits.md).
 	headRun time.Duration
-	// unidentified: tests the runner reports that the diff parse did not find;
 	// unsupportedTests: changed test files in languages without an adapter.
-	unidentified, unsupportedTests []string
-	// staticUnidentified: the diff-side unidentified findings (file, line and
-	// shape), known right after identify, before any test runs. The early exit,
-	// its count and its reason all come from this list.
-	staticUnidentified []staticFinding
-}
-
-// staticFinding is one assertion the diff changes that no named test owns.
-type staticFinding struct {
-	File  string
-	Line  int
-	Shape string // what the line sits in: a fixed phrase naming the declaration shape
-}
-
-func (s staticFinding) String() string {
-	return fmt.Sprintf("%s:%d: an assertion changed %s", s.File, s.Line, s.Shape)
+	unsupportedTests []string
+	// unident: every test or assertion oxred cannot address, from the diff, the
+	// runner or a template name: the one record the unidentified_test findings
+	// and the UNSUPPORTED verdict are both read from (see unidentifiedTest).
+	unident []unidentifiedTest
 }
 
 // hasNonExempt: some diff-derived test is not exempted (an all-exempt run is
@@ -399,9 +387,9 @@ func ensureCommit(ctx context.Context, repo, ref string) (string, error) {
 	return gitOut(ctx, repo, "rev-parse", "--verify", ref+"^{commit}")
 }
 
-// noP2PGates: --no-p2p skips the merge-base run, which both the REGRESSION
-// gate and the unidentified-test gate compare against.
-const noP2PGates = "off: --no-p2p skips the merge-base run, so neither REGRESSION nor unidentified tests are checked"
+// noP2PGates: --no-p2p skips the merge-base run, which the REGRESSION gate and
+// the runner-side unidentified-test check compare against.
+const noP2PGates = "off: --no-p2p skips the merge-base run, so neither REGRESSION nor the runner-side unidentified-test check is made (a changed assertion no test owns still ends the run as UNSUPPORTED)"
 
 func run(ctx context.Context, o *options) (*report, error) {
 	start := time.Now()
@@ -544,12 +532,11 @@ func run(ctx context.Context, o *options) (*report, error) {
 	// A changed assertion no named test owns is known from the diff alone, so
 	// say so before any test runs: the run could only end UNSUPPORTED later (or
 	// HEAD_FAILS, which hides the reason the change cannot be vouched for).
-	// --no-p2p asks for the run without the unidentified-test gate, so it keeps
-	// the run (and its review-only passes) going.
-	if len(r.staticUnidentified) > 0 && r.hasNonExempt() && !o.noP2P {
+	// It needs no merge-base run, so --no-p2p does not change it.
+	if static := r.unidentFrom(originDiff); len(static) > 0 && r.hasNonExempt() {
 		var why []string
-		for _, s := range r.staticUnidentified {
-			why = append(why, s.String())
+		for _, u := range static {
+			why = append(why, u.String())
 		}
 		more := ""
 		if len(why) > 3 {
@@ -557,7 +544,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 			why = why[:3]
 		}
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "unidentified_tests", Result: "no test was run: the diff changes assertions oxred cannot attribute to a named test"})
-		return r.finishAs(classToolUnsupported, "UNSUPPORTED", reasonf("the change adds tests oxred cannot address (%d unidentified): %s%s; no test was run", len(r.staticUnidentified), strings.Join(why, "; "), more), ""), nil
+		return r.finishAs(classToolUnsupported, "UNSUPPORTED", reasonf("the change adds tests oxred cannot address (%d unidentified): %s%s; no test was run", len(static), strings.Join(why, "; "), more), ""), nil
 	}
 	rep.stage = stageExecute
 	if err := r.execute(ctx, t); err != nil {
@@ -717,6 +704,7 @@ func (r *runner) finishAs(class, verdict string, note reasonText, detail string)
 	}
 	r.rep.ReasonClass = class
 	r.rep.ExitCode = exitCodes[verdict]
+	r.deriveUnidentified()
 	sort.Slice(r.rep.Findings, func(i, j int) bool {
 		a, b := r.rep.Findings[i], r.rep.Findings[j]
 		if a.Detector != b.Detector {
