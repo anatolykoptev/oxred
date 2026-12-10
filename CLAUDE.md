@@ -1,6 +1,6 @@
 # oxred: notes for agents
 
-Single-package Go command. The module targets Go 1.27.4 and the only external module dependency is `golang.org/x/tools`.
+Single-package Go command. The module targets Go 1.27.4; the external module dependencies are `golang.org/x/tools` (the line mutant operators), `github.com/BurntSushi/toml` (the `.oxred/policy.toml` config) and `github.com/bmatcuk/doublestar/v4` (the policy globs).
 
 Useful commands:
 

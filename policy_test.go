@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+// Policy-stage tests on throwaway fixtures. Every rule kind has a fixture
+// that goes RED by assertion when its check is reverted (the failing case
+// asserts the failure), plus the cross-cutting rules: the config comes from
+// the base commit (a head-only config is ignored, a head relaxation does not
+// count), the exempt marker skips its rule, and no config changes nothing in
+// the output. The fixtures carry no test files, so the run ends at the
+// NO_TESTS early return without executing a runner; the two verdict tests
+// use real RED/NOT_RED fixtures.
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+const pairedPolicy = `[[rules]]
+id = "sw-bump"
+kind = "paired"
+when = "web/**"
+then = "sw.js"
+then_line = "CACHE_VERSION"
+exempt = "[no-sw-bump]"
+`
+
+// policyRuleOf returns the one policy result of a run, failing the test
+// otherwise.
+func policyRuleOf(t *testing.T, r *report, id string) policyResult {
+	t.Helper()
+	for _, p := range r.Policy {
+		if p.ID == id {
+			return p
+		}
+	}
+	t.Fatalf("no policy result %q in %+v", id, r.Policy)
+	return policyResult{}
+}
+
+func TestPolicyPairedRule(t *testing.T) {
+	// Violation: a web file changes, sw.js does not. Reverting the paired
+	// check (always ok) fails this fixture by assertion.
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n",
+	}, map[string]string{
+		"web/app.js": "console.log(2)\n",
+	})
+	r := f.run()
+	if r.PolicyOK == nil || *r.PolicyOK {
+		t.Errorf("policy_ok %v, want false", r.PolicyOK)
+	}
+	p := policyRuleOf(t, r, "sw-bump")
+	if p.OK {
+		t.Errorf("paired rule passed although sw.js did not change: %+v", p)
+	}
+	if !contains(p.Files, "web/app.js") {
+		t.Errorf("files %v, want web/app.js", p.Files)
+	}
+	if p.ExemptHint != "[no-sw-bump]" {
+		t.Errorf("exempt_hint %q, want [no-sw-bump]", p.ExemptHint)
+	}
+	if r.Verdict != "NO_TESTS" {
+		t.Errorf("verdict %s, want NO_TESTS", r.Verdict)
+	}
+
+	// then_line: sw.js changes but adds no line matching the regex.
+	f2 := newFixture(t, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n// tail\n",
+	}, map[string]string{
+		"web/app.js": "console.log(2)\n",
+		"sw.js":      "const CACHE_VERSION = 1\n// edited tail\n",
+	})
+	p2 := policyRuleOf(t, f2.run(), "sw-bump")
+	if p2.OK || !strings.Contains(p2.Message, "CACHE_VERSION") {
+		t.Errorf("then_line not enforced: %+v", p2)
+	}
+
+	// Passing: sw.js changes with an added CACHE_VERSION line.
+	f3 := newFixture(t, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n",
+	}, map[string]string{
+		"web/app.js": "console.log(2)\n",
+		"sw.js":      "const CACHE_VERSION = 2\n",
+	})
+	r3 := f3.run()
+	if r3.PolicyOK == nil || !*r3.PolicyOK {
+		t.Errorf("policy_ok %v, want true", r3.PolicyOK)
+	}
+	if p3 := policyRuleOf(t, r3, "sw-bump"); !p3.OK {
+		t.Errorf("paired rule failed although sw.js bumped CACHE_VERSION: %+v", p3)
+	}
+}
+
+func TestPolicyTitleRule(t *testing.T) {
+	cfg := "[[rules]]\nid = \"title-marker\"\nkind = \"title\"\npattern = \"^feat.*: .+\"\n"
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": cfg,
+		"a.txt":              "x\n",
+	}, map[string]string{"a.txt": "y\n"})
+
+	// Mismatching title fails; reverting the title check fails this by
+	// assertion.
+	r := runFixturePR(t, f, "chore: plain title")
+	p := policyRuleOf(t, r, "title-marker")
+	if p.OK || !strings.Contains(p.Message, "does not match") {
+		t.Errorf("title rule passed on a mismatching title: %+v", p)
+	}
+	// Matching title passes.
+	if p := policyRuleOf(t, runFixturePR(t, f, "feat: something"), "title-marker"); !p.OK {
+		t.Errorf("title rule failed on a matching title: %+v", p)
+	}
+	// No title at all (--base/--head): skipped, not failed.
+	p = policyRuleOf(t, f.run(), "title-marker")
+	if !p.OK || !strings.Contains(p.Message, "skipped") {
+		t.Errorf("title rule without a title: %+v, want a skip", p)
+	}
+
+	// with when: the rule applies only when the globs changed.
+	fw := newFixture(t, map[string]string{
+		".oxred/policy.toml": "[[rules]]\nid = \"web-title\"\nkind = \"title\"\nwhen = \"web/**\"\npattern = \"^feat\"\n",
+		"a.txt":              "x\n",
+	}, map[string]string{"a.txt": "y\n"})
+	p = policyRuleOf(t, runFixturePR(t, fw, "chore: plain"), "web-title")
+	if !p.OK || !strings.Contains(p.Message, "does not apply") {
+		t.Errorf("title rule with an unmatched when: %+v, want a skip", p)
+	}
+}
+
+func TestPolicyExemptMarker(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n",
+	}, map[string]string{
+		"web/app.js": "console.log(2)\n",
+	})
+	// The violation with the marker in the title: the rule is skipped.
+	r := runFixturePR(t, f, "fix: web change [no-sw-bump]")
+	p := policyRuleOf(t, r, "sw-bump")
+	if !p.OK || !strings.Contains(p.Message, "exempted") {
+		t.Errorf("exempt marker did not skip the rule: %+v", p)
+	}
+	if r.PolicyOK == nil || !*r.PolicyOK {
+		t.Errorf("policy_ok %v, want true", r.PolicyOK)
+	}
+	// The same run without the marker still fails (see TestPolicyPairedRule).
+	if p := policyRuleOf(t, runFixturePR(t, f, "fix: web change"), "sw-bump"); p.OK {
+		t.Errorf("rule passed without the marker: %+v", p)
+	}
+}
+
+func TestPolicyNewFileRule(t *testing.T) {
+	cfg := `[[rules]]
+id = "docs-index"
+kind = "new_file"
+when = "docs/**"
+then = "docs/INDEX.md"
+front_matter = ["title", "updated"]
+`
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": cfg,
+		"docs/INDEX.md":      "# Index\n",
+	}, map[string]string{
+		"docs/plan.md": "# Plan\n\nno front matter here\n",
+	})
+	// Added doc without the INDEX change and without front matter: fails.
+	p := policyRuleOf(t, f.run(), "docs-index")
+	if p.OK {
+		t.Errorf("new_file rule passed: %+v", p)
+	}
+	if !contains(p.Files, "docs/plan.md") {
+		t.Errorf("files %v, want docs/plan.md", p.Files)
+	}
+	if !strings.Contains(p.Message, "title") || !strings.Contains(p.Message, "updated") {
+		t.Errorf("message lacks the missing keys: %q", p.Message)
+	}
+
+	// Passing: INDEX.md changes and the new file carries both keys.
+	f2 := newFixture(t, map[string]string{
+		".oxred/policy.toml": cfg,
+		"docs/INDEX.md":      "# Index\n",
+	}, map[string]string{
+		"docs/INDEX.md": "# Index\n- plan\n",
+		"docs/plan.md":  "---\ntitle: Plan\nupdated: 2026-12-09\n---\n\n# Plan\n",
+	})
+	if p := policyRuleOf(t, f2.run(), "docs-index"); !p.OK {
+		t.Errorf("new_file rule failed on a compliant change: %+v", p)
+	}
+}
+
+// fxFile is one file of the mode fixtures: content plus the mode it is
+// committed with.
+type fxFile struct {
+	content string
+	mode    os.FileMode
+}
+
+// newModeFixture is newFixture with per-file modes (git records the
+// executable bit from them).
+func newModeFixture(t *testing.T, base, head map[string]fxFile) *fixture {
+	t.Helper()
+	dir := t.TempDir()
+	gitT(t, dir, "init", "-q", "-b", "main")
+	write := func(files map[string]fxFile) {
+		for p, c := range files {
+			full := filepath.Join(dir, p)
+			os.MkdirAll(filepath.Dir(full), 0o755)
+			if err := os.WriteFile(full, []byte(c.content), c.mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(full, c.mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		gitT(t, dir, "add", "-A")
+		gitT(t, dir, "commit", "-q", "-m", "c", "--allow-empty")
+	}
+	write(base)
+	b := gitT(t, dir, "rev-parse", "HEAD")
+	write(head)
+	return &fixture{t: t, dir: dir, base: b}
+}
+
+func TestPolicyModeRule(t *testing.T) {
+	cfg := "[[rules]]\nid = \"keep-exec\"\nkind = \"mode\"\nwhen = \"scripts/**\"\n"
+	base := map[string]fxFile{
+		".oxred/policy.toml": {content: cfg, mode: 0o644},
+		"scripts/deploy.sh":  {content: "#!/bin/sh\necho v1\n", mode: 0o755},
+	}
+	// Losing the executable bit fails; reverting the mode check fails this
+	// fixture by assertion.
+	f := newModeFixture(t, base, map[string]fxFile{
+		"scripts/deploy.sh": {content: "#!/bin/sh\necho v2\n", mode: 0o644},
+	})
+	p := policyRuleOf(t, f.run(), "keep-exec")
+	if p.OK {
+		t.Errorf("mode rule passed although the exec bit was lost: %+v", p)
+	}
+	if !contains(p.Files, "scripts/deploy.sh") {
+		t.Errorf("files %v, want scripts/deploy.sh", p.Files)
+	}
+
+	// Content change with the mode kept passes.
+	f2 := newModeFixture(t, base, map[string]fxFile{
+		"scripts/deploy.sh": {content: "#!/bin/sh\necho v2\n", mode: 0o755},
+	})
+	if p := policyRuleOf(t, f2.run(), "keep-exec"); !p.OK {
+		t.Errorf("mode rule failed on a kept exec bit: %+v", p)
+	}
+
+	// The when globs scope the rule: an exec bit lost outside scripts/ does
+	// not trip it.
+	f3 := newModeFixture(t, map[string]fxFile{
+		".oxred/policy.toml": {content: cfg, mode: 0o644},
+		"scripts/deploy.sh":  {content: "#!/bin/sh\necho v1\n", mode: 0o755},
+		"tools/run.sh":       {content: "#!/bin/sh\necho v1\n", mode: 0o755},
+	}, map[string]fxFile{
+		"tools/run.sh": {content: "#!/bin/sh\necho v2\n", mode: 0o644},
+	})
+	if p := policyRuleOf(t, f3.run(), "keep-exec"); !p.OK {
+		t.Errorf("mode rule tripped outside the when globs: %+v", p)
+	}
+}
+
+// The config is read from the base commit, never the head: a head-only config
+// is ignored, and a head that relaxes or deletes the base's config does not
+// count.
+func TestPolicyConfigFromBaseNotHead(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n",
+	}, map[string]string{
+		// The head deletes the policy file: the base's rules still apply.
+		".oxred/policy.toml": "\x00",
+		"web/app.js":         "console.log(2)\n",
+	})
+	if p := policyRuleOf(t, f.run(), "sw-bump"); p.OK {
+		t.Errorf("a head-deleted policy file skipped the rule: %+v", p)
+	}
+
+	// A config that exists only at the head: the stage is skipped, and
+	// nothing in the output changes.
+	f2 := newFixture(t, map[string]string{
+		"web/app.js": "console.log(1)\n",
+	}, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"web/app.js":         "console.log(2)\n",
+	})
+	r2 := f2.run()
+	if r2.Policy != nil || r2.PolicyOK != nil {
+		t.Errorf("a head-only config changed the output: policy %+v policy_ok %v", r2.Policy, r2.PolicyOK)
+	}
+}
+
+// No config at the base: the stage is skipped and the output is exactly what
+// a run without the feature gives.
+func TestPolicyNoConfigChangesNothing(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"a.txt": "x\n",
+	}, map[string]string{
+		"a.txt": "y\n",
+	})
+	r := f.run()
+	if r.Policy != nil || r.PolicyOK != nil {
+		t.Errorf("no config but policy output: %+v %v", r.Policy, r.PolicyOK)
+	}
+	if r.Verdict != "NO_TESTS" || r.ExitCode != exitCodes["NO_TESTS"] {
+		t.Errorf("verdict %s exit %d, want NO_TESTS %d", r.Verdict, r.ExitCode, exitCodes["NO_TESTS"])
+	}
+	// A config file with no rules behaves like no file.
+	f2 := newFixture(t, map[string]string{
+		".oxred/policy.toml": "# nothing declared\n",
+		"a.txt":              "x\n",
+	}, map[string]string{"a.txt": "y\n"})
+	r2 := f2.run()
+	if r2.Policy != nil || r2.PolicyOK != nil {
+		t.Errorf("an empty ruleset changed the output: %+v %v", r2.Policy, r2.PolicyOK)
+	}
+}
+
+// A failed rule turns a RED run into POLICY_FAIL (exit 22); a passing rule
+// leaves the RED verdict and exit 0 alone.
+func TestPolicyFailVerdict(t *testing.T) {
+	base := map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"go.mod":             goMod,
+		"m.go":               "package fx\n\nfunc Abs(x int) int { return x }\n",
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n",
+	}
+	head := map[string]string{
+		"m.go":       "package fx\n\nfunc Abs(x int) int {\n\tif x < 0 {\n\t\treturn -x\n\t}\n\treturn x\n}\n",
+		"m_test.go":  "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n",
+		"web/app.js": "console.log(2)\n",
+	}
+	f := newFixture(t, base, head)
+	r := f.run()
+	if r.Verdict != "POLICY_FAIL" || r.ExitCode != 22 {
+		t.Errorf("verdict %s exit %d, want POLICY_FAIL 22 (%s)", r.Verdict, r.ExitCode, r.Reason)
+	}
+	if r.PolicyOK == nil || *r.PolicyOK {
+		t.Errorf("policy_ok %v, want false", r.PolicyOK)
+	}
+	if !strings.Contains(r.Reason, "sw-bump") {
+		t.Errorf("reason lacks the failed rule id: %q", r.Reason)
+	}
+
+	// The same change with the paired part satisfied stays RED.
+	f2 := newFixture(t, base, map[string]string{
+		"m.go":       head["m.go"],
+		"m_test.go":  head["m_test.go"],
+		"web/app.js": head["web/app.js"],
+		"sw.js":      "const CACHE_VERSION = 2\n",
+	})
+	r2 := f2.run()
+	if r2.Verdict != "RED" || r2.ExitCode != 0 {
+		t.Errorf("verdict %s exit %d, want RED 0 (%s)", r2.Verdict, r2.ExitCode, r2.Reason)
+	}
+	if r2.PolicyOK == nil || !*r2.PolicyOK {
+		t.Errorf("policy_ok %v, want true", r2.PolicyOK)
+	}
+}
+
+// POLICY_FAIL must not hide a worse test verdict: a NOT_RED run keeps its
+// verdict and exit code and carries policy_ok: false.
+func TestPolicyKeepsOtherVerdict(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"go.mod":             goMod,
+		"m.go":               "package fx\n\nfunc Handle(s string) string { return s }\n",
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n",
+	}, map[string]string{
+		"m.go":       "package fx\n\nimport \"strings\"\n\nfunc clean(s string) string { return strings.TrimSpace(s) }\n\nfunc Handle(s string) string { return clean(s) }\n",
+		"m_test.go":  "package fx\n\nimport \"testing\"\n\nfunc TestClean(t *testing.T) {\n\tif clean(\" a \") != \"a\" {\n\t\tt.Fatal(\"clean\")\n\t}\n}\n",
+		"web/app.js": "console.log(2)\n",
+	})
+	r := f.run()
+	if r.Verdict != "NOT_RED" || r.ExitCode != exitCodes["NOT_RED"] {
+		t.Errorf("verdict %s exit %d, want NOT_RED %d (%s)", r.Verdict, r.ExitCode, exitCodes["NOT_RED"], r.Reason)
+	}
+	if r.PolicyOK == nil || *r.PolicyOK {
+		t.Errorf("policy_ok %v, want false", r.PolicyOK)
+	}
+}
+
+// A config that cannot be parsed is a run error, not a silent skip.
+func TestPolicyBadConfigIsError(t *testing.T) {
+	for name, cfg := range map[string]string{
+		"unknown kind": "[[rules]]\nid = \"x\"\nkind = \"bogus\"\n",
+		"missing id":   "[[rules]]\nkind = \"mode\"\n",
+		"bad regex":    "[[rules]]\nid = \"x\"\nkind = \"title\"\npattern = \"([\"\n",
+		"bad toml":     "[[rules\nid = \"x\"\n",
+	} {
+		f := newFixture(t, map[string]string{".oxred/policy.toml": cfg, "a.txt": "x\n"}, map[string]string{"a.txt": "y\n"})
+		r := f.run()
+		if r.Verdict != "ERROR" || r.ExitCode != exitCodes["ERROR"] {
+			t.Errorf("%s: verdict %s exit %d, want ERROR %d", name, r.Verdict, r.ExitCode, exitCodes["ERROR"])
+		}
+		if !strings.Contains(r.Error, policyConfigPath) {
+			t.Errorf("%s: error %q does not name %s", name, r.Error, policyConfigPath)
+		}
+	}
+}
+
+// The history records the failed-rule count and `oxred stats` sums it, so
+// policy failures are countable even on a kept verdict.
+func TestPolicyHistoryAndStats(t *testing.T) {
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n",
+	}, map[string]string{
+		"web/app.js": "console.log(2)\n",
+	})
+	f.run("--history", h)
+	recs, bad, err := readHistory(h)
+	if err != nil || bad != 0 || len(recs) != 1 {
+		t.Fatalf("records=%d bad=%d err=%v", len(recs), bad, err)
+	}
+	if recs[0].PolicyFailures != 1 {
+		t.Errorf("policy_failures %d, want 1 (%+v)", recs[0].PolicyFailures, recs[0])
+	}
+	s := computeStats(recs, time.Time{}, "", "")
+	if s.PolicyFailures != 1 {
+		t.Errorf("stats policy_failures %d, want 1", s.PolicyFailures)
+	}
+}
+
+func TestPolicyConfigParse(t *testing.T) {
+	// A bare string and an array both parse; the compiled forms are ready.
+	cfg, err := parsePolicyConfig([]byte(pairedPolicy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Rules) != 1 || len(cfg.Rules[0].When) != 1 || cfg.Rules[0].When[0] != "web/**" {
+		t.Errorf("string globs: %+v", cfg.Rules)
+	}
+	if cfg.Rules[0].thenLineRe == nil {
+		t.Error("then_line not compiled")
+	}
+	cfg, err = parsePolicyConfig([]byte("[[rules]]\nid = \"x\"\nkind = \"paired\"\nwhen = [\"a/**\", \"b\"]\nthen = [\"c\"]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Rules[0].When) != 2 || cfg.Rules[0].When[1] != "b" {
+		t.Errorf("array globs: %+v", cfg.Rules[0].When)
+	}
+	for name, src := range map[string]string{
+		"no id":                               "[[rules]]\nkind = \"mode\"\n",
+		"duplicate":                           "[[rules]]\nid = \"x\"\nkind = \"mode\"\n[[rules]]\nid = \"x\"\nkind = \"mode\"\n",
+		"paired w/out then":                   "[[rules]]\nid = \"x\"\nkind = \"paired\"\nwhen = \"a\"\n",
+		"title w/out pattern":                 "[[rules]]\nid = \"x\"\nkind = \"title\"\n",
+		"new_file w/out then or front_matter": "[[rules]]\nid = \"x\"\nkind = \"new_file\"\nwhen = \"a\"\n",
+		"unknown kind":                        "[[rules]]\nid = \"x\"\nkind = \"lint\"\n",
+		"bad glob":                            "[[rules]]\nid = \"x\"\nkind = \"mode\"\nwhen = \"a[\"\n",
+	} {
+		if _, err := parsePolicyConfig([]byte(src)); err == nil {
+			t.Errorf("%s: parsed, want an error", name)
+		}
+	}
+}
+
+// runFixturePR runs the fixture through --pr with a gh stub that answers
+// with the fixture's base and head commits and the given title.
+func runFixturePR(t *testing.T, f *fixture, title string) *report {
+	t.Helper()
+	ghDir := t.TempDir()
+	titleJSON, err := json.Marshal(title)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\n" +
+		"base=$(git rev-parse HEAD~1)\n" +
+		"head=$(git rev-parse HEAD)\n" +
+		fmt.Sprintf("printf '{\"baseRefOid\":\"%%s\",\"headRefOid\":\"%%s\",\"url\":\"https://github.com/o/r/pull/1\",\"title\":%s}\\n' \"$base\" \"$head\"\n", titleJSON)
+	if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", ghDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	out := filepath.Join(t.TempDir(), "r.json")
+	args := []string{"--repo", f.dir, "--pr", "1", "--json", out, "--timeout", "3m"}
+	var stderr bytes.Buffer
+	code := realMain(args, &bytes.Buffer{}, &stderr)
+	b, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("no JSON (exit %d): %s", code, stderr.String())
+	}
+	var r report
+	if err := json.Unmarshal(b, &r); err != nil {
+		t.Fatal(err)
+	}
+	if r.ExitCode != code {
+		t.Fatalf("exit %d but JSON says %d", code, r.ExitCode)
+	}
+	return &r
+}

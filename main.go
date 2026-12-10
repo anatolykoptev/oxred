@@ -375,5 +375,19 @@ func writeHuman(out io.Writer, r *report) {
 		}
 		fmt.Fprintf(w, "  finding %s %s: %s\n", f.Detector, loc, f.Text)
 	}
+	// One line per failed policy rule, naming the files and the exempt marker.
+	for _, p := range r.Policy {
+		if p.OK {
+			continue
+		}
+		line := fmt.Sprintf("  policy %s (%s) failed: %s", p.ID, p.Kind, p.Message)
+		if len(p.Files) > 0 {
+			line += "; files: " + strings.Join(p.Files, ", ")
+		}
+		if p.ExemptHint != "" {
+			line += "; exempt: add " + p.ExemptHint + " to the PR title"
+		}
+		fmt.Fprintln(w, line)
+	}
 	_, _ = io.WriteString(out, terminalSafe(buf.String()))
 }

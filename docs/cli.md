@@ -52,6 +52,49 @@ git fetch origin <baseRefOid> <headRefOid>         # oxred also fetches a missin
 git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
 ```
 
+## Policy rules (`.oxred/policy.toml`)
+
+A repository can declare mechanical paired-change rules that oxred checks as a stage of its own, so repo-policy misses surface before the LLM reviewers see the PR. The rules live in `.oxred/policy.toml`, and oxred reads them from the PR's **base** commit (`git show <base>:.oxred/policy.toml`), never the head, so a PR cannot relax its own rules. No file at base means the stage is skipped and nothing in the output changes; a file that declares no rules behaves the same. A file that does not parse — or a rule with a missing or duplicate `id`, an unknown `kind`, or a bad glob or regex — fails the run as `ERROR` (exit 3) before any test runs: a broken policy must not pass silently.
+
+```toml
+# .oxred/policy.toml
+[[rules]]
+id = "sw-bump"               # required, unique across the file
+kind = "paired"              # paired | title | new_file | mode
+when = "web/**"              # trigger globs: a string or an array of doublestar
+                             # globs over repo-relative paths (** works); empty
+                             # means every changed path
+then = "sw.js"               # some changed path must match this glob too
+then_line = "CACHE_VERSION"  # optional: that path's diff must also ADD a line
+                             # matching this regex (a cache version bump)
+exempt = "[no-sw-bump]"      # optional literal marker; present in the PR title,
+                             # it skips this rule
+
+[[rules]]
+id = "title-marker"
+kind = "title"               # the PR title must match pattern
+when = "src/**"              # optional: the rule applies only when these globs changed
+pattern = "^feat(.+)?: .+"   # regex the title must match
+
+[[rules]]
+id = "docs-front-matter"
+kind = "new_file"            # an ADDED file matching when ...
+when = "docs/**"
+then = "docs/INDEX.md"       # ... requires this file to change too
+front_matter = ["title", "updated"]  # optional: ... and the added file must carry
+                                     # these keys in its leading --- YAML block
+
+[[rules]]
+id = "keep-exec"
+kind = "mode"                # a changed file matching when (empty: every changed
+                             # file) must not lose its executable bit
+when = "scripts/**"          # (100755 → 100644 in git diff --summary fails)
+```
+
+The stage checks the same merge-base..head diff as the tests, and its verdict is folded in after the test verdicts, so a policy failure never replaces a failing test verdict. Its results are the `policy` section of the JSON — one entry per rule: `id`, `kind`, `ok`, `files`, `message`, `exempt_hint` — plus `policy_ok`. A failed rule turns a `RED` run into `POLICY_FAIL` (exit 22); any other verdict is kept (it is already nonzero and flagging) and carries `policy_ok: false`. The history counts the failed rules (`policy_failures`), which `oxred stats` sums. The text report prints one line per failed rule, naming the files and the exempt marker.
+
+Title rules and exempt markers need the PR title, which oxred knows only in `--pr` mode: a `--base`/`--head` run (including `recheck` re-runs, which pin base and head themselves) skips title rules — reported `ok` with a message — and never applies exempt markers.
+
 ## `oxred stats`
 
 ```

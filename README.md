@@ -5,6 +5,7 @@
 oxred checks whether the tests added or changed by a pull request really guard that pull request's production change.
 It runs those tests at the PR head, then reruns them against a throwaway copy in which the production change is reverted to the merge-base: a guarding test must pass at head and fail on the reverted code by a real test failure (an assertion, panic, or wrong value), not by a build, import, or collection error.
 For Go (`go test -json`), TypeScript/JavaScript (Vitest JSON reporter), and Python (pytest JUnit XML), it also checks pre-existing tests for regressions, can run held-out tests, and reports diff-level test-cheating patterns, the changed production lines no test executes and the changed lines no test notices beside a machine-readable verdict.
+A repository can also declare mechanical paired-change rules in `.oxred/policy.toml` at the base commit — a change under `web/` must bump the `sw.js` cache version, a new plan doc must carry front matter and an index entry, and so on — and oxred checks them as a stage of its own, so mechanical misses surface before the LLM reviewers see the PR. The config is read from the base commit, never the head, so a PR cannot relax its own rules; no file at base means the stage is skipped and nothing changes. A violated rule turns an otherwise `RED` run into `POLICY_FAIL` (exit 22); any other verdict is kept and the report carries `policy_ok: false` with the failed rules. See the [CLI reference](docs/cli.md#policy-rules-oxredpolicytoml) for the config format.
 
 ## Why it exists
 

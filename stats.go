@@ -35,22 +35,26 @@ func flagsProblem(verdict string) bool {
 }
 
 type statsOut struct {
-	History      string                  `json:"history"`
-	Since        string                  `json:"since,omitempty"`
-	Repo         string                  `json:"repo,omitempty"`
-	Agent        string                  `json:"agent,omitempty"`
-	SkippedLines int                     `json:"skipped_lines,omitempty"`
-	Runs         int                     `json:"runs"`
-	Flagged      int                     `json:"flagged_runs"`
-	FlaggedPct   float64                 `json:"flagged_pct"`
-	ByVerdict    map[string]int          `json:"by_verdict"`
-	ByRepo       map[string]repoStat     `json:"by_repo"`
-	ByWeek       map[string]repoStat     `json:"by_week"`
-	Trend        []weekStat              `json:"trend"` // the last trendWeeks weeks of by_week, oldest first
-	PRs          prStats                 `json:"prs"`
-	Outcomes     outcomeStats            `json:"outcomes"`
-	Attempts     attemptStats            `json:"attempts"`
-	ByAgent      map[string]attemptStats `json:"by_agent"`
+	History      string  `json:"history"`
+	Since        string  `json:"since,omitempty"`
+	Repo         string  `json:"repo,omitempty"`
+	Agent        string  `json:"agent,omitempty"`
+	SkippedLines int     `json:"skipped_lines,omitempty"`
+	Runs         int     `json:"runs"`
+	Flagged      int     `json:"flagged_runs"`
+	FlaggedPct   float64 `json:"flagged_pct"`
+	// PolicyFailures sums the history records' policy_failures counts: the
+	// .oxred/policy.toml rules that failed across the filtered runs, on any
+	// verdict. Absent when none failed.
+	PolicyFailures int                     `json:"policy_failures,omitempty"`
+	ByVerdict      map[string]int          `json:"by_verdict"`
+	ByRepo         map[string]repoStat     `json:"by_repo"`
+	ByWeek         map[string]repoStat     `json:"by_week"`
+	Trend          []weekStat              `json:"trend"` // the last trendWeeks weeks of by_week, oldest first
+	PRs            prStats                 `json:"prs"`
+	Outcomes       outcomeStats            `json:"outcomes"`
+	Attempts       attemptStats            `json:"attempts"`
+	ByAgent        map[string]attemptStats `json:"by_agent"`
 }
 
 type repoStat struct {
@@ -87,6 +91,7 @@ func computeStatsOpts(recs []histRecord, o statsOpts) statsOut {
 		}
 		s.Runs++
 		s.ByVerdict[r.Verdict]++
+		s.PolicyFailures += r.PolicyFailures
 		wk := isoWeek(r.at)
 		rs, ws := s.ByRepo[r.Repo], s.ByWeek[wk]
 		rs.Runs++
@@ -112,6 +117,9 @@ func writeStats(w io.Writer, s statsOut) {
 		fmt.Fprintf(w, "skipped %d unreadable lines\n", s.SkippedLines)
 	}
 	fmt.Fprintf(w, "runs: %d   flagged a problem: %d (%.1f%%)\n", s.Runs, s.Flagged, s.FlaggedPct)
+	if s.PolicyFailures > 0 {
+		fmt.Fprintf(w, "policy failures: %d (.oxred/policy.toml rules that failed)\n", s.PolicyFailures)
+	}
 	fmt.Fprintf(w, "PRs: %d seen, %d with several runs, %d flagged at least once, %d went from flagged to RED in a later run\n",
 		s.PRs.Distinct, s.PRs.Rerun, s.PRs.EverFlagged, s.PRs.FlaggedThenRed)
 	writeTrend(w, s.Trend)

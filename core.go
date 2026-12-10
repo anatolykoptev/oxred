@@ -39,6 +39,10 @@ type options struct {
 	// prRepo is the owner/name gh resolved a --pr against (which may be an
 	// upstream, not the checkout's origin); the history records the PR under it.
 	prRepo string
+	// prTitle is the PR's title, resolved with --pr (gh) and empty for
+	// --base/--head runs: the policy stage's title rules and exempt markers
+	// need it.
+	prTitle string
 }
 
 type runCtx struct {
@@ -242,17 +246,22 @@ type report struct {
 	LineMutants *lineMutantReport `json:"line_mutants,omitempty"`
 	Coverage    *coverageReport   `json:"coverage,omitempty"`
 	Uncovered   []uncoveredFile   `json:"uncovered,omitempty"`
-	Findings    []finding         `json:"findings"`
-	Holdout     *holdoutReport    `json:"holdout,omitempty"`
-	Exempt      []string          `json:"exempt,omitempty"`
-	Commands    []string          `json:"commands"`
-	Runs        []runSummary      `json:"runs"`
-	DurationS   float64           `json:"duration_s"`
-	Error       string            `json:"error,omitempty"`
-	Sandbox     string            `json:"sandbox"`
-	Gates       string            `json:"gates"` // "on", or "off: ..." under --no-p2p
-	Setup       []string          `json:"setup,omitempty"`
-	RunDir      string            `json:"run_dir,omitempty"`
+	// Policy is the .oxred/policy.toml stage's per-rule results; PolicyOK the
+	// stage's overall outcome. Both are omitted when the base commit carries
+	// no policy file (the stage is skipped).
+	Policy    []policyResult `json:"policy,omitempty"`
+	PolicyOK  *bool          `json:"policy_ok,omitempty"`
+	Findings  []finding      `json:"findings"`
+	Holdout   *holdoutReport `json:"holdout,omitempty"`
+	Exempt    []string       `json:"exempt,omitempty"`
+	Commands  []string       `json:"commands"`
+	Runs      []runSummary   `json:"runs"`
+	DurationS float64        `json:"duration_s"`
+	Error     string         `json:"error,omitempty"`
+	Sandbox   string         `json:"sandbox"`
+	Gates     string         `json:"gates"` // "on", or "off: ..." under --no-p2p
+	Setup     []string       `json:"setup,omitempty"`
+	RunDir    string         `json:"run_dir,omitempty"`
 }
 
 type runSummary struct {
@@ -305,18 +314,19 @@ func (r *runner) cmd(s string) {
 
 func resolveRefs(ctx context.Context, o *options) (base, head string, err error) {
 	if o.pr > 0 {
-		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefOid,headRefOid,url")
+		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefOid,headRefOid,url,title")
 		cmd.Dir = o.repo
 		cmd.Env = cleanEnv()
 		b, e := cmd.Output()
 		if e != nil {
 			return "", "", fmt.Errorf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e)
 		}
-		var v struct{ BaseRefOid, HeadRefOid, URL string }
+		var v struct{ BaseRefOid, HeadRefOid, URL, Title string }
 		if e := json.Unmarshal(b, &v); e != nil {
 			return "", "", e
 		}
 		o.prRepo = prRepoFromURL(v.URL)
+		o.prTitle = v.Title
 		return v.BaseRefOid, v.HeadRefOid, nil
 	}
 	return o.base, o.head, nil
@@ -377,6 +387,12 @@ func run(ctx context.Context, o *options) (*report, error) {
 		return rep, err
 	}
 	if err := r.classifyFiles(); err != nil {
+		return rep, err
+	}
+	// The policy stage reads .oxred/policy.toml at the base commit and checks
+	// the change against it. It needs no tree, so it runs before the clone;
+	// a config that does not parse fails the run here, before any test runs.
+	if err := r.policyStage(ctx); err != nil {
 		return rep, err
 	}
 	if err := r.loadHoldout(); err != nil {
@@ -481,7 +497,27 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}
-	return r.finish(r.overall()), nil
+	verdict, reason := r.overall()
+	verdict, reason = r.policyVerdict(verdict, reason)
+	return r.finish(verdict, reason), nil
+}
+
+// policyVerdict applies the policy stage to the decided verdict: a failed
+// rule gates a run that would otherwise pass, so POLICY_FAIL replaces RED and
+// nothing else. Every other verdict is already nonzero and flagging, so it is
+// kept (POLICY_FAIL would hide it) and the policy section plus policy_ok:
+// false carry the failure.
+func (r *runner) policyVerdict(verdict, reason string) (string, string) {
+	if verdict != vRed || r.policyFailures() == 0 {
+		return verdict, reason
+	}
+	var ids []string
+	for _, p := range r.rep.Policy {
+		if !p.OK {
+			ids = append(ids, p.ID)
+		}
+	}
+	return "POLICY_FAIL", fmt.Sprintf("%d of %d rule(s) in %s failed: %s", len(ids), len(r.rep.Policy), policyConfigPath, strings.Join(ids, ", "))
 }
 
 func (r *runner) classifyFiles() error {
@@ -594,5 +630,5 @@ func (r *runner) finish(verdict, reason string) *report {
 var exitCodes = map[string]int{
 	"RED": 0, "NOT_RED": 10, "PARTIAL": 11, "BUILD_ONLY": 12, "HEAD_FAILS": 13,
 	"NO_TESTS": 14, "UNSUPPORTED": 15, "HOLDOUT_FAILS": 16, "REGRESSION": 17, "FLAGGED": 18,
-	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "GH_UNAVAILABLE": 21, "USAGE": 2, "ERROR": 3,
+	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "GH_UNAVAILABLE": 21, "POLICY_FAIL": 22, "USAGE": 2, "ERROR": 3,
 }
