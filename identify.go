@@ -252,7 +252,7 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 			}
 		}
 		for _, s := range ps.Spans {
-			if no >= s[0] && no <= s[1] {
+			if no >= s.Start && no <= s.End {
 				return true
 			}
 		}
@@ -273,15 +273,11 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 		return raw
 	}
 	report := func(no int, l string, shape string) {
-		k := fmt.Sprintf("%s::line %d", path, no)
-		r.unidentified = append(r.unidentified, k)
 		what := "outside every test the parse found (a TestCase method, an it.each body or other code no named test owns)"
 		if shape != "" {
 			what = "inside " + shape
 		}
-		r.staticUnidentified = append(r.staticUnidentified, staticFinding{File: path, Line: no, Shape: what})
-		r.rep.Findings = append(r.rep.Findings, finding{Detector: "unidentified_test", File: path, Line: no, Text: strings.TrimSpace(l),
-			Note: "an assertion changed " + what + ": a test oxred cannot address"})
+		r.addUnidentified(unidentifiedTest{Origin: originDiff, File: path, Line: no, Text: strings.TrimSpace(l), Shape: what})
 	}
 	for _, h := range hs {
 		for i, l := range h.New {

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// oxred: list vitest tests in one spec file with their line extents,
+// oxred: list vitest tests in one spec file with their extents,
 // using the repo's own `typescript` package. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT
-// Prints {"tests":[{name,start,end,body,refs}],"helpers":{name:text},"spans":{name:[start,end]},"code":text}
-// (spans: each helper's 1-based line extent in the file as git numbers it)
-// where code is the file's text with every comment replaced by spaces (newlines
-// kept), or null when the comments could not be located.
+// Prints {"tests":[{name,start,end,refs}],"helpers":{name:[start,end]},"comments":[[start,end]]|null}
+// Every position is a UTF-8 byte offset into the file's exact bytes (end exclusive).
+// No line number leaves this script: TypeScript counts U+2028 and U+2029 as line
+// breaks and git does not, so the caller turns offsets into rows, once.
 'use strict'
 const fs = require('fs')
 const path = require('path')
@@ -31,10 +31,31 @@ if (typeof ts.createSourceFile !== 'function') {
   process.stderr.write('typescript ' + ts.version + ' has no JS compiler API (7.x ships it only as unstable); oxred needs typescript <= 6 resolvable from ' + root + '\n')
   process.exit(3)
 }
-const src = fs.readFileSync(file, 'utf8')
+// Strict decoding keeps the byte offsets below true: a replacement character
+// is three bytes however many the invalid input had. The BOM stays in the text.
+let src
+try {
+  src = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(fs.readFileSync(file))
+} catch (e) {
+  process.stderr.write(file + ' is not valid UTF-8\n')
+  process.exit(3)
+}
+// u8[i]: the byte offset of UTF-16 index i (the length too).
+const u8 = new Uint32Array(src.length + 1)
+for (let i = 0, b = 0; i <= src.length; i++) {
+  u8[i] = b
+  if (i === src.length) break
+  const c = src.charCodeAt(i)
+  if (c < 0x80) b += 1
+  else if (c < 0x800) b += 2
+  else if (c >= 0xd800 && c < 0xdc00 && i + 1 < src.length) {
+    b += 4
+    i++
+    u8[i] = b - 2 // the middle of a pair: never a position, kept monotonic
+  } else b += 3
+}
 const kind = /\.(tsx|jsx)$/.test(file) ? ts.ScriptKind.TSX : ts.ScriptKind.TS
 const sf = ts.createSourceFile(file, src, ts.ScriptTarget.Latest, true, kind)
-const line = (pos) => sf.getLineAndCharacterOfPosition(pos).line + 1
 const TEST = new Set(['it', 'test'])
 const SUITE = new Set(['describe', 'suite'])
 
@@ -72,7 +93,7 @@ function visit(node, stack) {
         const refs = new Set()
         const walk = (x) => { if (ts.isIdentifier(x)) refs.add(x.text); ts.forEachChild(x, walk) }
         walk(node)
-        tests.push({ name, start: line(node.getStart(sf)), end: line(node.getEnd()), body: node.getText(sf), refs: [...refs] })
+        tests.push({ name, start: u8[node.getStart(sf)], end: u8[node.getEnd()], refs: [...refs] })
         return
       }
     }
@@ -80,10 +101,8 @@ function visit(node, stack) {
   ts.forEachChild(node, (c) => visit(c, stack))
 }
 const helpers = {}
-const spans = {}
 const addHelper = (name, st) => {
-  helpers[name] = st.getText(sf)
-  spans[name] = [line(st.getStart(sf)), line(st.getEnd())]
+  helpers[name] = [u8[st.getStart(sf)], u8[st.getEnd()]]
 }
 for (const st of sf.statements) {
   if (ts.isFunctionDeclaration(st) && st.name) addHelper(st.name.text, st)
@@ -139,25 +158,23 @@ function canHaveTrailingTrivia(token) {
   }
   return true
 }
-function maskedCode() {
-  const chars = src.split('')
-  const blank = (pos, end) => {
-    for (let i = pos; i < end; i++) if (chars[i] !== '\n') chars[i] = ' '
-  }
+function commentRanges() {
+  const out = []
+  const add = (pos, end) => out.push([u8[pos], u8[end]])
   const notJsx = sf.languageVariant !== ts.LanguageVariant.JSX
   for (const token of iterateTokens(sf)) {
     if (token.pos === token.end) continue
     if (token.kind !== K.JsxText) {
-      ts.forEachLeadingCommentRange(src, token.pos === 0 ? (ts.getShebang(src) || '').length : token.pos, blank)
+      ts.forEachLeadingCommentRange(src, token.pos === 0 ? (ts.getShebang(src) || '').length : token.pos, add)
     }
-    if (notJsx || canHaveTrailingTrivia(token)) ts.forEachTrailingCommentRange(src, token.end, blank)
+    if (notJsx || canHaveTrailingTrivia(token)) ts.forEachTrailingCommentRange(src, token.end, add)
   }
-  return chars.join('')
+  return out
 }
-let code = null
+let comments = null
 try {
-  code = maskedCode()
+  comments = commentRanges()
 } catch (e) {
-  code = null
+  comments = null
 }
-process.stdout.write(JSON.stringify({ tests, helpers, spans, code }))
+process.stdout.write(JSON.stringify({ tests, helpers, comments }))

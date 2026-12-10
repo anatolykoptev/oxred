@@ -123,8 +123,8 @@ func TestInlineCommentBesideAssertionStillCounts(t *testing.T) {
 // diff alone: the run stops before any test runs, names the shape, and says
 // UNSUPPORTED even though a new test fails at head (which a full run would
 // have reported as HEAD_FAILS).
-// Mutation: delete the staticUnidentified branch in run (core.go) and this
-// fails by assertion (HEAD_FAILS, tests ran).
+// Mutation: delete the early-exit branch in run (core.go) and this fails by
+// assertion (HEAD_FAILS, tests ran).
 func TestStaticUnidentifiedFailsFastNamingTheShape(t *testing.T) {
 	base := "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\tif Abs(2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n"
 	head := strings.Replace(base, "Abs(2) != 2", "Abs(3) != 3", 1)
@@ -215,10 +215,10 @@ func TestPyCommentQuotingAssertionIsNotAnUnidentifiedAssertion(t *testing.T) {
 }
 
 // A Python file with a lone carriage return (a line break to Python, none to
-// git) has no comment-blanked text: its line numbers would not be git's, and a
-// shifted row would read the wrong line. The edited assertion in a TestCase
-// method is still caught, from the raw diff line.
-// Mutation: drop the lone_cr guard in pyparse.py and this fails by assertion.
+// git) keeps git's rows: the edited assertion in a TestCase method is reported
+// at git's line 6, not at the row Python's own counter gives it.
+// Mutation: split rows in pyparse.py at (\r\n|\n) only, not at a lone "\r",
+// and this fails by assertion.
 func TestPyLoneCarriageReturnKeepsGitLineNumbers(t *testing.T) {
 	py := pyPython(t)
 	base := "import unittest\nfrom lib import f\n# c1\r# c2\nclass AbsCase(unittest.TestCase):\n    def test_old(self):\n        self.assertEqual(f(1), 1)\n"
@@ -231,11 +231,88 @@ func TestPyLoneCarriageReturnKeepsGitLineNumbers(t *testing.T) {
 	}
 }
 
-// A helper's line extent comes from the parser, not from searching its text in
-// the file: with CRLF line endings the LF-normalised text is not in the blob,
-// so a helper with an edited assertion would read as an unidentified one.
-// Mutation: find helper spans by text search again (adapter_script.go) and this
-// fails by assertion (UNSUPPORTED).
+// A comment that quotes an assertion is a comment in a Python file with a lone
+// carriage return too: the masked text keeps git's rows, so the comment on
+// git's row 3 is blanked and nothing is reported.
+// Mutation: make source.mask refuse every range (srcmap.go) and this fails by
+// assertion (UNSUPPORTED from the raw diff line).
+func TestPyLoneCRCommentQuotingAssertionIsNotAnAssertion(t *testing.T) {
+	py := pyPython(t)
+	base := "import unittest\nfrom lib import f\n# c1\r# self.assertEqual(f(1), 1)\nclass AbsCase(unittest.TestCase):\n    def test_old(self):\n        pass\n"
+	head := strings.Replace(base, "f(1), 1", "f(2), 2", 1) + "\ndef test_new():\n    assert f(-3) == 3\n"
+	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n", "tests/test_lib.py": base},
+		map[string]string{"lib.py": "def f(x):\n    return abs(x)\n", "tests/test_lib.py": head})
+	r := f.run("--python", py, "--no-history")
+	if r.Verdict != "RED" || hasFinding(r, "unidentified_test", "") {
+		t.Errorf("verdict %s %+v, want RED: the comment is not an assertion", r.Verdict, r.Findings)
+	}
+}
+
+// A lone carriage return above a helper must not move the helper's extent: a
+// module-level assertion edited on the next row stays outside it and is
+// reported at git's row. Python's and TypeScript's own counters both count the
+// lone carriage return, so a row taken from them shifts the helper over the
+// assertion and hides the finding.
+// Mutation: publish a script's row again (scripts report line numbers, or
+// source.row counts a lone "\r") and this fails by assertion (no finding).
+func TestLoneCRAboveHelperDoesNotHideAnAssertion(t *testing.T) {
+	t.Run("python", func(t *testing.T) {
+		py := pyPython(t)
+		base := "import unittest\n# a\r# b\ndef check(x):\n    return x\nassert check(1) == 1\n"
+		head := strings.Replace(base, "== 1", ">= 1", 1) + "\ndef test_new():\n    assert check(2) == 2\n"
+		f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n", "tests/helpers_test.py": base},
+			map[string]string{"lib.py": "def f(x):\n    return abs(x)\n", "tests/helpers_test.py": head})
+		r := f.run("--python", py, "--no-history")
+		if r.Verdict != "UNSUPPORTED" || len(r.Findings) != 1 || r.Findings[0].Line != 5 {
+			t.Errorf("verdict %s %+v, want the edited module-level assertion reported at git's row 5", r.Verdict, r.Findings)
+		}
+	})
+	t.Run("typescript", func(t *testing.T) {
+		nm := nodeModules(t)
+		base := "import { expect, it } from 'vitest'\n// a\r// b\nfunction check(x: number) { return x }\nexpect(check(1)).toBe(1)\n"
+		head := strings.Replace(base, ".toBe(1)", ".toBeGreaterThan(0)", 1) + "\nit('new', () => {\n  expect(check(2)).toBe(2)\n})\n"
+		f := newFixture(t, map[string]string{"package.json": "{\"type\":\"module\"}\n", ".gitignore": "node_modules\n", "src/m.ts": "export const x = 1\n", "src/m.test.ts": base},
+			map[string]string{"src/m.ts": "export const x = 2\n", "src/m.test.ts": head})
+		r := f.run("--link", "node_modules="+nm, "--no-history")
+		if r.Verdict != "UNSUPPORTED" || len(r.Findings) != 1 || r.Findings[0].Line != 4 {
+			t.Errorf("verdict %s %+v, want the edited module-level assertion reported at git's row 4", r.Verdict, r.Findings)
+		}
+	})
+}
+
+// --no-p2p skips the merge-base run, not the early exit: a changed assertion
+// no test owns still ends the run as UNSUPPORTED before any test runs, and the
+// count in the reason is the count of findings.
+// Mutation: skip the early exit under --no-p2p again (core.go) and this fails
+// by assertion (the run goes on to its end).
+func TestNoP2PStillStopsOnAStaticUnidentified(t *testing.T) {
+	suite := func(arg string) string {
+		return "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\tif Abs(" + arg + ") != " + arg + " {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n"
+	}
+	other := strings.Replace(suite("2"), "suiteFx", "otherFx", -1)
+	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "a_test.go": suite("2"), "b_test.go": other},
+		map[string]string{
+			"m.go":      absFix,
+			"a_test.go": suite("3"), "b_test.go": strings.Replace(other, "Abs(2) != 2", "Abs(4) != 4", 1),
+			"new_test.go": goTestAbs,
+		})
+	r := f.run("--no-p2p", "--no-history")
+	n := 0
+	for _, fi := range r.Findings {
+		if fi.Detector == "unidentified_test" {
+			n++
+		}
+	}
+	if r.Verdict != "UNSUPPORTED" || !strings.Contains(r.Reason, "no test was run") || n != 2 || !strings.Contains(r.Reason, "(2 unidentified)") || len(r.Runs) != 0 {
+		t.Errorf("verdict %s reason %q with %d findings, runs %d, want UNSUPPORTED from the early exit counting 2", r.Verdict, r.Reason, n, len(r.Runs))
+	}
+}
+
+// A helper's extent is a byte range of the file, turned into rows once, by
+// line feeds: with CRLF line endings a helper with an edited assertion keeps
+// its extent, and the assertion is not read as an unidentified one.
+// Mutation: stop appending the helper extents to p.Spans (scriptOut.parsed,
+// adapter_script.go) and this fails by assertion (UNSUPPORTED).
 func TestPyCRLFHelperKeepsItsSpan(t *testing.T) {
 	py := pyPython(t)
 	base := "def check(x):\r\n    assert x == 0\r\n"

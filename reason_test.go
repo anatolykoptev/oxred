@@ -271,8 +271,8 @@ func TestStatsByReason(t *testing.T) {
 
 // With every test exempted nothing stops the run early, and a diff-side
 // unidentified assertion is reported once, not again as a runner-side one.
-// Mutation: loop over all of r.unidentified (not from `first`) in
-// findUnidentified (execute.go) and this fails by assertion (two findings).
+// Mutation: append an unidentified_test finding next to addUnidentified in
+// changedOutsideTests (identify.go) and this fails by assertion (two findings).
 func TestDiffSideUnidentifiedIsReportedOnce(t *testing.T) {
 	base := "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\tif Abs(2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n"
 	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "old_test.go": base},
