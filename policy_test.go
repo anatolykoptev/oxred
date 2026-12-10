@@ -206,6 +206,7 @@ front_matter = ["title", "updated"]
 type fxFile struct {
 	content string
 	mode    os.FileMode
+	gone    bool // delete the file (a rename's source)
 }
 
 // newModeFixture is newFixture with per-file modes (git records the
@@ -217,6 +218,10 @@ func newModeFixture(t *testing.T, base, head map[string]fxFile) *fixture {
 	write := func(files map[string]fxFile) {
 		for p, c := range files {
 			full := filepath.Join(dir, p)
+			if c.gone {
+				os.Remove(full)
+				continue
+			}
 			os.MkdirAll(filepath.Dir(full), 0o755)
 			if err := os.WriteFile(full, []byte(c.content), c.mode); err != nil {
 				t.Fatal(err)
@@ -272,6 +277,24 @@ func TestPolicyModeRule(t *testing.T) {
 	})
 	if p := policyRuleOf(t, f3.run(), "keep-exec"); !p.OK {
 		t.Errorf("mode rule tripped outside the when globs: %+v", p)
+	}
+
+	// A rename that drops the executable bit is a loss at the destination
+	// path; the same rename keeping the bit passes.
+	f4 := newModeFixture(t, base, map[string]fxFile{
+		"scripts/deploy.sh":  {gone: true},
+		"scripts/release.sh": {content: "#!/bin/sh\necho v1\n", mode: 0o644},
+	})
+	p = policyRuleOf(t, f4.run(), "keep-exec")
+	if p.OK || !contains(p.Files, "scripts/release.sh") {
+		t.Errorf("mode rule missed a rename that lost the exec bit: %+v", p)
+	}
+	f5 := newModeFixture(t, base, map[string]fxFile{
+		"scripts/deploy.sh":  {gone: true},
+		"scripts/release.sh": {content: "#!/bin/sh\necho v1\n", mode: 0o755},
+	})
+	if p := policyRuleOf(t, f5.run(), "keep-exec"); !p.OK {
+		t.Errorf("mode rule failed on a rename that kept the exec bit: %+v", p)
 	}
 }
 
@@ -405,6 +428,9 @@ func TestPolicyBadConfigIsError(t *testing.T) {
 		"missing id":   "[[rules]]\nkind = \"mode\"\n",
 		"bad regex":    "[[rules]]\nid = \"x\"\nkind = \"title\"\npattern = \"([\"\n",
 		"bad toml":     "[[rules\nid = \"x\"\n",
+		// A misspelled table or field is an error, never "no rules".
+		"misspelled table": "[[rule]]\nid = \"x\"\nkind = \"mode\"\n",
+		"misspelled field": "[[rules]]\nid = \"x\"\nkind = \"paired\"\nwhen = \"a\"\nthen = \"b\"\nthenline = \"c\"\n",
 	} {
 		f := newFixture(t, map[string]string{".oxred/policy.toml": cfg, "a.txt": "x\n"}, map[string]string{"a.txt": "y\n"})
 		r := f.run()
@@ -509,4 +535,107 @@ func runFixturePR(t *testing.T, f *fixture, title string) *report {
 		t.Fatalf("exit %d but JSON says %d", code, r.ExitCode)
 	}
 	return &r
+}
+
+// A config key the schema does not know is a parse error, so a typo cannot
+// silently disable the policy; a comment-only config stays valid.
+func TestPolicyConfigRejectsUnknownKeys(t *testing.T) {
+	for name, src := range map[string]string{
+		"misspelled table": "[[rule]]\nid = \"x\"\nkind = \"mode\"\n",
+		"misspelled field": "[[rules]]\nid = \"x\"\nkind = \"mode\"\nwehn = \"a\"\n",
+		"top-level key":    "version = 1\n",
+	} {
+		if _, err := parsePolicyConfig([]byte(src)); err == nil || !strings.Contains(err.Error(), "unknown key") {
+			t.Errorf("%s: err %v, want an unknown-key error", name, err)
+		}
+	}
+	if cfg, err := parsePolicyConfig([]byte("# no rules yet\n")); err != nil || len(cfg.Rules) != 0 {
+		t.Errorf("comment-only config: %+v %v, want valid and empty", cfg, err)
+	}
+}
+
+func TestFrontMatterKeys(t *testing.T) {
+	for name, c := range map[string]struct {
+		src  string
+		want []string // nil: no keys at all
+	}{
+		"plain":            {"---\ntitle: A\nupdated: 1\n---\nbody: x\n", []string{"title", "updated"}},
+		"no closing line":  {"---\ntitle: A\nupdated: 1\n", nil},
+		"no block":         {"# A\ntitle: A\n", nil},
+		"nested keys":      {"---\ntitle: A\nmeta:\n  updated: 1\n---\n", []string{"title", "meta"}},
+		"block scalar":     {"---\ntitle: |\n  updated: not a key\n---\n", []string{"title"}},
+		"quoted keys":      {"---\n\"title\": A\n'updated': 1\n---\n", []string{"title", "updated"}},
+		"list and comment": {"---\n# updated: 1\ntags:\n- updated: 2\n---\n", []string{"tags"}},
+		"crlf":             {"---\r\ntitle: A\r\n---\r\n", []string{"title"}},
+	} {
+		got := frontMatterKeys([]byte(c.src))
+		if c.want == nil && got != nil {
+			t.Errorf("%s: keys %v, want none", name, got)
+			continue
+		}
+		if len(got) != len(c.want) {
+			t.Errorf("%s: keys %v, want %v", name, got, c.want)
+			continue
+		}
+		for _, k := range c.want {
+			if !got[k] {
+				t.Errorf("%s: keys %v, want %v", name, got, c.want)
+			}
+		}
+	}
+}
+
+// then_line reads the built-in unified diff: a configured external diff
+// program must not blind it.
+func TestPolicyPairedIgnoresExternalDiff(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": pairedPolicy,
+		"web/app.js":         "console.log(1)\n",
+		"sw.js":              "const CACHE_VERSION = 1\n",
+	}, map[string]string{
+		"web/app.js": "console.log(2)\n",
+		"sw.js":      "const CACHE_VERSION = 2\n",
+	})
+	ext := filepath.Join(t.TempDir(), "ext-diff")
+	if err := os.WriteFile(ext, []byte("#!/bin/sh\necho external formatter output\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, f.dir, "config", "diff.external", ext)
+	if p := policyRuleOf(t, f.run(), "sw-bump"); !p.OK {
+		t.Errorf("an external diff program hid the CACHE_VERSION bump: %+v", p)
+	}
+}
+
+// A failed rule gates the verdicts that flag nothing, the early returns
+// included: a change with no judgeable tests still fails its policy.
+func TestPolicyFailGatesNonFlaggingVerdicts(t *testing.T) {
+	// NO_PROD_CHANGE: a test-only change in a language with no adapter.
+	f := newFixture(t, map[string]string{
+		".oxred/policy.toml": "[[rules]]\nid = \"t\"\nkind = \"title\"\npattern = \"^feat\"\n",
+		"Cargo.toml":         "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+		"src/foo.rs":         "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
+	}, map[string]string{
+		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
+	})
+	r := runFixturePR(t, f, "chore: no marker")
+	if r.Verdict != "POLICY_FAIL" || r.ExitCode != 22 {
+		t.Errorf("NO_PROD_CHANGE run: verdict %s exit %d, want POLICY_FAIL 22", r.Verdict, r.ExitCode)
+	}
+	// UNSUPPORTED: the same change with a production file touched too.
+	f2 := newFixture(t, map[string]string{
+		".oxred/policy.toml": "[[rules]]\nid = \"t\"\nkind = \"title\"\npattern = \"^feat\"\n",
+		"Cargo.toml":         "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+		"src/foo.rs":         "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
+	}, map[string]string{
+		"src/foo.rs":       "pub fn abs(x: i32) -> i32 {\n    if x < 0 { -x } else { x }\n}\n",
+		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
+	})
+	r2 := runFixturePR(t, f2, "chore: no marker")
+	if r2.Verdict != "POLICY_FAIL" || r2.ExitCode != 22 {
+		t.Errorf("UNSUPPORTED run: verdict %s exit %d, want POLICY_FAIL 22", r2.Verdict, r2.ExitCode)
+	}
+	// A passing title leaves the verdict alone.
+	if r3 := runFixturePR(t, f, "feat: marker"); r3.Verdict != "NO_PROD_CHANGE" {
+		t.Errorf("passing policy changed the verdict to %s", r3.Verdict)
+	}
 }

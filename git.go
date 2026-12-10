@@ -59,7 +59,7 @@ type hunk struct {
 var hunkHeader = regexp.MustCompile(`^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
 func diffHunks(ctx context.Context, dir, base, head, path string) ([]hunk, error) {
-	b, err := gitCmd(ctx, dir, "diff", "-U0", "--no-renames", "--no-color", base, head, "--", path)
+	b, err := gitCmd(ctx, dir, "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", base, head, "--", path)
 	if err != nil {
 		return nil, err
 	}

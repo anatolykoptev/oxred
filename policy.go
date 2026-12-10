@@ -9,8 +9,9 @@ package main
 // changes. A config that does not parse is a run error: a repo whose policy
 // file is broken must not pass silently.
 //
-// A failed rule turns a RED run into POLICY_FAIL (exit 22). Every other
-// verdict is already nonzero and flagging, so it is kept as it is and the
+// A failed rule turns a run that flags nothing (RED, NO_PROD_CHANGE,
+// UNSUPPORTED, INCONCLUSIVE) into POLICY_FAIL (exit 22). Every other verdict
+// is already nonzero and flagging, so it is kept as it is and the
 // failure is recorded as policy_ok: false plus the policy section; the
 // history counts it in policy_failures for `oxred stats`.
 
@@ -88,8 +89,18 @@ type policyResult struct {
 // mid-check.
 func parsePolicyConfig(src []byte) (*policyConfig, error) {
 	var cfg policyConfig
-	if err := toml.Unmarshal(src, &cfg); err != nil {
+	md, err := toml.Decode(string(src), &cfg)
+	if err != nil {
 		return nil, err
+	}
+	// A key the config struct does not know ([[rule]] for [[rules]], a
+	// misspelled field) must not turn into "no rules": it is a config error.
+	if un := md.Undecoded(); len(un) > 0 {
+		keys := make([]string, len(un))
+		for i, k := range un {
+			keys[i] = k.String()
+		}
+		return nil, fmt.Errorf("unknown key(s) %s (a rule table is [[rules]]; fields: id, kind, when, then, then_line, pattern, front_matter, exempt)", strings.Join(keys, ", "))
 	}
 	seen := map[string]bool{}
 	for i := range cfg.Rules {
@@ -326,20 +337,18 @@ func (r *runner) checkNewFile(ctx context.Context, rule *policyRule, paths []str
 }
 
 // checkMode: a changed file matching when (default: every changed file) must
-// not lose its executable bit (100755→100644 in git diff --summary).
+// not lose its executable bit (100755 to 100644), including a file that is
+// renamed and loses it in the same change: the destination path is what the
+// when globs scope.
 func (r *runner) checkMode(ctx context.Context, rule *policyRule) (bool, []string, string, error) {
-	out, err := gitCmd(ctx, r.rc.repo, "-c", "core.quotePath=false", "diff", "--summary", "--no-renames", r.rc.mb, r.rc.head)
+	out, err := gitCmd(ctx, r.rc.repo, "diff", "--raw", "-z", "--find-renames", "--no-ext-diff", "--no-color", r.rc.mb, r.rc.head)
 	if err != nil {
 		return false, nil, "", err
 	}
 	var lost []string
-	for _, ln := range strings.Split(string(out), "\n") {
-		old, newMode, p, ok := parseModeChange(ln)
-		if !ok || old != "100755" || newMode != "100644" {
-			continue
-		}
-		if globMatchesAny(rule.When, p) {
-			lost = append(lost, p)
+	for _, c := range parseRawModeChanges(out) {
+		if c.old == "100755" && c.new == "100644" && globMatchesAny(rule.When, c.path) {
+			lost = append(lost, c.path)
 		}
 	}
 	if len(lost) > 0 {
@@ -348,30 +357,42 @@ func (r *runner) checkMode(ctx context.Context, rule *policyRule) (bool, []strin
 	return true, nil, "", nil
 }
 
-// parseModeChange parses one `git diff --summary` line of the shape
-// " mode change 100755 => 100644 path".
-func parseModeChange(ln string) (oldMode, newMode, path string, ok bool) {
-	ln = strings.TrimLeft(ln, " ")
-	const prefix = "mode change "
-	if !strings.HasPrefix(ln, prefix) {
-		return "", "", "", false
+// rawChange is one entry of `git diff --raw -z`: both modes and the path the
+// change ends at (the destination of a rename or copy).
+type rawChange struct{ old, new, path string }
+
+// parseRawModeChanges parses `git diff --raw -z` output: per entry a
+// ":oldmode newmode oldsha newsha status" field, then one NUL-terminated path
+// (two for a rename or copy: source, destination).
+func parseRawModeChanges(out []byte) []rawChange {
+	f := strings.Split(string(out), "\x00")
+	var cs []rawChange
+	for i := 0; i < len(f); i++ {
+		if !strings.HasPrefix(f[i], ":") {
+			continue
+		}
+		meta := strings.Fields(f[i][1:])
+		if len(meta) < 5 {
+			continue
+		}
+		n := 1
+		if st := meta[4]; st[0] == 'R' || st[0] == 'C' {
+			n = 2
+		}
+		if i+n >= len(f) {
+			break
+		}
+		cs = append(cs, rawChange{old: meta[0], new: meta[1], path: f[i+n]})
+		i += n
 	}
-	rest := ln[len(prefix):]
-	i := strings.Index(rest, " => ")
-	if i < 0 {
-		return "", "", "", false
-	}
-	oldMode, rest = rest[:i], rest[i+len(" => "):]
-	j := strings.Index(rest, " ")
-	if j < 0 {
-		return "", "", "", false
-	}
-	return oldMode, rest[:j], rest[j+1:], true
+	return cs
 }
 
-// frontMatterKeys returns the keys of a file's leading YAML front-matter
-// block (a "---" line, then "key: value" lines, then a closing "---"). No
-// block gives no keys.
+// frontMatterKeys returns the top-level keys of a file's leading YAML
+// front-matter block: a "---" line, "key: value" lines, and a closing "---"
+// line. Indented lines (nested keys, block scalars), list items and comments
+// are not top-level keys; a quoted key counts without its quotes. A block
+// without its closing delimiter is not a front-matter block and gives no keys.
 func frontMatterKeys(content []byte) map[string]bool {
 	lines := strings.Split(string(content), "\n")
 	if len(lines) == 0 || strings.TrimRight(lines[0], "\r") != "---" {
@@ -381,13 +402,20 @@ func frontMatterKeys(content []byte) map[string]bool {
 	for _, ln := range lines[1:] {
 		ln = strings.TrimRight(ln, "\r")
 		if ln == "---" {
-			break
+			return keys
+		}
+		if ln == "" || ln[0] == ' ' || ln[0] == '\t' || ln[0] == '#' || ln[0] == '-' {
+			continue
 		}
 		if i := strings.Index(ln, ":"); i > 0 {
-			keys[strings.TrimSpace(ln[:i])] = true
+			k := strings.TrimSpace(ln[:i])
+			if n := len(k); n >= 2 && (k[0] == '"' || k[0] == '\'') && k[n-1] == k[0] {
+				k = k[1 : n-1]
+			}
+			keys[k] = true
 		}
 	}
-	return keys
+	return nil
 }
 
 // matchGlobs returns the paths matching any of the globs; no globs matches

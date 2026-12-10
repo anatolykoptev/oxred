@@ -497,18 +497,21 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}
-	verdict, reason := r.overall()
-	verdict, reason = r.policyVerdict(verdict, reason)
-	return r.finish(verdict, reason), nil
+	return r.finish(r.overall()), nil
 }
 
-// policyVerdict applies the policy stage to the decided verdict: a failed
-// rule gates a run that would otherwise pass, so POLICY_FAIL replaces RED and
-// nothing else. Every other verdict is already nonzero and flagging, so it is
-// kept (POLICY_FAIL would hide it) and the policy section plus policy_ok:
-// false carry the failure.
+// policyReplaces lists the verdicts a failed policy rule turns into
+// POLICY_FAIL: the ones that do not flag a problem with the change (a pass,
+// or nothing oxred could judge). Every other verdict is already nonzero and
+// flagging, so it is kept (POLICY_FAIL would hide it) and policy_ok: false
+// plus the policy section carry the failure. ERROR and USAGE are tool
+// outcomes and stay too.
+var policyReplaces = map[string]bool{"RED": true, "NO_PROD_CHANGE": true, "UNSUPPORTED": true, "INCONCLUSIVE": true}
+
+// policyVerdict applies the policy stage to the decided verdict. finish calls
+// it, so every way a run ends (the early returns included) honours the stage.
 func (r *runner) policyVerdict(verdict, reason string) (string, string) {
-	if verdict != vRed || r.policyFailures() == 0 {
+	if !policyReplaces[verdict] || r.policyFailures() == 0 {
 		return verdict, reason
 	}
 	var ids []string
@@ -612,6 +615,7 @@ func (r *runner) loadHoldout() error {
 }
 
 func (r *runner) finish(verdict, reason string) *report {
+	verdict, reason = r.policyVerdict(verdict, reason)
 	r.rep.Verdict, r.rep.Reason = verdict, reason
 	r.rep.ExitCode = exitCodes[verdict]
 	sort.Slice(r.rep.Findings, func(i, j int) bool {
