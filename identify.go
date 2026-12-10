@@ -255,22 +255,37 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 		}
 		return false
 	}
-	report := func(no int, l string) {
+	shapeAt := func(ps parsed, no int) string {
+		for _, o := range ps.Opaque {
+			if no >= o.Start && no <= o.End {
+				return o.Shape
+			}
+		}
+		return ""
+	}
+	report := func(no int, l string, shape string) {
 		k := fmt.Sprintf("%s::line %d", path, no)
 		r.unidentified = append(r.unidentified, k)
+		what := "outside every test the parse found (a TestCase method, an it.each body or other code no named test owns)"
+		if shape != "" {
+			what = "inside " + shape
+		}
+		r.staticUnidentified = append(r.staticUnidentified, fmt.Sprintf("%s:%d: an assertion changed %s", path, no, what))
 		r.rep.Findings = append(r.rep.Findings, finding{Detector: "unidentified_test", File: path, Line: no, Text: strings.TrimSpace(l),
-			Note: "an assertion changed outside every test the parse found: a test oxred cannot address"})
+			Note: "an assertion changed " + what + ": a test oxred cannot address"})
 	}
+	// A comment-only line is never an assertion, whatever it quotes.
+	skip := func(l string) bool { return p.comment != nil && p.comment.MatchString(l) }
 	for _, h := range hs {
 		for i, l := range h.New {
-			if p.assert.MatchString(l) && !inside(hp, h.NewStart+i) {
-				report(h.NewStart+i, l)
+			if p.assert.MatchString(l) && !skip(l) && !inside(hp, h.NewStart+i) {
+				report(h.NewStart+i, l, shapeAt(hp, h.NewStart+i))
 				return
 			}
 		}
 		for i, l := range h.Old {
-			if p.assert.MatchString(l) && !inside(bp, h.OldStart+i) {
-				report(h.OldStart+i, "- "+l)
+			if p.assert.MatchString(l) && !skip(l) && !inside(bp, h.OldStart+i) {
+				report(h.OldStart+i, "- "+l, shapeAt(bp, h.OldStart+i))
 				return
 			}
 		}

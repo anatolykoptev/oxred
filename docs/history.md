@@ -12,7 +12,7 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 
 | Field | Meaning |
 |---|---|
-| `v` | record format version (`1`) |
+| `v` | record format version (`2`; `1` rows, written before the reason existed, are read as before) |
 | `ts` | UTC time the run finished, RFC 3339 |
 | `version` | oxred module version, `devel` for an unversioned build, `import` for backfilled records |
 | `source` | `import` for backfilled records, `observation` or `outcome` for the state records `recheck` appends, absent otherwise |
@@ -25,6 +25,8 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | `coverage_covered`, `coverage_total`, `uncovered_lines` | changed production lines run by the diff-derived tests, and how many are not |
 | `line_mutants_tried`, `line_mutants_survived` | the review-only line mutant pass |
 | `policy_failures` | number of `.oxred/policy.toml` rules that failed; absent when the policy stage did not run or every rule passed |
+| `reason_class` | for every run that is not `RED`: what the verdict rests on, one of `env_setup`, `tool_unsupported_tests`, `revert_build`, `head_tests_fail`, `head_build_error`, `canceled`, `internal`, `judged`, `nothing_to_judge` (see [verdicts](verdicts.md#json-shape)); absent on `RED` runs and on version 1 rows |
+| `reason` | the run's reason (an `ERROR`'s error), one line, cut to 240 characters. Secrets (URL credentials, tokens, `key=value` pairs naming a secret) are redacted, and home directories and the checkout path are shortened to `~` and `.` before it is stored |
 | `findings` | detector name to hit count |
 | `duration_s` | wall time of the run |
 | `repo_dir` | absolute path of the checkout the run used |
@@ -47,7 +49,21 @@ For a pull request with several runs (same repo and `pr`, ordered by time), `sta
 
 ## `oxred stats`
 
-See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `policy_failures` (the summed `.oxred/policy.toml` rule failures of the filtered runs, absent when none), `by_verdict`, `by_repo`, `by_week` (with `fixed`), `trend`, a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`), `outcomes`, `attempts` and `by_agent`. Lines that are not valid records are skipped and counted in `skipped_lines`.
+See [CLI reference](cli.md#oxred-stats). Plain tables go to stdout; `--json` prints `runs`, `flagged_runs`, `flagged_pct`, `by_reason`, `non_verdicts`, `policy_failures` (the summed `.oxred/policy.toml` rule failures of the filtered runs, absent when none), `by_verdict`, `by_repo`, `by_week` (with `fixed`), `trend`, a `prs` object (`distinct`, `with_several_runs`, `ever_flagged`, `flagged_then_red`), `outcomes`, `attempts` and `by_agent`. Lines that are not valid records are skipped and counted in `skipped_lines`.
+
+## Runs without a verdict on the change
+
+A run that ends `ERROR`, `UNSUPPORTED` or `INCONCLUSIVE` (and some `HEAD_FAILS`) says nothing about the change's tests, and the verdict alone does not say whose problem it is. `stats` therefore counts every run that is not `RED` by `reason_class` (`by_reason`: class, `kind`, runs) and prints the classes grouped by kind, the first five kinds being the runs without a verdict on the change (`non_verdicts`):
+
+| Kind | Classes | Whose to fix |
+|---|---|---|
+| `environment` | `env_setup` | the caller: a missing `--link`, an unreachable PR or commit |
+| `caller` | `canceled` | the caller stopped the run, often while it waited on the host lock |
+| `tool_limit` | `tool_unsupported_tests`, `revert_build` | oxred's own limits |
+| `tool_bug` | `internal` | oxred |
+| `unknown` | `unrecorded` | a version 1 row whose verdict does not fix the class (`ERROR`, `INCONCLUSIVE`, `HEAD_FAILS`); `UNSUPPORTED` and the findings are classed from the verdict |
+| `change` | `head_tests_fail`, `head_build_error`, `judged` | the change |
+| `none` | `nothing_to_judge` | nothing to judge |
 
 ## Repo identity
 

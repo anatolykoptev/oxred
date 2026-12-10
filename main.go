@@ -176,6 +176,7 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 			rep.Verdict, rep.ExitCode = "USAGE", exitCodes["USAGE"]
 		} else {
 			rep.Verdict, rep.ExitCode = "ERROR", exitCodes["ERROR"]
+			rep.ReasonClass = errorClass(ctx, err)
 		}
 		rep.Error = err.Error()
 	}

@@ -56,7 +56,9 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 			}
 			out.Helpers[goDeclKey(d)] = hashText(text(d))
 			if goTestLikeName.MatchString(d.Name.Name) {
-				continue // a suite method or Fuzz/Example: not a helper extent
+				// a suite method or Fuzz/Example: not a helper extent, but named
+				out.Opaque = append(out.Opaque, opaqueSpan{fset.Position(d.Pos()).Line, fset.Position(d.End()).Line, goOpaqueShape(d)})
+				continue
 			}
 			out.Spans = append(out.Spans, [2]int{fset.Position(d.Pos()).Line, fset.Position(d.End()).Line})
 		case *ast.GenDecl:
@@ -72,6 +74,26 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, src []byte) (p
 		}
 	}
 	return out, nil
+}
+
+// goOpaqueShape names why a test-like declaration is not a target.
+func goOpaqueShape(d *ast.FuncDecl) string {
+	n := d.Name.Name
+	switch {
+	case d.Recv != nil && goTestName.MatchString(n):
+		return "a suite method (a method named Test..., run through a suite runner such as testify)"
+	case d.Recv != nil:
+		return "a method named " + n
+	case n == "TestMain":
+		return "TestMain"
+	case goTestName.MatchString(n):
+		return "a Test function without a *testing.T parameter"
+	case strings.HasPrefix(n, "Fuzz"):
+		return "a fuzz test (Fuzz...)"
+	case strings.HasPrefix(n, "Example"):
+		return "an example function (Example...)"
+	}
+	return "a benchmark (Benchmark...)"
 }
 
 func isTestingT(d *ast.FuncDecl) bool {

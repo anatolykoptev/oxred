@@ -108,6 +108,8 @@ Reads the [run history](history.md) and answers how often oxred is useful: how m
 
 The output has, in order: the totals, a one-line trend (runs/flagged/fixed per ISO week for the last 8 calendar ISO weeks, zero-filled, ending in the current week; `trend` in the JSON), then these blocks.
 
+**Runs without a verdict** (`by_reason`, `non_verdicts`): every run that is not `RED`, counted by reason class and grouped by kind, so an environment failure reads apart from a limit of oxred ([classes](history.md#runs-without-a-verdict-on-the-change)).
+
 **Outcomes of flagged PRs** (`outcomes`): each PR that was flagged at least once is in exactly one row.
 
 | Row | Meaning |

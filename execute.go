@@ -610,7 +610,7 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 				}
 			}
 			if envReason != "" {
-				tg.tr.Verdict, tg.tr.Reason = vInconclusive, envReason
+				tg.tr.Verdict, tg.tr.Reason, tg.tr.env = vInconclusive, envReason, true
 			} else {
 				tg.tr.Verdict, tg.tr.Reason = vHeadFails, "build/collection/setup error at head"
 				if tg.ad.name() == "vitest" && a.O == oError {
@@ -1051,6 +1051,14 @@ func (r *runner) overall() (string, string) {
 	case count[vBuildOnly] == n-count[vSkipped]-count[vAbsent]:
 		return "BUILD_ONLY", "the tests fail on the reverted code only because it does not build/import"
 	case count[vInconclusive] > 0 && count[vNotRed] == 0:
+		// An environment gap is the run's reason in its own words (it names
+		// the --link to pass); the revert text below is for a revert that does
+		// not build.
+		for _, tg := range considered {
+			if tg.tr.env {
+				return "INCONCLUSIVE", tg.tr.Reason
+			}
+		}
 		return "INCONCLUSIVE", "revert does not build; needs a named call-site mutation (see the tests' reasons for the units tried)"
 	}
 	return "NOT_RED", "no diff-derived test fails on the reverted production code"

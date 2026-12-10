@@ -374,7 +374,7 @@ func TestUnidentifiedGoFuzzAndExample(t *testing.T) {
 		"m.go":   "package fx\n\nfunc Abs(x int) int { return x }\n",
 	}, map[string]string{
 		"m.go":      "package fx\n\nfunc Abs(x int) int {\n\tif x < 0 {\n\t\treturn -x\n\t}\n\treturn x\n}\n",
-		"m_test.go": "package fx\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n\nfunc FuzzAbs(f *testing.F) {\n\tf.Add(-3)\n\tf.Fuzz(func(t *testing.T, x int) {\n\t\tif Abs(x) < 0 && x != -x {\n\t\t\tt.Fatal(\"neg\")\n\t\t}\n\t})\n}\n\nfunc ExampleAbs() {\n\tfmt.Println(Abs(-1))\n\t// Output: 1\n}\n",
+		"m_test.go": "package fx\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n\nfunc FuzzAbs(f *testing.F) {\n\tf.Add(-3)\n\tf.Fuzz(func(t *testing.T, x int) {\n\t\t_ = Abs(x)\n\t})\n}\n\nfunc ExampleAbs() {\n\tfmt.Println(Abs(-1))\n\t// Output: 1\n}\n",
 	})
 	r := f.run()
 	expect(t, r, "UNSUPPORTED", map[string]string{"TestAbsNegative": vRed}, "unidentified_test")
@@ -383,12 +383,28 @@ func TestUnidentifiedGoFuzzAndExample(t *testing.T) {
 	}
 }
 
+// A Fuzz function whose assertion the diff adds: known from the diff, so the
+// run stops before any test runs and the reason names the shape.
+func TestUnidentifiedGoFuzzAssertionFailsFast(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Abs(x int) int { return x }\n",
+	}, map[string]string{
+		"m.go":      absFix,
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAbsNegative(t *testing.T) {\n\tif Abs(-2) != 2 {\n\t\tt.Fatal(\"abs\")\n\t}\n}\n\nfunc FuzzAbs(f *testing.F) {\n\tf.Add(-3)\n\tf.Fuzz(func(t *testing.T, x int) {\n\t\tif Abs(x) < 0 && x != -x {\n\t\t\tt.Fatal(\"neg\")\n\t\t}\n\t})\n}\n",
+	})
+	r := f.run()
+	if r.Verdict != "UNSUPPORTED" || !strings.Contains(r.Reason, "fuzz test") || len(r.Runs) != 0 {
+		t.Errorf("verdict %s reason %q runs %d, want UNSUPPORTED naming the fuzz test before any run", r.Verdict, r.Reason, len(r.Runs))
+	}
+}
+
 func TestUnidentifiedPyTestCase(t *testing.T) {
 	py := pyPython(t)
 	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n"},
 		map[string]string{
 			"lib.py":            "def f(x):\n    return abs(x)\n",
-			"tests/test_lib.py": "import unittest\nfrom lib import f\n\ndef test_abs():\n    assert f(-2) == 2\n\nclass AbsCase(unittest.TestCase):\n    def test_neg(self):\n        self.assertEqual(f(-3), 3)\n",
+			"tests/test_lib.py": "import unittest\nfrom lib import f\n\ndef test_abs():\n    assert f(-2) == 2\n\nclass AbsCase(unittest.TestCase):\n    def test_neg(self):\n        f(-3)\n",
 		})
 	r := f.run("--python", py)
 	expect(t, r, "UNSUPPORTED", nil, "unidentified_test")

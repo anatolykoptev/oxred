@@ -154,8 +154,12 @@ type testReport struct {
 	Base            []variantOutcome `json:"base,omitempty"`
 	ReadsProdSource bool             `json:"reads_prod_source,omitempty"`
 	Exempt          bool             `json:"exempt,omitempty"`
-	body, baseBody  string
-	file            string
+	// env: an INCONCLUSIVE verdict that is an environment gap (a missing link
+	// or module), not a revert that does not build. Typed evidence for the
+	// run's reason class; never serialised.
+	env            bool
+	body, baseBody string
+	file           string
 }
 
 type finding struct {
@@ -225,14 +229,18 @@ type uncoveredFile struct {
 }
 
 type report struct {
-	Tool        string            `json:"tool"`
-	Repo        string            `json:"repo"`
-	BaseRef     string            `json:"base_ref"`
-	Head        string            `json:"head"`
-	MergeBase   string            `json:"merge_base"`
-	Verdict     string            `json:"verdict"`
-	ExitCode    int               `json:"exit_code"`
-	Reason      string            `json:"reason,omitempty"`
+	Tool      string `json:"tool"`
+	Repo      string `json:"repo"`
+	BaseRef   string `json:"base_ref"`
+	Head      string `json:"head"`
+	MergeBase string `json:"merge_base"`
+	Verdict   string `json:"verdict"`
+	ExitCode  int    `json:"exit_code"`
+	Reason    string `json:"reason,omitempty"`
+	// ReasonClass says what the verdict rests on (reason.go): the caller's
+	// environment, a limit of oxred, a defect of oxred, or the change itself.
+	// Absent on a RED run and in summaries written before it existed.
+	ReasonClass string            `json:"reason_class,omitempty"`
 	Adapters    []string          `json:"adapters"`
 	ProdFiles   []string          `json:"prod_files"`
 	TestFiles   []string          `json:"test_files"`
@@ -305,6 +313,20 @@ type runner struct {
 	// unidentified: tests the runner reports that the diff parse did not find;
 	// unsupportedTests: changed test files in languages without an adapter.
 	unidentified, unsupportedTests []string
+	// staticUnidentified: why each diff-side unidentified finding is one (file,
+	// line and shape); known right after identify, before any test runs.
+	staticUnidentified []string
+}
+
+// hasNonExempt: some diff-derived test is not exempted (an all-exempt run is
+// NO_TESTS, whatever else it finds).
+func (r *runner) hasNonExempt() bool {
+	for _, tg := range r.targets {
+		if !tg.tr.Exempt {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *runner) cmd(s string) {
@@ -320,7 +342,7 @@ func resolveRefs(ctx context.Context, o *options) (base, head string, err error)
 		cmd.Env = cleanEnv()
 		b, e := cmd.Output()
 		if e != nil {
-			return "", "", fmt.Errorf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e)
+			return "", "", &envError{fmt.Sprintf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e)}
 		}
 		var v struct{ BaseRefOid, HeadRefOid, URL, Title string }
 		if e := json.Unmarshal(b, &v); e != nil {
@@ -348,7 +370,7 @@ func ensureCommit(ctx context.Context, repo, ref string) (string, error) {
 		return sha, nil
 	}
 	if _, err := gitCmd(ctx, repo, "fetch", "--quiet", "origin", ref); err != nil {
-		return "", fmt.Errorf("commit %s not in %s and fetching it from origin failed: %v (pass a commit the remote can serve)", ref, repo, err)
+		return "", &envError{fmt.Sprintf("commit %s not in %s and fetching it from origin failed: %v (pass a commit the remote can serve)", ref, repo, err)}
 	}
 	return gitOut(ctx, repo, "rev-parse", "--verify", ref+"^{commit}")
 }
@@ -445,7 +467,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 			src = filepath.Join(o.repo, name)
 		}
 		if !fileExists(src) {
-			return rep, fmt.Errorf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src)
+			return rep, &envError{fmt.Sprintf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src)}
 		}
 		if err := t.link(ctx, name, src); err != nil {
 			return rep, err
@@ -480,14 +502,31 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.identify(ctx); err != nil {
 		var gap *envGapError
 		if errors.As(err, &gap) {
-			return r.finish("INCONCLUSIVE", gap.reason), nil
+			return r.finishAs(classEnvSetup, "INCONCLUSIVE", gap.reason), nil
 		}
 		return rep, err
 	}
 	if len(r.targets) == 0 {
 		return r.finish("NO_TESTS", "the changed test files add or change no test function"), nil
 	}
+	// A changed assertion no named test owns is known from the diff alone, so
+	// say so before any test runs: the run could only end UNSUPPORTED later (or
+	// HEAD_FAILS, which hides the reason the change cannot be vouched for).
+	if len(r.staticUnidentified) > 0 && r.hasNonExempt() {
+		why := r.staticUnidentified
+		more := ""
+		if len(why) > 3 {
+			more = fmt.Sprintf(" (+%d more)", len(why)-3)
+			why = why[:3]
+		}
+		r.rep.Tried = append(r.rep.Tried, tried{Variant: "unidentified_tests", Result: "no test was run: the diff changes assertions oxred cannot attribute to a named test"})
+		return r.finishAs(classToolUnsupported, "UNSUPPORTED", fmt.Sprintf("the change adds tests oxred cannot address (%d unidentified): %s%s; no test was run", len(r.unidentified), strings.Join(why, "; "), more)), nil
+	}
 	if err := r.execute(ctx, t); err != nil {
+		var gap *envGapError
+		if errors.As(err, &gap) {
+			return r.finishAs(classEnvSetup, "INCONCLUSIVE", gap.reason), nil
+		}
 		return rep, err
 	}
 	// findings must exist before overall(): a --fail-on uncovered_change gates
@@ -619,8 +658,18 @@ func (r *runner) loadHoldout() error {
 }
 
 func (r *runner) finish(verdict, reason string) *report {
+	return r.finishAs("", verdict, reason)
+}
+
+// finishAs ends the run with an explicit reason class; "" derives it from the
+// final verdict and the tests (classFor).
+func (r *runner) finishAs(class, verdict, reason string) *report {
 	verdict, reason = r.policyVerdict(verdict, reason)
 	r.rep.Verdict, r.rep.Reason = verdict, reason
+	if class == "" || verdictClass(verdict) != "" {
+		class = r.rep.classFor(verdict)
+	}
+	r.rep.ReasonClass = class
 	r.rep.ExitCode = exitCodes[verdict]
 	sort.Slice(r.rep.Findings, func(i, j int) bool {
 		a, b := r.rep.Findings[i], r.rep.Findings[j]
