@@ -610,14 +610,16 @@ func TestFrontMatterKeys(t *testing.T) {
 		src  string
 		want []string // nil: no keys at all
 	}{
-		"plain":            {"---\ntitle: A\nupdated: 1\n---\nbody: x\n", []string{"title", "updated"}},
-		"no closing line":  {"---\ntitle: A\nupdated: 1\n", nil},
-		"no block":         {"# A\ntitle: A\n", nil},
-		"nested keys":      {"---\ntitle: A\nmeta:\n  updated: 1\n---\n", []string{"title", "meta"}},
-		"block scalar":     {"---\ntitle: |\n  updated: not a key\n---\n", []string{"title"}},
-		"quoted keys":      {"---\n\"title\": A\n'updated': 1\n---\n", []string{"title", "updated"}},
-		"list and comment": {"---\n# updated: 1\ntags:\n- updated: 2\n---\n", []string{"tags"}},
-		"crlf":             {"---\r\ntitle: A\r\n---\r\n", []string{"title"}},
+		"plain":                {"---\ntitle: A\nupdated: 1\n---\nbody: x\n", []string{"title", "updated"}},
+		"no closing line":      {"---\ntitle: A\nupdated: 1\n", nil},
+		"no block":             {"# A\ntitle: A\n", nil},
+		"nested keys":          {"---\ntitle: A\nmeta:\n  updated: 1\n---\n", []string{"title", "meta"}},
+		"block scalar":         {"---\ntitle: |\n  updated: not a key\n---\n", []string{"title"}},
+		"quoted keys":          {"---\n\"title\": A\n'updated': 1\n---\n", []string{"title", "updated"}},
+		"list and comment":     {"---\n# updated: 1\ntags:\n- updated: 2\n---\n", []string{"tags"}},
+		"no space after colon": {"---\ntitle: A\nowner:alice\n---\n", []string{"title"}},
+		"empty value":          {"---\ntitle: A\ntags:\n---\n", []string{"title", "tags"}},
+		"crlf":                 {"---\r\ntitle: A\r\n---\r\n", []string{"title"}},
 	} {
 		got := frontMatterKeys([]byte(c.src))
 		if c.want == nil && got != nil {
