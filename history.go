@@ -58,10 +58,11 @@ type histRecord struct {
 	Findings       map[string]int `json:"findings,omitempty"` // detector -> hits
 	DurationS      float64        `json:"duration_s"`
 	// ReasonClass and Reason say why a run that is not RED ended as it did: a
-	// stable class (reason.go) and a short scrubbed message (one line, no
-	// secrets, no home paths). Absent on RED runs and on version 1 rows.
-	ReasonClass string `json:"reason_class,omitempty"`
-	Reason      string `json:"reason,omitempty"`
+	// stable class (reason.go) and oxred's own short message (one line, no
+	// home paths). Reason is a reasonText: free text of a report cannot be
+	// assigned to it. Absent on RED runs and on version 1 rows.
+	ReasonClass string     `json:"reason_class,omitempty"`
+	Reason      reasonText `json:"reason,omitempty"`
 	// RepoDir and Args let `oxred recheck` re-run the same check later: the
 	// absolute checkout path and the run's argv after the binary name, verbatim.
 	// Args holds no secret: oxred has no secret-bearing flag (a test over the

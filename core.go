@@ -157,7 +157,9 @@ type testReport struct {
 	// env: an INCONCLUSIVE verdict that is an environment gap (a missing link
 	// or module), not a revert that does not build. Typed evidence for the
 	// run's reason class; never serialised.
-	env            bool
+	env bool
+	// envBrief is the history's fixed text for an env gap (reasonText).
+	envBrief       reasonText
 	body, baseBody string
 	file           string
 }
@@ -275,8 +277,12 @@ type report struct {
 	// stage is the phase run() was in when it last advanced; brief is the
 	// fixed one-line text of an environment error. Both feed the history's
 	// reason (reasonOf); neither is reported: they are oxred's own words.
-	stage string
-	brief string
+	stage reasonText
+	brief reasonText
+	// note is the history's text for the verdict: Reason's fixed-text twin
+	// (reasonText, reason.go). Reason is free text of the report; note never
+	// is.
+	note reasonText
 }
 
 type runSummary struct {
@@ -413,6 +419,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.policyStage(ctx); err != nil {
 		return rep, err
 	}
+	rep.stage = stageHoldout
 	if err := r.loadHoldout(); err != nil {
 		return rep, err
 	}
@@ -464,7 +471,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 			src = filepath.Join(o.repo, name)
 		}
 		if !fileExists(src) {
-			return rep, &envError{msg: fmt.Sprintf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src), brief: "--link source missing: " + name}
+			return rep, &envError{msg: fmt.Sprintf("--link %s: source %s does not exist; create it or pass --link NAME=SRC", name, src), brief: reasonf("--link source missing: %s", name)}
 		}
 		if err := t.link(ctx, name, src); err != nil {
 			return rep, err
@@ -477,6 +484,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 			}
 		}
 	}
+	rep.stage = stageSetup
 	if r.rc.iso, err = newIsolation(ctx, r.rc, run, o.noSandbox); err != nil {
 		return rep, err
 	}
@@ -500,7 +508,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.identify(ctx); err != nil {
 		var gap *envGapError
 		if errors.As(err, &gap) {
-			return r.finishAs(classEnvSetup, "INCONCLUSIVE", gap.reason), nil
+			return r.finishAs(classEnvSetup, "INCONCLUSIVE", gap.brief, gap.reason), nil
 		}
 		return rep, err
 	}
@@ -511,7 +519,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.execute(ctx, t); err != nil {
 		var gap *envGapError
 		if errors.As(err, &gap) {
-			return r.finishAs(classEnvSetup, "INCONCLUSIVE", gap.reason), nil
+			return r.finishAs(classEnvSetup, "INCONCLUSIVE", gap.brief, gap.reason), nil
 		}
 		return rep, err
 	}
@@ -529,7 +537,8 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}
-	return r.finish(r.overall()), nil
+	verdict, note := r.overall()
+	return r.finishAs("", verdict, note, r.envDetail(verdict)), nil
 }
 
 // policyReplaces reports whether a failed policy rule turns this verdict into
@@ -546,12 +555,12 @@ func policyReplaces(verdict string) bool {
 
 // policyVerdict applies the policy stage to the decided verdict. finish calls
 // it, so every way a run ends (the early returns included) honours the stage.
-func (r *runner) policyVerdict(verdict, reason string) (string, string) {
+func (r *runner) policyVerdict(verdict string, reason reasonText) (string, reasonText) {
 	ids := r.rep.policyFailed()
 	if !policyReplaces(verdict) || len(ids) == 0 {
 		return verdict, reason
 	}
-	return "POLICY_FAIL", fmt.Sprintf("%d of %d rule(s) in %s failed: %s", len(ids), len(r.rep.Policy), policyConfigPath, strings.Join(ids, ", "))
+	return "POLICY_FAIL", reasonf("%d of %d rule(s) in %s failed: %s", len(ids), len(r.rep.Policy), policyConfigPath, strings.Join(ids, ", "))
 }
 
 func (r *runner) classifyFiles() error {
@@ -645,15 +654,20 @@ func (r *runner) loadHoldout() error {
 	return nil
 }
 
-func (r *runner) finish(verdict, reason string) *report {
-	return r.finishAs("", verdict, reason)
+func (r *runner) finish(verdict string, note reasonText) *report {
+	return r.finishAs("", verdict, note, "")
 }
 
 // finishAs ends the run with an explicit reason class; "" derives it from the
-// final verdict and the tests (classFor).
-func (r *runner) finishAs(class, verdict, reason string) *report {
-	verdict, reason = r.policyVerdict(verdict, reason)
-	r.rep.Verdict, r.rep.Reason = verdict, reason
+// final verdict and the tests (classFor). note is the history's text; detail,
+// when given, is the report's longer reason in its place (an environment gap
+// names the package and the --link to pass).
+func (r *runner) finishAs(class, verdict string, note reasonText, detail string) *report {
+	verdict, note = r.policyVerdict(verdict, note)
+	r.rep.Verdict, r.rep.Reason, r.rep.note = verdict, string(note), note
+	if detail != "" && verdict == "INCONCLUSIVE" {
+		r.rep.Reason = detail
+	}
 	if class == "" || verdictClass(verdict) != "" {
 		class = r.rep.classFor(verdict)
 	}

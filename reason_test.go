@@ -64,7 +64,7 @@ func TestClassifyError(t *testing.T) {
 		ctx   context.Context
 		err   error
 		class string
-		brief string
+		brief reasonText
 	}{
 		{"child error after cancel", canceled, child, classCanceled, ""},
 		{"wrapped cancel", live, fmt.Errorf("run: %w", context.Canceled), classCanceled, ""},
@@ -94,7 +94,7 @@ func TestMissingLinkIsEnvSetupWithoutHomePaths(t *testing.T) {
 	if r.Verdict != "ERROR" || rec.ReasonClass != classEnvSetup {
 		t.Fatalf("verdict %s, record %+v", r.Verdict, rec)
 	}
-	if want := "--link source missing: node_modules"; rec.Reason != want {
+	if want := reasonText("--link source missing: node_modules"); rec.Reason != want {
 		t.Errorf("reason %q, want %q", rec.Reason, want)
 	}
 	if !strings.Contains(r.Error, "nowhere") {
@@ -134,7 +134,7 @@ func TestUnlinkedVitestIsEnvSetup(t *testing.T) {
 	nodeModules(t)
 	f := tsFixture(t, filepath.Join(t.TempDir(), "marker"))
 	r, rec := runRec(t, f)
-	if r.Verdict != "INCONCLUSIVE" || rec.ReasonClass != classEnvSetup || !strings.Contains(rec.Reason, "--link node_modules") {
+	if r.Verdict != "INCONCLUSIVE" || rec.ReasonClass != classEnvSetup || !strings.Contains(string(rec.Reason), "--link node_modules") {
 		t.Fatalf("verdict %s record %+v", r.Verdict, rec)
 	}
 	// a collection error that names a package the clone lacks takes the same
@@ -162,7 +162,7 @@ func TestVitestMissingFromLinkIsEnvSetup(t *testing.T) {
 	}
 	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
 	r, rec := runRec(t, f, "--link", "node_modules="+only)
-	if r.Verdict != "INCONCLUSIVE" || rec.ReasonClass != classEnvSetup || !strings.Contains(rec.Reason, "lacks vitest") || strings.Contains(rec.Reason, only) {
+	if r.Verdict != "INCONCLUSIVE" || rec.ReasonClass != classEnvSetup || rec.Reason != briefVitest || !strings.Contains(r.Reason, "lacks vitest") {
 		t.Fatalf("verdict %s (%s) record %+v", r.Verdict, r.Error, rec)
 	}
 }
@@ -176,7 +176,7 @@ func TestHeadFailsClasses(t *testing.T) {
 	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy},
 		map[string]string{"m.go": goAbsBuggy + "\nfunc Neg(x int) int { return x }\n", "m_test.go": failing})
 	r, rec := runRec(t, f)
-	if r.Verdict != "HEAD_FAILS" || rec.ReasonClass != classHeadTestsFail || !strings.Contains(rec.Reason, "fx::TestAbsNegative") && !strings.Contains(rec.Reason, "TestAbsNegative") {
+	if r.Verdict != "HEAD_FAILS" || rec.ReasonClass != classHeadTestsFail || !strings.Contains(string(rec.Reason), "fx::TestAbsNegative") && !strings.Contains(string(rec.Reason), "TestAbsNegative") {
 		t.Errorf("failing test: verdict %s record %+v", r.Verdict, rec)
 	}
 	broken := strings.Replace(failing, "Abs(-2)", "Missing(-2)", 1)
@@ -213,11 +213,11 @@ func TestScrubReason(t *testing.T) {
 		if c.name == "repo path" {
 			repo = "/srv/work/repo"
 		}
-		if got := scrubReason(c.in, repo); got != c.want {
+		if got := scrubReason(reasonText(c.in), repo); string(got) != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
-	got := scrubReason(long, "")
+	got := string(scrubReason(reasonText(long), ""))
 	if utf8.RuneCountInString(got) != reasonMax || !strings.HasSuffix(got, "…") || !utf8.ValidString(got) {
 		t.Errorf("truncation: %d runes, valid=%v", utf8.RuneCountInString(got), utf8.ValidString(got))
 	}
@@ -333,14 +333,38 @@ func TestReasonNeverCarriesRawText(t *testing.T) {
 	const sentinel = "SENTINEL_9f3"
 	errRep := &report{Verdict: "ERROR", ReasonClass: classInternal,
 		Error: "git fetch origin x: exit status 128: fatal: " + sentinel}
-	if _, msg := reasonOf(errRep); strings.Contains(msg, sentinel) || msg == "" {
+	if _, msg := reasonOf(errRep); strings.Contains(string(msg), sentinel) || msg == "" {
 		t.Errorf("ERROR reason %q", msg)
 	}
 	headRep := &report{Verdict: "HEAD_FAILS", ReasonClass: classHeadTestsFail, Reason: "1 test(s) fail or flake at head",
+		note: "1 test(s) fail or flake at head",
 		Tests: []*testReport{{ID: "pkg::TestX", Verdict: vHeadFails, Reason: "fails at head " + sentinel,
 			Head: []tres{{O: oError, Msg: "panic: " + sentinel}}}}}
-	if _, msg := reasonOf(headRep); strings.Contains(msg, sentinel) || !strings.Contains(msg, "pkg::TestX") {
+	if _, msg := reasonOf(headRep); strings.Contains(string(msg), sentinel) || !strings.Contains(string(msg), "pkg::TestX") {
 		t.Errorf("HEAD_FAILS reason %q", msg)
+	}
+	// the report's free reason text is not the history's: only note is
+	freeRep := &report{Verdict: "INCONCLUSIVE", ReasonClass: classEnvSetup, Reason: "module " + sentinel + " is not importable", note: briefPytestImport}
+	if _, msg := reasonOf(freeRep); strings.Contains(string(msg), sentinel) || msg != briefPytestImport {
+		t.Errorf("INCONCLUSIVE reason %q", msg)
+	}
+}
+
+// An environment gap stores a fixed brief and keeps the detailed text in the
+// report, for the vitest path (a dependency the caller's checkout resolves) and
+// when a --link source lacks vitest. The pytest path is covered at the unit
+// level above: it needs an interpreter.
+// Mutation: store tg.tr.Reason (not envBrief) in overall(), or drop the detail
+// in finishAs, and this fails by assertion.
+func TestEnvGapStoresTheBriefAndReportKeepsTheDetail(t *testing.T) {
+	nm := nodeModules(t)
+	f, _ := wsFixture(t, "", wsTest)
+	r, rec := runRec(t, f, "--link", "node_modules="+nm)
+	if r.Verdict != "INCONCLUSIVE" || rec.ReasonClass != classEnvSetup || rec.Reason != briefVitestImport {
+		t.Fatalf("verdict %s, record %+v", r.Verdict, rec)
+	}
+	if !strings.Contains(r.Reason, "fx-dep") || !strings.Contains(r.Reason, "--link web/node_modules") {
+		t.Errorf("the report keeps the detail: %q", r.Reason)
 	}
 }
 
@@ -351,19 +375,59 @@ func TestReasonText(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		rep  *report
-		want string
+		want reasonText
 	}{
 		{"canceled", &report{Verdict: "ERROR", ReasonClass: classCanceled, stage: stageExecute}, "canceled during execute"},
 		{"canceled, no stage", &report{Verdict: "ERROR", ReasonClass: classCanceled}, "canceled"},
 		{"environment", &report{Verdict: "ERROR", ReasonClass: classEnvSetup, brief: "gh pr view failed", stage: stageResolve}, "gh pr view failed"},
 		{"environment, imported summary", &report{Verdict: "ERROR", ReasonClass: classEnvSetup}, "environment error"},
 		{"internal", &report{Verdict: "ERROR", ReasonClass: classInternal, stage: stageMutants}, "internal error during mutants"},
-		{"fails", &report{Verdict: "HEAD_FAILS", Reason: "R", Tests: []*testReport{{ID: "A", Verdict: vHeadFails, Head: []tres{{O: oFail}}}}}, "R; first: A fails"},
-		{"flaky", &report{Verdict: "HEAD_FAILS", Reason: "R", Tests: []*testReport{{ID: "A", Verdict: vFlaky, Head: []tres{{O: oPass}, {O: oFail}}}}}, "R; first: A flaky"},
-		{"template only", &report{Verdict: "UNSUPPORTED", Reason: "the change adds tests oxred cannot address"}, "the change adds tests oxred cannot address"},
+		{"fails", &report{Verdict: "HEAD_FAILS", note: "R", Tests: []*testReport{{ID: "A", Verdict: vHeadFails, Head: []tres{{O: oFail}}}}}, "R; first: A fails"},
+		{"flaky", &report{Verdict: "HEAD_FAILS", note: "R", Tests: []*testReport{{ID: "A", Verdict: vFlaky, Head: []tres{{O: oPass}, {O: oFail}}}}}, "R; first: A flaky"},
+		{"template only", &report{Verdict: "UNSUPPORTED", note: "the change adds tests oxred cannot address"}, "the change adds tests oxred cannot address"},
 	} {
 		if _, got := reasonOf(c.rep); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// The pytest env gap stores the fixed brief: the module name the runner
+// printed and the interpreter path stay in the report.
+// Mutation: store tg.tr.Reason (not envBrief) for the pytest branch in
+// execute.go and this fails by assertion.
+func TestPytestImportGapStoresTheBrief(t *testing.T) {
+	stub := filepath.Join(t.TempDir(), "fakepython")
+	script := "#!/bin/sh\n" +
+		"echo \"ImportError while loading conftest 'conftest.py'.\" >&2\n" +
+		"echo \"ModuleNotFoundError: No module named 'SENTINEL_9f3'\" >&2\n" +
+		"exit 4\n"
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n"},
+		map[string]string{
+			"lib.py":            "def f(x):\n    return abs(x)\n",
+			"tests/test_lib.py": "from lib import f\n\ndef test_abs():\n    assert f(-2) == 2\n",
+		})
+	r, rec := runRec(t, f, "--python", stub)
+	if r.Verdict != "INCONCLUSIVE" || rec.ReasonClass != classEnvSetup || rec.Reason != briefPytestImport {
+		t.Fatalf("verdict %s, record %+v", r.Verdict, rec)
+	}
+	if !strings.Contains(r.Reason, "SENTINEL_9f3") {
+		t.Errorf("the report keeps the module: %q", r.Reason)
+	}
+}
+
+// A holdout directory that cannot be read fails in its own phase, not the
+// policy's.
+// Mutation: drop the stageHoldout assignment in run (core.go) and this fails
+// by assertion (policy).
+func TestHoldoutFailureHasItsOwnPhase(t *testing.T) {
+	f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy},
+		map[string]string{"m.go": absFix, "m_test.go": goTestAbs})
+	r, rec := runRec(t, f, "--holdout", filepath.Join(t.TempDir(), "absent"))
+	if r.Verdict != "ERROR" || rec.Reason != "internal error during holdout" {
+		t.Errorf("verdict %s (%s), record %+v", r.Verdict, r.Error, rec)
 	}
 }

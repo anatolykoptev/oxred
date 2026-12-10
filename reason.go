@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -119,26 +120,56 @@ func (rep *report) classFor(verdict string) string {
 	return classInternal
 }
 
+// reasonText is the type of everything the history stores as a run's reason.
+// It is a closed type: its values come from the constants in this package,
+// from reasonf (a constant format with counts and repository identifiers as
+// arguments: test IDs, policy rule ids, argv names) and from nothing else. The
+// free text of a report (rep.Reason, rep.Error, a test's runner output) is a
+// plain string, so assigning it to a history field is a compile error; a
+// conversion has to be written out here, where a reviewer looks for it.
+type reasonText string
+
+// reasonf formats a reason text. The format is a constant of this package;
+// every argument is a number or a repository identifier, never output of a
+// runner, a remote or an error.
+func reasonf(format string, args ...any) reasonText {
+	return reasonText(fmt.Sprintf(format, args...))
+}
+
 // The phases of run(), recorded on the report as it advances so a failed run
-// can say where it ended without quoting the error. Fixed words, never
-// derived from input.
+// can say where it ended without quoting the error. Fixed words.
 const (
-	stageResolve  = "resolve"
-	stageDiff     = "diff"
-	stagePolicy   = "policy"
-	stageClone    = "clone"
-	stageLink     = "link"
-	stageIdentify = "identify"
-	stageExecute  = "execute"
-	stageCoverage = "coverage"
-	stageMutants  = "mutants"
+	stageResolve  reasonText = "resolve"
+	stageDiff     reasonText = "diff"
+	stagePolicy   reasonText = "policy"
+	stageHoldout  reasonText = "holdout"
+	stageClone    reasonText = "clone"
+	stageLink     reasonText = "link"
+	stageSetup    reasonText = "setup"
+	stageIdentify reasonText = "identify"
+	stageExecute  reasonText = "execute"
+	stageCoverage reasonText = "coverage"
+	stageMutants  reasonText = "mutants"
+)
+
+// The stored text of the environment gaps that end a run INCONCLUSIVE. The
+// report keeps the detailed reason (the package, the --link to pass).
+const (
+	briefTypescript   reasonText = "typescript is not resolvable in the clone: pass --link node_modules"
+	briefVitest       reasonText = "vitest is not installed in the clone: pass --link node_modules"
+	briefVitestImport reasonText = "vitest cannot resolve a dependency the caller's checkout has: pass --link node_modules"
+	briefPytestImport reasonText = "pytest cannot import a module that is not in the head tree: install it in the interpreter"
+	briefUnspecified  reasonText = "environment gap"
 )
 
 // envError marks an error that comes from the caller's environment (an
 // unreachable PR or commit, a --link source that is not there): the run ends
 // ERROR with class env_setup, not internal. msg is the full error for the
 // report; brief is the fixed line the history stores in its place.
-type envError struct{ msg, brief string }
+type envError struct {
+	msg   string
+	brief reasonText
+}
 
 func (e *envError) Error() string { return e.msg }
 
@@ -147,7 +178,7 @@ func (e *envError) Error() string { return e.msg }
 // context as well, because the error a child process returns after its
 // context was cancelled does not wrap the cancellation), an environment
 // error, or oxred's own failure.
-func classifyError(ctx context.Context, err error) (class, brief string) {
+func classifyError(ctx context.Context, err error) (class string, brief reasonText) {
 	var ee *envError
 	switch {
 	case ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
@@ -170,10 +201,10 @@ var (
 // scrubReason makes oxred's own reason text safe for the history and a
 // terminal: home directories and the checkout path shortened, control
 // characters and line breaks gone, cut to reasonMax runes. It is not a secret
-// filter: reasonOf builds the text from typed fields only, so no runner or
-// error output reaches it.
-func scrubReason(s, repoPath string) string {
-	s = strings.ToValidUTF8(s, "?")
+// filter: a reasonText holds fixed text, counts and repository identifiers
+// (test IDs, policy rule ids, argv names), and no runner or error output.
+func scrubReason(in reasonText, repoPath string) reasonText {
+	s := strings.ToValidUTF8(string(in), "?")
 	if repoPath != "" && repoPath != "/" {
 		s = strings.ReplaceAll(s, strings.TrimRight(repoPath, "/"), ".")
 	}
@@ -195,17 +226,17 @@ func scrubReason(s, repoPath string) string {
 	if utf8.RuneCountInString(s) > reasonMax {
 		s = string([]rune(s)[:reasonMax-1]) + "…"
 	}
-	return s
+	return reasonText(s)
 }
 
 // reasonOf is the class and the stored message of a finished run; both empty
-// for a RED run. The message is built from oxred's own text only: the run's
-// reason (a template), the phase an ERROR ended in, an environment error's
-// fixed brief, and for HEAD_FAILS the first failing test's ID and how it
-// failed. It never reads the raw error (rep.Error) or a test's runner output:
-// those can carry anything the repo, a remote or a child process printed,
-// including secrets, and stay in the report only.
-func reasonOf(rep *report) (class, msg string) {
+// for a RED run. The message is a reasonText built from oxred's own text: the
+// run's note (fixed text and counts, set where the verdict is decided), the
+// phase an ERROR ended in, an environment error's fixed brief, and for
+// HEAD_FAILS the first failing test's ID and how it failed. The report's free
+// text (rep.Reason, rep.Error, a test's output) cannot be assigned to the
+// result: they are strings, and stay in the report only.
+func reasonOf(rep *report) (class string, msg reasonText) {
 	if rep.Verdict == "RED" || rep.Verdict == "" {
 		return "", ""
 	}
@@ -217,24 +248,24 @@ func reasonOf(rep *report) (class, msg string) {
 	case "ERROR":
 		msg = errorBrief(rep, class)
 	case "HEAD_FAILS":
-		msg = rep.Reason
+		msg = rep.note
 		for _, t := range rep.Tests {
 			if t.Verdict != vHeadFails && t.Verdict != vFlaky {
 				continue
 			}
-			msg += "; first: " + t.ID + " " + headOutcomeWord(t)
+			msg += reasonf("; first: %s %s", t.ID, headOutcomeWord(t))
 			break
 		}
 	default:
-		msg = rep.Reason
+		msg = rep.note
 	}
 	return class, scrubReason(msg, rep.Repo)
 }
 
 // errorBrief is the stored text of an ERROR run: fixed words and the phase.
 // A summary imported from a file carries neither, and gets the class alone.
-func errorBrief(rep *report, class string) string {
-	at := ""
+func errorBrief(rep *report, class string) reasonText {
+	at := reasonText("")
 	if rep.stage != "" {
 		at = " during " + rep.stage
 	}

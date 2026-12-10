@@ -122,7 +122,7 @@ func (v vitestAdapter) run(ctx context.Context, rc *runCtx, units []string, _ []
 	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
 	entry := filepath.Join(rc.jsRoot(), "node_modules", "vitest", "vitest.mjs")
 	if _, err := os.Stat(entry); err != nil {
-		return res, &envGapError{reason: "vitest is not installed in the clone (an environment failure, not a test failure): " + vitestMissingFix(rc)}
+		return res, &envGapError{reason: "vitest is not installed in the clone (an environment failure, not a test failure): " + vitestMissingFix(rc), brief: briefVitest}
 	}
 	var files []string
 	for _, u := range units {
