@@ -368,6 +368,16 @@ func TestPolicyNoConfigChangesNothing(t *testing.T) {
 	if r.Verdict != "NO_TESTS" || r.ExitCode != exitCodes["NO_TESTS"] {
 		t.Errorf("verdict %s exit %d, want NO_TESTS %d", r.Verdict, r.ExitCode, exitCodes["NO_TESTS"])
 	}
+	// Positive control, so the no-config assertions above cannot pass for a
+	// stage that never runs: the same change with a rule declared at base
+	// does report a policy section.
+	fc := newFixture(t, map[string]string{
+		".oxred/policy.toml": "[[rules]]\nid = \"keep-exec\"\nkind = \"mode\"\n",
+		"a.txt":              "x\n",
+	}, map[string]string{"a.txt": "y\n"})
+	if rc := fc.run(); len(rc.Policy) != 1 || rc.PolicyOK == nil || !*rc.PolicyOK {
+		t.Errorf("a declared rule produced no passing policy section: %+v %v", rc.Policy, rc.PolicyOK)
+	}
 	// A config file with no rules behaves like no file.
 	f2 := newFixture(t, map[string]string{
 		".oxred/policy.toml": "# nothing declared\n",
