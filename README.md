@@ -13,6 +13,17 @@ A coding agent, or a hurried human, can ship a fix together with a test that pas
 A green CI run does not catch any of that.
 Pass/fail comes from the runner's structured output, never from matching prose. For TypeScript and Python, failure messages are also matched only to tell API-shape errors from behaviour failures.
 
+## How oxred compares
+
+| Tool | What it does | How oxred differs |
+|---|---|---|
+| [redgreen-check](https://github.com/b84330808/redgreen-check) | Revert-and-rerun: the change's tests must pass at head and fail in a worktree with only the non-test changes reverted (pytest, jest, vitest, go, cargo) | The same check, and redgreen-check covers more runners (jest, cargo); oxred adds the [verdict taxonomy](docs/verdicts.md), environment setup into the throwaway clone ([`--link`, `--python`](docs/cli.md)), [run history](docs/history.md) with `stats` and `recheck`, and [diff-level integrity findings](docs/detectors.md) |
+| Mutation testing ([Stryker](https://stryker-mutator.io/), [PIT](https://pitest.org/), [mutmut](https://github.com/boxed/mutmut)) | Injects synthetic bugs into production code; the tests must kill them | oxred reverts the real change instead of inventing bugs; its mutants of the changed Go lines are [review-only](docs/verdicts.md) and never change the verdict |
+| Diff mutation ([Reapr](https://github.com/reapr-corp/reapr), [TraceAxiom Verify](https://traceaxiom.com/verify), in development) | Scopes mutation to the PR diff: Reapr runs the project's StrykerJS/cargo-mutants config on changed lines; Verify also runs base and head and accepts only when the tests catch at least 60% of the breaks | oxred gates on the real revert, not a mutant-kill score, and has no threshold |
+| LLM review bots ([CodeRabbit](https://www.coderabbit.ai/), [Devin Review](https://docs.devin.ai/work-with-devin/devin-review)) | A model reads the diff and posts review findings | oxred's pass/fail comes from the runner's structured output, never from prose |
+
+redgreen-check is the closest prior art: it runs the same revert check for five runners, oxred for three (go, Vitest, pytest), and what oxred adds around the check is what a CI gate needs: the verdict taxonomy, environment setup into the throwaway clone, the run history that `stats` and `recheck` read, and the integrity detectors. Mutation testing asks a different question — would some test notice a synthetic bug — and Reapr and TraceAxiom Verify (in development) scope that question to the PR diff; oxred keeps mutation review-only and gates only on the real revert. Review bots read the diff with a model; oxred never does. What oxred does not do: it does not propose tests or fixes, it has no mutant-kill score threshold, and for jest or cargo repositories redgreen-check is the tool. The ideas oxred builds on are credited in [docs/prior-art.md](docs/prior-art.md).
+
 ## Install
 
 ```
@@ -42,9 +53,12 @@ The JSON summary goes to stdout (or to `--json`), and a short human report goes 
 
 An exit code of 0 is the `RED` verdict: every non-exempt diff-derived test failed on the reverted production code, twice, by a real test failure. Every other verdict is nonzero; read the [verdict reference](docs/verdicts.md) before automating around it.
 
+On GitHub, the [composite action](docs/github-action.md) runs this check on every pull request.
+
 ## Documentation
 
 - [CLI reference](docs/cli.md) — every flag and environment variable
+- [GitHub Action](docs/github-action.md) — run oxred on pull requests
 - [Verdicts, exit codes and JSON](docs/verdicts.md)
 - [How oxred decides](docs/how-it-decides.md)
 - [Detector reference](docs/detectors.md)
