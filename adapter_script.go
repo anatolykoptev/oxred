@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -27,6 +28,32 @@ type scriptOut struct {
 	Helpers map[string]string `json:"helpers"`
 }
 
+// tsExitUnresolvable is the exit status oxred asks scripts/tsparse.cjs to use
+// when `typescript` does not resolve from the js root of the clone (defined
+// here once and passed as an argument; the stderr text is free).
+const tsExitUnresolvable = 4
+
+// envGapError: the run cannot judge because the clone has no typescript (an
+// unlinked node_modules). It ends the run as INCONCLUSIVE with the reason,
+// like a vitest collection error does. It is decided from the sandboxed
+// parse inside the clone alone: nothing in the caller's tree is read or run.
+type envGapError struct{ reason string }
+
+func (e *envGapError) Error() string { return e.reason }
+
+// tsGap is the reason for a tsparse "typescript not resolvable" status.
+func (rc *runCtx) tsGap(path string) error {
+	fix := "pass --link node_modules[=SRC] naming an install that has typescript (the workspace root when it is hoisted)"
+	for _, l := range rc.opt.links {
+		name, _, _ := strings.Cut(l, "=")
+		if filepath.Base(filepath.Clean(name)) == "node_modules" {
+			fix = "the source of your --link " + name + " lacks typescript: replace it with an install that has it (the workspace root when it is hoisted)"
+			break
+		}
+	}
+	return &envGapError{reason: fmt.Sprintf("cannot parse %s: typescript is not resolvable in the clone (an environment failure, not a test failure): %s", path, fix)}
+}
+
 // parseWithScript writes src to a temp file and runs an embedded parser.
 func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, argsBefore []string, path string, src []byte) (parsed, error) {
 	sp := filepath.Join(rc.out, filepath.Base(script))
@@ -42,7 +69,7 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 	}
 	args := append(append([]string{}, argsBefore...), sp)
 	if script == "scripts/tsparse.cjs" {
-		args = append(args, rc.jsRoot(), tmp)
+		args = append(args, rc.jsRoot(), tmp, strconv.Itoa(tsExitUnresolvable))
 	} else {
 		args = append(args, tmp)
 	}
@@ -51,6 +78,9 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 		return parsed{}, err
 	}
 	if pr.Exit != 0 {
+		if script == "scripts/tsparse.cjs" && pr.Exit == tsExitUnresolvable {
+			return parsed{}, rc.tsGap(path)
+		}
 		return parsed{}, fmt.Errorf("parse %s: %s", path, tail(string(pr.Stderr), 10))
 	}
 	var so scriptOut

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -477,6 +478,10 @@ func run(ctx context.Context, o *options) (*report, error) {
 		rep.Setup = append(rep.Setup, goModDownload(ctx, r.rc.iso, t.dir, baseMods)...)
 	}
 	if err := r.identify(ctx); err != nil {
+		var gap *envGapError
+		if errors.As(err, &gap) {
+			return r.finish("INCONCLUSIVE", gap.reason), nil
+		}
 		return rep, err
 	}
 	if len(r.targets) == 0 {
