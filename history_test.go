@@ -101,6 +101,60 @@ func TestNoHistoryWritesNothing(t *testing.T) {
 	}
 }
 
+// A run that cannot take the host lock is an ERROR about the caller's
+// environment, and the history records it like any other ERROR: one row with
+// class env_setup and fixed text naming the wait, not the lock path or the
+// run that holds a slot. A --no-history run stays empty.
+// Mutation: skip recordRun in runMain's lock error branch and this fails.
+func TestLockFailureRecordsHistory(t *testing.T) {
+	lock := lockTestEnv(t)
+	t.Setenv("OXRED_SLOTS", "1")
+	unlock, err := lockHost(io.Discard)
+	if err != nil {
+		t.Fatalf("hold the only slot: %v", err)
+	}
+	defer unlock()
+	t.Setenv("OXRED_LOCK_WAIT", "50ms")
+
+	repo := t.TempDir()
+	args := func(h string, extra ...string) []string {
+		base := []string{"--repo", repo, "--base", "base", "--head", "head", "--history", h}
+		return append(base, extra...)
+	}
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	var stderr bytes.Buffer
+	if code := realMain(args(h), &bytes.Buffer{}, &stderr); code != exitCodes["ERROR"] {
+		t.Fatalf("exit %d, want ERROR (%d); stderr:\n%s", code, exitCodes["ERROR"], stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "oxred: lock:") {
+		t.Errorf("stderr does not name the lock failure:\n%s", stderr.String())
+	}
+	recs, bad, err := readHistory(h)
+	if err != nil || bad != 0 || len(recs) != 1 {
+		t.Fatalf("records=%d bad=%d err=%v", len(recs), bad, err)
+	}
+	r := recs[0]
+	if r.Verdict != "ERROR" || r.ExitCode != exitCodes["ERROR"] || r.ReasonClass != classEnvSetup {
+		t.Errorf("record = %+v, want ERROR/env_setup", r)
+	}
+	if r.Reason != briefLock {
+		t.Errorf("reason = %q, want the fixed %q", r.Reason, briefLock)
+	}
+	if strings.Contains(string(r.Reason), lock) || strings.Contains(string(r.Reason), filepath.Dir(lock)) {
+		t.Errorf("reason names the lock path: %q", r.Reason)
+	}
+
+	// --no-history keeps the run unchanged: the same ERROR, and no file.
+	h2 := filepath.Join(t.TempDir(), "h2.jsonl")
+	var stderr2 bytes.Buffer
+	if code := realMain(args(h2, "--no-history"), &bytes.Buffer{}, &stderr2); code != exitCodes["ERROR"] {
+		t.Errorf("--no-history exit %d, want ERROR (%d)", code, exitCodes["ERROR"])
+	}
+	if _, err := os.Stat(h2); !os.IsNotExist(err) {
+		t.Errorf("--no-history wrote %s (%v)", h2, err)
+	}
+}
+
 // A history that cannot be written warns once and leaves the verdict and the
 // exit code exactly as a run without history gives them.
 func TestHistoryFailureKeepsVerdictAndExit(t *testing.T) {
