@@ -145,7 +145,16 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		fs.Usage()
 		return exitCodes["USAGE"]
 	}
-	if o.pr > 0 && o.prTitle != "" {
+	// Whether --title was given, not whether its value is non-empty: --pr N
+	// --title= (an explicitly empty title) is the same usage error as --pr N
+	// --title=foo. An empty --title on a --base/--head run stays "no title".
+	titleSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "title" {
+			titleSet = true
+		}
+	})
+	if o.pr > 0 && titleSet {
 		fmt.Fprintln(stderr, "oxred: --title is for --base/--head runs: --pr resolves the title from GitHub")
 		return exitCodes["USAGE"]
 	}
