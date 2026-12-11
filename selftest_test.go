@@ -277,6 +277,23 @@ func TestGoStubPureAddition(t *testing.T) {
 	}
 }
 
+// Once every target has a confirmed kill the remaining mutants cannot change
+// a verdict: the pass stops instead of spending the rest of the cap.
+func TestMutantPassStopsWhenEveryTargetKilled(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
+	}, map[string]string{
+		"m.go":      "package fx\n\nfunc Old() int { return 1 }\n\nfunc A() int { return 1 }\n\nfunc B() int { return 1 }\n",
+		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestAOne(t *testing.T) {\n\tif A() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n\nfunc TestATwo(t *testing.T) {\n\tif A() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n",
+	})
+	r := f.run("--no-line-mutants")
+	expect(t, r, "RED", map[string]string{"TestAOne": vRed, "TestATwo": vRed})
+	if len(r.Mutants) != 1 {
+		t.Fatalf("%d mutant runs, want 1: %+v", len(r.Mutants), r.Mutants)
+	}
+}
+
 // Mixed diff: a changed function plus a new file. The fine rung reverts the
 // changed function and keeps the new file, so a pure test of the new file's
 // function passes it; that pass must go on to the stub rung, which kills

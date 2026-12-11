@@ -36,9 +36,9 @@ var (
 	keptExt = map[string]bool{".md": true, ".mdx": true, ".txt": true, ".rst": true}
 	codeExt = map[string]string{
 		".go": "go", ".ts": "ts", ".tsx": "ts", ".js": "ts", ".jsx": "ts", ".mjs": "ts", ".cjs": "ts",
-		".mts": "ts", ".cts": "ts", ".py": "py",
+		".mts": "ts", ".cts": "ts", ".py": "py", ".rs": "rust",
 	}
-	unsupportedTestExt = map[string]bool{".swift": true, ".rs": true, ".kt": true, ".java": true, ".rb": true, ".php": true, ".cs": true, ".dart": true}
+	unsupportedTestExt = map[string]bool{".swift": true, ".kt": true, ".java": true, ".rb": true, ".php": true, ".cs": true, ".dart": true}
 )
 
 func classify(path string) string {
@@ -75,6 +75,8 @@ func testAdapterFor(path string) string {
 		return "vitest"
 	case strings.HasSuffix(base, ".py") && (strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.py")):
 		return "pytest"
+	case strings.HasSuffix(base, ".rs") && classify(path) == roleTest:
+		return "rust"
 	case unsupportedTestExt[filepath.Ext(base)] && classify(path) == roleTest:
 		return "unsupported"
 	}

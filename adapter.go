@@ -114,11 +114,26 @@ type opaqueSpan struct {
 	Shape      string
 }
 
+// unitResolver is an adapter whose unit depends on repository files (Rust:
+// the nearest Cargo package manifest), not on the test file's path alone.
+// unit remains the path-only fallback; adapterUnit is the one caller.
+type unitResolver interface {
+	unitAt(ctx context.Context, rc *runCtx, path string) string
+}
+
+func adapterUnit(ctx context.Context, rc *runCtx, a adapter, path string) string {
+	if r, ok := a.(unitResolver); ok {
+		return r.unitAt(ctx, rc, path)
+	}
+	return a.unit(path)
+}
+
 // adapter is one language's test runner. One place defines each.
 type adapter interface {
 	name() string
 	owns(path string) bool
-	// unit is what the runner addresses: Go a package dir, others the file.
+	// unit is the path-only runner scope: Go a package dir, pytest/vitest the
+	// file, Rust its file's dir as a fallback (adapterUnit resolves the crate).
 	unit(path string) string
 	// parse finds tests statically in src (the file at path, any revision).
 	parse(ctx context.Context, rc *runCtx, path string, src []byte) (parsed, error)

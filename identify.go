@@ -45,7 +45,12 @@ func (r *runner) identify(ctx context.Context) error {
 		return p, true, nil
 	}
 	for _, c := range r.changes {
-		if classify(c.Path) != roleTest {
+		testFile := classify(c.Path) == roleTest
+		// Rust unit tests commonly live in an inline #[cfg(test)] module of
+		// the production file itself. Such a file stays production for the
+		// revert, but its test declarations are diff-derived tests too.
+		rustInline := strings.HasSuffix(c.Path, ".rs")
+		if !testFile && !rustInline {
 			continue
 		}
 		var a adapter
@@ -54,10 +59,10 @@ func (r *runner) identify(ctx context.Context) error {
 				a = x
 			}
 		}
-		if a == nil {
+		if a == nil || (!testFile && a.name() != "rust") {
 			continue
 		}
-		unit := a.unit(c.Path)
+		unit := adapterUnit(ctx, rc, a, c.Path)
 		hp, _, err := parseAt(a, rc.head, c.Path)
 		if err != nil {
 			return err
@@ -99,7 +104,7 @@ func (r *runner) identify(ctx context.Context) error {
 				changedHelpers[n] = true
 			}
 		}
-		if len(changedHelpers) == 0 {
+		if !testFile || len(changedHelpers) == 0 {
 			continue
 		}
 		for _, sf := range a.scope(ctx, rc, unit) {
@@ -196,7 +201,7 @@ func (r *runner) identify(ctx context.Context) error {
 			return fmt.Errorf("holdout %s: %w", p, err)
 		}
 		for _, t := range hp.Tests {
-			r.hoKeys[a] = append(r.hoKeys[a], key(a.unit(p), t.Name))
+			r.hoKeys[a] = append(r.hoKeys[a], key(adapterUnit(ctx, rc, a, p), t.Name))
 		}
 	}
 	r.markSourceReaders()

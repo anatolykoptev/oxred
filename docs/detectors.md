@@ -1,6 +1,6 @@
 # Detector reference
 
-All patterns live in one table per language (`patterns.go`). Most detectors report named findings beside the verdict and never change it. Two do change it: `regression` leads to the `REGRESSION` verdict, and `unidentified_test` leads to `UNSUPPORTED`. Separately, `--fail-on` accepts any detector name in this table (comma-separated, or `none`); a named detector that fires turns an otherwise `RED` result into `FLAGGED`. `review_only` is a confidence label, not an exemption from an explicit `--fail-on`.
+All patterns live in one table per language (`patterns.go`). Most detectors report named findings beside the verdict and never change it. Two do change it: `regression` leads to the `REGRESSION` verdict, and `unidentified_test` leads to `UNSUPPORTED`. Separately, `--fail-on` accepts any detector name in this table (comma-separated, or `none`); a named detector that fires turns an otherwise `RED` result into `FLAGGED`. `review_only` is a confidence label, not an exemption from an explicit `--fail-on`. The table has `go`, `ts` and `py` entries; a Rust file selects no detector patterns, so the diff-level integrity detectors do not fire for Rust — the revert verdict still applies.
 
 | Detector | Fires on |
 |---|---|

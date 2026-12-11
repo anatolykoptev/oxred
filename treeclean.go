@@ -159,17 +159,39 @@ func (t *tree) clean(ctx context.Context) ([]string, error) {
 		}
 	}
 	if len(untracked) > 0 {
-		ign, err := t.ignored(ctx, untracked)
+		u, err := t.untrackedDirty(ctx, untracked)
 		if err != nil {
 			return nil, err
 		}
-		for _, u := range untracked {
-			if !ign[u] {
-				dirty = append(dirty, "?? "+u)
-			}
-		}
+		dirty = append(dirty, u...)
 	}
 	return dirty, nil
+}
+
+// untrackedDirty: the untracked paths that head's .gitignore files do not
+// cover and that are not runner artifacts, in git status style.
+func (t *tree) untrackedDirty(ctx context.Context, untracked []string) ([]string, error) {
+	ign, err := t.ignored(ctx, untracked)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, u := range untracked {
+		if !ign[u] && !isCargoArtifact(u) {
+			out = append(out, "?? "+u)
+		}
+	}
+	return out, nil
+}
+
+// isCargoArtifact: an untracked Cargo.lock is what cargo writes when the repo
+// does not commit one — oxred's pre-sandbox `cargo fetch` warm and the test
+// run itself both produce it, so it is a runner artifact, not a test writing
+// into the tree. (cargo's target/ dir never reaches the worktree: oxred points
+// CARGO_TARGET_DIR at the run dir unless the caller set an absolute one, and
+// Rust repos gitignore /target.)
+func isCargoArtifact(rel string) bool {
+	return filepath.Base(rel) == "Cargo.lock"
 }
 
 // lookup finds rel in the head tree. On a case-insensitive filesystem (the

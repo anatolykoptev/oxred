@@ -77,6 +77,9 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 			r = append(r, filepath.Dir(filepath.Dir(canonPath(b))))
 		}
 	}
+	// The Rust toolchain: the caller's cargo home (registry cache, config),
+	// rustc, and the rustup homes a rustup shim resolves through.
+	r = append(r, iso.rustReads()...)
 	py := rc.python()
 	if out, err := exec.CommandContext(ctx, py, "-c", "import sys; print(sys.prefix); print(sys.base_prefix); print(sys.executable)").Output(); err == nil {
 		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -95,6 +98,28 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 		chains = append(chains, symlinkChain(p)...)
 	}
 	return append(r, chains...)
+}
+
+// rustReads: the Rust toolchain a sandboxed `cargo test` reads beyond the
+// resolved cargo binary: the caller's cargo home (registry cache, config),
+// rustc, and the rustup homes a rustup shim resolves through.
+func (iso *isolation) rustReads() []string {
+	var r []string
+	if iso.cargoHome != "" {
+		r = append(r, iso.cargoHome)
+	}
+	if b, err := exec.LookPath("rustc"); err == nil {
+		r = append(r, b)
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		if ru := filepath.Join(h, ".rustup"); fileExists(ru) {
+			r = append(r, ru)
+		}
+	}
+	if v := os.Getenv("RUSTUP_HOME"); v != "" {
+		r = append(r, v)
+	}
+	return r
 }
 
 // symlinkChain lists every symlink met while resolving p, component by
@@ -286,8 +311,11 @@ func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	out := filepath.Join(run, "out")
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
-	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))\n(deny file-write*%s)\n",
-		sbPaths("subpath", []string{run}), sbPaths("subpath", []string{out}))
+	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))", sbPaths("subpath", []string{run}))
+	if len(iso.extraWrites) > 0 { // a shared CARGO_TARGET_DIR outside the run dir
+		fmt.Fprintf(&b, "(allow file-write*%s)", sbPaths("subpath", iso.extraWrites))
+	}
+	fmt.Fprintf(&b, "\n(deny file-write*%s)\n", sbPaths("subpath", []string{out}))
 	fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", userDataRoots()))
 	fmt.Fprintf(&b, "(allow file-read*%s)\n", sbPaths("subpath", reads))
 	var lits strings.Builder

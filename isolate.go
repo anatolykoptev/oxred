@@ -42,6 +42,8 @@ type isolation struct {
 	run, home, tmp, cache string
 	env                   []string
 	bins                  map[string]string // logical name -> real binary
+	cargoHome             string            // the caller's CARGO_HOME (registry cache, config)
+	extraWrites           []string          // paths the sandbox may write outside the run dir (a shared CARGO_TARGET_DIR)
 	profile               string            // sandbox profile path; "" = no sandbox
 	params                []string          // sandbox-exec -D NAME=VALUE
 	status                string            // "on" or "off: reason"
@@ -188,6 +190,9 @@ func newIsolation(ctx context.Context, rc *runCtx, run string, noSandbox bool) (
 	if out, err := exec.CommandContext(ctx, "node", "-p", "process.execPath").Output(); err == nil {
 		iso.bins["node"] = strings.TrimSpace(string(out))
 	}
+	if b, err := exec.LookPath("cargo"); err == nil {
+		iso.bins["cargo"] = b
+	}
 	py := rc.python()
 	if !filepath.IsAbs(py) {
 		if out, err := exec.CommandContext(ctx, py, "-c", "import sys; print(sys.executable)").Output(); err == nil {
@@ -210,6 +215,21 @@ func newIsolation(ctx context.Context, rc *runCtx, run string, noSandbox bool) (
 	gc, note := goCacheEnv(goenv["GOCACHE"], iso.cache)
 	extra = append(extra, gc...)
 	iso.notes = append(iso.notes, note...)
+	// The Rust toolchain keeps its registry cache, config and (for rustup)
+	// toolchains under CARGO_HOME / RUSTUP_HOME: the caller's homes, read in
+	// the sandbox (toolchainReads), warmed by cargoFetch before it. A shared
+	// CARGO_TARGET_DIR outside the run dir stays writable for the build.
+	iso.cargoHome = rustCargoHome()
+	extra = append(extra, iso.rustEnv()...)
+	// A shared CARGO_TARGET_DIR outside the run dir stays writable for the
+	// build; without one, the target dir is a build cache like GOCACHE: inside
+	// the run dir, never in the worktree, where the tree-clean check would
+	// see every artifact.
+	if td := os.Getenv("CARGO_TARGET_DIR"); td != "" && filepath.IsAbs(td) {
+		iso.extraWrites = append(iso.extraWrites, td)
+	} else {
+		extra = append(extra, "CARGO_TARGET_DIR="+filepath.Join(iso.cache, "cargo-target"))
+	}
 	var binDirs []string
 	for _, b := range iso.bins {
 		binDirs = append(binDirs, filepath.Dir(b))
@@ -243,12 +263,41 @@ func newIsolation(ctx context.Context, rc *runCtx, run string, noSandbox bool) (
 			break
 		}
 		reads := append(iso.toolchainReads(ctx, rc, goenv), iso.run)
+		reads = append(reads, iso.extraWrites...)
 		if err := iso.writeProfile(reads, rc.opt.loopbackPorts); err != nil {
 			return nil, err
 		}
 		iso.status = "on"
 	}
 	return iso, nil
+}
+
+// rustCargoHome is the caller's CARGO_HOME: the env's, else ~/.cargo.
+func rustCargoHome() string {
+	if v := os.Getenv("CARGO_HOME"); v != "" {
+		return v
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(h, ".cargo")
+	}
+	return ""
+}
+
+// rustEnv: the env a sandboxed cargo run needs — the caller's cargo home,
+// and RUSTUP_HOME when rustup's default would land in the private HOME.
+func (iso *isolation) rustEnv() []string {
+	var out []string
+	if iso.cargoHome != "" {
+		out = append(out, "CARGO_HOME="+iso.cargoHome)
+	}
+	if os.Getenv("RUSTUP_HOME") == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			if ru := filepath.Join(h, ".rustup"); fileExists(ru) {
+				out = append(out, "RUSTUP_HOME="+ru)
+			}
+		}
+	}
+	return out
 }
 
 // cToolchainEnv resolves the C toolchain once, outside the sandbox, for cgo.
