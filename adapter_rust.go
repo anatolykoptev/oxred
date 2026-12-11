@@ -1724,11 +1724,32 @@ func parseRustCover(ctx context.Context, data []byte, filter coverFilter) (map[s
 
 // ---- the pre-sandbox fetch --------------------------------------------------------
 
-// cargoFetch warms the caller's cargo registry cache outside the sandbox, for
-// every package manifest in the clone (the go mod download twin): the
-// sandboxed runs then build from the cache with the network closed. It reads
-// the caller's own CARGO_HOME, config and credentials included, and writes to
-// its registry cache like go mod download writes to the module cache.
+// rustToolchainCheck proves cargo runs in the env the Rust runs get: a shim
+// with no default toolchain (a nested runner's replaced HOME) or a missing
+// binary is the caller's environment, not a verdict on the tests, so it ends
+// the run as an environment error.
+func rustToolchainCheck(ctx context.Context, iso *isolation) error {
+	bin := "cargo"
+	if b := iso.bins["cargo"]; b != "" {
+		bin = b
+	}
+	pr, err := runProc(ctx, iso.run, iso.fetchEnv, time.Minute, bin, "--version")
+	if err != nil || pr.Exit != 0 {
+		detail := strings.TrimSpace(tail(string(pr.Stderr), 2))
+		if err != nil {
+			detail = err.Error()
+		}
+		return &envError{msg: fmt.Sprintf("the Rust toolchain does not run: cargo --version: %s (install a default toolchain with rustup, or set RUSTUP_HOME and CARGO_HOME)", detail), brief: "Rust toolchain unusable: cargo does not run"}
+	}
+	return nil
+}
+
+// cargoFetch downloads the registry dependencies of every package manifest
+// in the clone into the run's private cargo home (the go mod download twin):
+// the sandboxed runs then build from it with the network closed. It runs from
+// the run dir, not the crate, so the crate's own .cargo/config.toml and
+// rust-toolchain file do not steer it, with the private cargo home, so no
+// caller config, credentials or cache are in reach.
 func cargoFetch(ctx context.Context, iso *isolation, wt string) []string {
 	var notes []string
 	bin := "cargo"
@@ -1753,7 +1774,7 @@ func cargoFetch(ctx context.Context, iso *isolation, wt string) []string {
 		if err != nil || !hasCargoPackage(string(b)) {
 			return nil
 		}
-		pr, err := runProc(ctx, filepath.Dir(p), iso.fetchEnv, 10*time.Minute, bin, "fetch", "--manifest-path", p)
+		pr, err := runProc(ctx, iso.run, iso.fetchEnv, 10*time.Minute, bin, "fetch", "--manifest-path", p)
 		if err != nil || pr.Exit != 0 {
 			notes = append(notes, fmt.Sprintf("cargo fetch in %s: %v %s", strings.TrimPrefix(filepath.Dir(p), wt), err, tail(string(pr.Stderr), 3)))
 		}

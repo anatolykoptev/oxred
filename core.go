@@ -519,6 +519,9 @@ func run(ctx context.Context, o *options) (*report, error) {
 		rep.Setup = append(rep.Setup, goModDownload(ctx, r.rc.iso, t.dir, baseMods)...)
 	}
 	if containsAdapter(r.ads, "rust") {
+		if err := rustToolchainCheck(ctx, r.rc.iso); err != nil {
+			return rep, err
+		}
 		rep.Setup = append(rep.Setup, cargoFetch(ctx, r.rc.iso, t.dir)...)
 	}
 	rep.stage = stageIdentify

@@ -10,7 +10,6 @@ package main
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -342,12 +341,7 @@ fn decorative_uses_raw() {
 // ends this NO_TESTS before anything runs; a whole-file revert makes the new
 // test absent on the revert instead of RED.
 func TestRustInlineModuleGuardRed(t *testing.T) {
-	if _, err := exec.LookPath("cargo"); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal("cargo prerequisite missing in CI: no cargo on PATH")
-		}
-		t.Skip("cargo not on PATH: the Rust fixture runs need the toolchain")
-	}
+	requireCargo(t)
 	baseLib := `pub fn classify_number(x: i32) -> i32 {
     x
 }
@@ -402,12 +396,7 @@ mod tests {
 // in the lexer leaves only the file and hunk reverts, both build errors, and
 // this ends BUILD_ONLY.
 func TestRustAddedFunctionStubRed(t *testing.T) {
-	if _, err := exec.LookPath("cargo"); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal("cargo prerequisite missing in CI: no cargo on PATH")
-		}
-		t.Skip("cargo not on PATH: the Rust fixture runs need the toolchain")
-	}
+	requireCargo(t)
 	f := newFixture(t, map[string]string{
 		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
 		"src/lib.rs": "pub fn unchanged(x: i32) -> i32 {\n    x\n}\n",
@@ -446,12 +435,7 @@ mod tests {
 // rustListIDs makes cargo list the lib target for tests/it.rs, finds no
 // it_guards id there and ends HEAD_FAILS.
 func TestRustNestedCrateGuardRed(t *testing.T) {
-	if _, err := exec.LookPath("cargo"); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal("cargo prerequisite missing in CI: no cargo on PATH")
-		}
-		t.Skip("cargo not on PATH: the Rust fixture runs need the toolchain")
-	}
+	requireCargo(t)
 	f := newFixture(t, map[string]string{
 		"crates/fx/Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
 		"crates/fx/src/lib.rs": "pub fn classify_number(x: i32) -> i32 {\n    x\n}\n",
@@ -474,12 +458,7 @@ func TestRustNestedCrateGuardRed(t *testing.T) {
 // Mutation: returning no target for support modules in rustTargetCandidates
 // leaves the parsed name unmapped and the run HEAD_FAILS.
 func TestRustIntegrationSupportModuleGuardRed(t *testing.T) {
-	if _, err := exec.LookPath("cargo"); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal("cargo prerequisite missing in CI: no cargo on PATH")
-		}
-		t.Skip("cargo not on PATH: the Rust fixture runs need the toolchain")
-	}
+	requireCargo(t)
 	f := newFixture(t, map[string]string{
 		"Cargo.toml":       "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
 		"src/lib.rs":       "pub fn classify_number(x: i32) -> i32 {\n    x\n}\n",
@@ -499,12 +478,7 @@ func TestRustIntegrationSupportModuleGuardRed(t *testing.T) {
 // contain common::<name>. Mutation: returning after the first successful
 // --list in rustListIDs lists empty aaa.rs and never reaches it.rs.
 func TestRustIntegrationSharedModuleGuardRed(t *testing.T) {
-	if _, err := exec.LookPath("cargo"); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal("cargo prerequisite missing in CI: no cargo on PATH")
-		}
-		t.Skip("cargo not on PATH: the Rust fixture runs need the toolchain")
-	}
+	requireCargo(t)
 	f := newFixture(t, map[string]string{
 		"Cargo.toml":          "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
 		"src/lib.rs":          "pub fn classify_number(x: i32) -> i32 {\n    x\n}\n",
@@ -526,12 +500,7 @@ func TestRustIntegrationSharedModuleGuardRed(t *testing.T) {
 // reports the file module's tests as tests::<name>, the tests/ target reports
 // it_works bare.
 func TestRustGuardRed(t *testing.T) {
-	if _, err := exec.LookPath("cargo"); err != nil {
-		if os.Getenv("CI") != "" {
-			t.Fatal("cargo prerequisite missing in CI: no cargo on PATH")
-		}
-		t.Skip("cargo not on PATH: the Rust fixture runs need the toolchain")
-	}
+	requireCargo(t)
 	head := rustCrate(t)
 	f := newFixture(t, map[string]string{
 		"Cargo.toml":   head["Cargo.toml"],

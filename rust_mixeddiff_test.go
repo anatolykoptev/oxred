@@ -21,6 +21,7 @@ package main
 import "testing"
 
 func TestRustMixedDiffNotGuarding(t *testing.T) {
+	requireCargo(t)
 	f := newFixture(t, map[string]string{
 		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
 		"src/lib.rs": "pub mod foo;\n\n#[cfg(test)]\nmod foo_tests;\n",
