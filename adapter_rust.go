@@ -907,11 +907,18 @@ func rustRowIn(rows [][2]int, row int) bool {
 }
 
 // rustHunkInTests reports whether every new-side line of a -U0 hunk is test
-// code. A pure deletion has no new-side row of its own; its insertion point
-// (and the row after it) decides.
+// code. A pure deletion has no new-side row of its own: NewStart is the row
+// before the gap, and the gap is test code only when that row and the one
+// after it lie in the same test extent. A deletion right before a test
+// module, or right after one, is production.
 func rustHunkInTests(h hunk, rows [][2]int) bool {
 	if len(h.New) == 0 {
-		return rustRowIn(rows, h.NewStart) || rustRowIn(rows, h.NewStart+1)
+		for _, r := range rows {
+			if h.NewStart >= r[0] && h.NewStart+1 <= r[1] {
+				return true
+			}
+		}
+		return false
 	}
 	for i := range h.New {
 		if !rustRowIn(rows, h.NewStart+i) {
