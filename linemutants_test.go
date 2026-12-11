@@ -694,6 +694,62 @@ func TestLineMutantsRecheckBudget(t *testing.T) {
 	}
 }
 
+// slowEmptyRunner is a stub adapter whose run sleeps 150ms and reports no
+// tests, so no pre-existing test passes at head and eligible comes out empty.
+type slowEmptyRunner struct{}
+
+func (slowEmptyRunner) name() string            { return "slow-empty" }
+func (slowEmptyRunner) owns(string) bool        { return true }
+func (slowEmptyRunner) unit(path string) string { return path }
+func (slowEmptyRunner) parse(context.Context, *runCtx, string, []byte) (parsed, error) {
+	return parsed{}, nil
+}
+func (slowEmptyRunner) cover(context.Context, *runCtx, []string, []string, map[string][]int) (coverResult, error) {
+	return coverResult{}, nil
+}
+func (slowEmptyRunner) scope(context.Context, *runCtx, string) []string { return nil }
+func (slowEmptyRunner) run(context.Context, *runCtx, []string, []string) (runResult, error) {
+	time.Sleep(150 * time.Millisecond)
+	return runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}, nil
+}
+
+// The lazy head#full baseline runs first inside recheckSurvivors: when it
+// spends the remaining pass budget, the survivors it leaves unrechecked
+// count in tl.notRechecked even though no eligible test came out of it.
+// Mutation: move the len(eligible) == 0 check ahead of the !inBudget() check
+// after the head run in recheckSurvivors and the budget-spent case fails by
+// assertion (notRechecked stays 0).
+func TestLineMutantsBaselineUsesTheBudget(t *testing.T) {
+	stub := slowEmptyRunner{}
+	for _, tc := range []struct {
+		name             string
+		timeout          time.Duration
+		wantNotRechecked int
+	}{
+		{"head baseline spends the budget", 100 * time.Millisecond, 2},
+		{"head baseline within the budget", time.Minute, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &runner{rc: &runCtx{opt: &options{timeout: tc.timeout}}, rep: &report{}, ads: []adapter{stub}}
+			tr := &tree{dir: t.TempDir(), touched: map[string]bool{}}
+			ts := []*target{{ad: stub, key: "fx::TestA", unit: "fx"}}
+			tl := lineMutTally{survivors: []lineMutant{{File: "m.go", Line: 4}, {File: "m.go", Line: 4}}}
+			if err := r.recheckSurvivors(context.Background(), tr, ts, time.Now(), &tl); err != nil {
+				t.Fatal(err)
+			}
+			if tl.notRechecked != tc.wantNotRechecked || len(tl.survivors) != 2 || tl.killedByExisting != 0 {
+				t.Errorf("tally %+v, want 2 survivors kept, %d not rechecked, 0 killed by existing", tl, tc.wantNotRechecked)
+			}
+			if tc.wantNotRechecked == 2 {
+				tl.survived = len(tl.survivors)
+				if note := lineMutantsResult(tl, 8, 0); !strings.Contains(note, "2 survivors not rechecked at the time budget") {
+					t.Errorf("note %q lacks the not-rechecked count", note)
+				}
+			}
+		})
+	}
+}
+
 // Mutation: comment out r.lineMutants(ctx, t) in run() and this fails by
 // assertion (no line_mutants note with the cap).
 func TestLineMutantsCap(t *testing.T) {
