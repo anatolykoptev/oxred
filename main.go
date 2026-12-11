@@ -241,12 +241,18 @@ func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.W
 		}
 		for _, f := range files {
 			if samePath(hp, f) {
-				fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
+				refuseHistoryAtLock(stderr, hp)
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// refuseHistoryAtLock prints the USAGE message for a history path that is a
+// host lock file; both alias checks use it so the wording lives in one place.
+func refuseHistoryAtLock(stderr io.Writer, hp string) {
+	fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
 }
 
 // refuseHeldSlot prints the same USAGE message as refuseAliasedPaths and
@@ -271,7 +277,7 @@ func refuseHeldSlot(slot *os.File, historyFlag string, noHistory bool, stderr io
 		return false
 	}
 	if os.SameFile(slotInfo, hpInfo) {
-		fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
+		refuseHistoryAtLock(stderr, hp)
 		return true
 	}
 	return false
