@@ -414,9 +414,36 @@ func relRunPaths(s, run string) string {
 	}
 	run = strings.TrimRight(filepath.Clean(run), `/\`)
 	for _, sep := range []string{`\`, "/"} {
-		s = strings.ReplaceAll(s, run+sep, "")
+		needle := run + sep
+		var out strings.Builder
+		for {
+			i := strings.Index(s, needle)
+			if i < 0 {
+				out.WriteString(s)
+				break
+			}
+			if i == 0 || !isPathByte(s[i-1]) {
+				out.WriteString(s[:i])
+				s = s[i+len(needle):]
+			} else {
+				out.WriteString(s[:i+len(needle)])
+				s = s[i+len(needle):]
+			}
+		}
+		s = out.String()
 	}
 	return s
+}
+
+// isPathByte reports whether b can be part of a filesystem path. Anything
+// else (space, tab, newline, ':', '(', '"', ”', '=', '[') marks the
+// boundary where a new path may start.
+func isPathByte(b byte) bool {
+	switch {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
+		return true
+	}
+	return strings.IndexByte(`/\._-~+`, b) >= 0
 }
 
 // goTimeoutOut is the text of go's testing alarm (the panic when a test
