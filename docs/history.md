@@ -67,7 +67,7 @@ A run that ends `ERROR`, `UNSUPPORTED` or `INCONCLUSIVE` (and some `HEAD_FAILS`)
 
 ## Repo identity
 
-One resolver (`canonRepo`) is used for import dedup, grouping and `--repo`: the lower-case `owner/name`. A bare name (an imported summary, or an older record) takes `--import-owner OWNER`, defaulting to the owner of the current directory's `origin` remote; with neither it stays bare, and then `acme/widget` and `widget` are different repos. `--repo` goes through the same resolver, so `--repo widget` and `--repo acme/widget` select the same runs.
+One resolver (`canonRepo`) is used for import dedup, grouping and `--repo`: the lower-case `owner/name`. `--import` requires `--import-owner OWNER` for the bare names in imported summaries; without `--import` a bare name in `--repo` and older records still default to the owner of the current directory's `origin` remote, and with neither it stays bare, so `acme/widget` and `widget` are different repos. `--repo` goes through the same resolver, so `--repo widget` and `--repo acme/widget` select the same runs.
 
 ## Backfill
 
