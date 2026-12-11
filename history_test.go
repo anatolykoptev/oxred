@@ -202,6 +202,26 @@ func TestImportDedups(t *testing.T) {
 	}
 }
 
+func TestStatsImportRequiresImportOwner(t *testing.T) {
+	var out, errb bytes.Buffer
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	code := statsMain([]string{"--history", h, "--import", t.TempDir()}, &out, &errb)
+	if code != exitCodes["USAGE"] {
+		t.Errorf("code = %d, want %d (USAGE)", code, exitCodes["USAGE"])
+	}
+	if !strings.Contains(errb.String(), "--import-owner") {
+		t.Errorf("stderr = %q, want --import-owner", errb.String())
+	}
+	if _, err := os.Stat(h); err == nil {
+		t.Error("history file was created")
+	}
+	out.Reset()
+	errb.Reset()
+	if code := statsMain([]string{"--history", h, "--import", t.TempDir(), "--import-owner", "acme"}, &out, &errb); code != 0 {
+		t.Errorf("with --import-owner: code = %d, want 0 (stderr %q)", code, errb.String())
+	}
+}
+
 // An imported bare name, a live owner/name record and a --repo filter all
 // resolve to one repo: one row, one PR, and the flagged-to-RED transition is
 // seen across the import and the live run.
