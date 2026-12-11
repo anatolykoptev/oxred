@@ -49,11 +49,34 @@ func (f *fakeGH) views() int {
 type fakeRerun struct {
 	args  [][]string
 	metas []runMeta
+	code  *int   // when set, the exit code returned instead of RED (a variant replay)
+	hist  string // when set, run appends its own recheck run row to this history first
 }
 
 func (f *fakeRerun) run(args []string, meta runMeta) int {
 	f.args, f.metas = append(f.args, args), append(f.metas, meta)
-	return exitCodes["RED"]
+	code := exitCodes["RED"]
+	if f.code != nil {
+		code = *f.code
+	}
+	if f.hist != "" {
+		head := meta.prevHead
+		for _, a := range args {
+			if strings.HasPrefix(a, "--head=") {
+				head = strings.TrimPrefix(a, "--head=")
+			}
+		}
+		row := flaggedWithArgs(meta.repo, meta.pr, head)
+		row.Trigger, row.ExitCode = triggerRecheck, code
+		for v, c := range exitCodes {
+			if c == code {
+				row.Verdict = v
+			}
+		}
+		row.TS = recheckNow.Format(time.RFC3339Nano)
+		_ = appendHistory(f.hist, row)
+	}
+	return code
 }
 
 func ghJSON(state, head, merged, closed string) string {
@@ -318,7 +341,11 @@ func TestRecheckMaxIsRespected(t *testing.T) {
 		gh.prs[fmt.Sprintf("acme/widget#%d", pr)] = ghJSON("OPEN", "new", "", "")
 	}
 	h := recheckHistory(t, recs...)
-	rr := &fakeRerun{}
+	// a replay that writes nothing now yields a USAGE attempt row, which
+	// leaves the PR flagged (non-conclusive), so the default call below can
+	// still re-run all three
+	usage := exitCodes["USAGE"]
+	rr := &fakeRerun{code: &usage}
 	_, _, res := recheck(t, gh, rr, h, "--max", "2")
 	if len(rr.args) != 2 {
 		t.Fatalf("re-runs = %d, want 2", len(rr.args))
@@ -326,7 +353,7 @@ func TestRecheckMaxIsRespected(t *testing.T) {
 	if third := res.Items[2]; third.Done || !strings.Contains(third.Reason, "deferred") {
 		t.Errorf("third item = %+v", third)
 	}
-	rr2 := &fakeRerun{}
+	rr2 := &fakeRerun{code: &usage}
 	recheck(t, gh, rr2, h) // the default is 3
 	if len(rr2.args) != 3 {
 		t.Errorf("default --max ran %d re-runs, want 3", len(rr2.args))
@@ -448,7 +475,10 @@ func TestRecheckDeferredHeadReadsPending(t *testing.T) {
 		"acme/widget#1": ghJSON("OPEN", "new", "", ""),
 		"acme/widget#2": ghJSON("MERGED", "new", "2026-12-04T09:00:00Z", "2026-12-04T09:00:00Z"),
 	}}
-	recheck(t, gh, &fakeRerun{}, h, "--max", "1")
+	// the USAGE replay leaves its new head unjudged (a non-conclusive attempt
+	// row), so both PRs still read as pending a re-run
+	usage := exitCodes["USAGE"]
+	recheck(t, gh, &fakeRerun{code: &usage}, h, "--max", "1")
 	recs, _, _ := readHistory(h)
 	if s := computeStats(recs, time.Time{}, "", ""); s.Outcomes.Pending != 2 || s.Outcomes.Merged != 0 || s.Outcomes.Open != 0 {
 		t.Errorf("outcomes = %+v, want both PRs pending a re-run", s.Outcomes)
@@ -528,5 +558,78 @@ func TestRecheckTitleIsCurrentNotStored(t *testing.T) {
 	}
 	if len(titles) != 1 || titles[0] != "--title=feat: a PR title" {
 		t.Errorf("title flags %v, want only the current --title=feat: a PR title", titles)
+	}
+}
+
+// A replay that ends before recordRun writes no record of its own, so its
+// attempt time must be recorded by recheck itself; otherwise the PR takes
+// the only --max slot on every call. Both PRs were observed on their new
+// heads at the same earlier time, so neither observation is rewritten by
+// the calls below and PR 1's attempt time would otherwise never move.
+func TestRecheckFailedReplayDoesNotMonopolizeMax(t *testing.T) {
+	obs := func(pr int, head string) histRecord {
+		r := observationRec("acme/widget", pr, head, "NOT_RED", "2026-12-02T09:00:00Z", prOpen)
+		r.Trigger = triggerRecheck
+		return r
+	}
+	h := recheckHistory(t,
+		flaggedWithArgs("acme/widget", 1, "old1"),
+		flaggedWithArgs("acme/widget", 2, "old2"),
+		obs(1, "new1"), obs(2, "new2"),
+	)
+	gh := &fakeGH{prs: map[string]string{
+		"acme/widget#1": ghJSON("OPEN", "new1", "", ""),
+		"acme/widget#2": ghJSON("OPEN", "new2", "", ""),
+	}}
+	usage := exitCodes["USAGE"]
+	rr := &fakeRerun{code: &usage} // the variant replay: USAGE, writes nothing
+	env := recheckEnvOf(gh, rr)    // built as recheck() builds it
+	call := func() {
+		var out, errb bytes.Buffer
+		if code := recheckRun([]string{"--history", h, "--json", "--max", "1"}, &out, &errb, env); code != 0 {
+			t.Fatalf("recheck code %d: %s", code, errb.String())
+		}
+	}
+	recheckRuns := func(hist string, pr int) []histRecord {
+		recs, _, err := readHistory(hist)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var rows []histRecord
+		for _, r := range recs {
+			if !isStateSource(r.Source) && r.PR == pr && canonRepo(r.Repo, "") == canonRepo("acme/widget", "") && r.Trigger == triggerRecheck {
+				rows = append(rows, r)
+			}
+		}
+		return rows
+	}
+	call()
+	if len(rr.metas) != 1 || rr.metas[0].pr != 1 {
+		t.Fatalf("first call metas = %+v, want PR 1 (oldest first, ties by repo then PR)", rr.metas)
+	}
+	if rows := recheckRuns(h, 1); len(rows) != 1 || rows[0].Trigger != triggerRecheck || rows[0].Verdict != "USAGE" || rows[0].Head != "new1" || rows[0].PrevHead != "old1" {
+		t.Errorf("PR 1 attempt rows after the first call = %+v, want one USAGE recheck run on new1 from old1", rows)
+	}
+	call()
+	if len(rr.metas) != 2 || rr.metas[1].pr != 2 {
+		t.Fatalf("second call metas = %+v, want PR 2 (PR 1 must not monopolize --max)", rr.metas)
+	}
+	if rows := recheckRuns(h, 1); len(rows) != 1 {
+		t.Errorf("PR 1 recheck run rows = %d, want 1", len(rows))
+	}
+
+	// A replay that writes its own recheck run row gets no second row.
+	h2 := recheckHistory(t, flaggedWithArgs("acme/widget", 1, "old1"))
+	gh2 := &fakeGH{prs: map[string]string{"acme/widget#1": ghJSON("OPEN", "new1", "", "")}}
+	writer := &fakeRerun{code: &usage, hist: h2}
+	var out, errb bytes.Buffer
+	if code := recheckRun([]string{"--history", h2, "--json", "--max", "1"}, &out, &errb, recheckEnvOf(gh2, writer)); code != 0 {
+		t.Fatalf("self-writing replay call: code %d: %s", code, errb.String())
+	}
+	if len(writer.metas) != 1 {
+		t.Fatalf("self-writing replay metas = %+v, want one re-run", writer.metas)
+	}
+	if rows := recheckRuns(h2, 1); len(rows) != 1 || rows[0].Verdict != "USAGE" {
+		t.Errorf("rows after a self-writing replay = %+v, want only its own one USAGE row", rows)
 	}
 }
