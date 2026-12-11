@@ -68,7 +68,7 @@ func spawnRun(t *testing.T, wg *sync.WaitGroup, acquired chan int, idx int, rel 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		unlock, err := lockHost(io.Discard)
+		unlock, _, err := lockHost(io.Discard)
 		if err != nil {
 			t.Errorf("run %d: lockHost: %v", idx, err)
 			return
@@ -174,7 +174,7 @@ func TestLockHostFIFOOrder(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			defer close(holderDone)
-			unlock, err := lockHost(io.Discard)
+			unlock, _, err := lockHost(io.Discard)
 			if err != nil {
 				t.Errorf("holder: %v", err)
 				close(held)
@@ -234,7 +234,7 @@ func TestLockHostReapsStaleTickets(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		unlock, err := lockHost(io.Discard)
+		unlock, _, err := lockHost(io.Discard)
 		if err == nil {
 			unlock()
 		}
@@ -273,7 +273,7 @@ func TestLockHostReapsTicketOfReusedPid(t *testing.T) {
 	if err := os.WriteFile(stale, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	unlock, err := lockHost(io.Discard)
+	unlock, _, err := lockHost(io.Discard)
 	if err != nil {
 		t.Fatalf("a ticket with a reused pid wedged the queue: %v", err)
 	}
@@ -297,7 +297,7 @@ func TestLockHostIgnoresForeignQueueEntries(t *testing.T) {
 	if err := os.WriteFile(stray, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	unlock, err := lockHost(io.Discard)
+	unlock, _, err := lockHost(io.Discard)
 	if err != nil {
 		t.Fatalf("a stray queue entry wedged the queue: %v", err)
 	}
@@ -323,7 +323,7 @@ func TestLockHostWaitBoundsTheQueueMutex(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		unlock, err := lockHost(io.Discard)
+		unlock, _, err := lockHost(io.Discard)
 		if err == nil {
 			unlock()
 		}
@@ -361,7 +361,7 @@ func TestLockHostSkipsUnreadableDeadTicket(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	unlock, err := lockHost(io.Discard)
+	unlock, _, err := lockHost(io.Discard)
 	if err != nil {
 		t.Fatalf("an unreadable dead ticket stalled the queue: %v", err)
 	}
@@ -411,7 +411,7 @@ func TestLockHostLiveEarlierTicketDelaysAndOwnTicketLossDoesNot(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() {
-		unlock, err := lockHost(io.Discard)
+		unlock, _, err := lockHost(io.Discard)
 		if err == nil {
 			unlock()
 		}
