@@ -812,9 +812,11 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 // repeats the same selection. Such a mutant leaves tl.survivors for
 // tl.byExisting. A run that hit a deadline is no evidence: the mutant stays a
 // survivor, counted in tl.notRechecked when the pass budget is spent.
-// Survivors the budget reaches first stay survivors and count in
-// tl.notRechecked; a cancelled context keeps them as survivors and returns
-// nil.
+// Survivors the budget reaches first — including when the lazy head
+// baseline itself spends the remaining budget — stay survivors and count in
+// tl.notRechecked; survivors kept because no pre-existing test passed at
+// head stay survivors but do not count there. A cancelled context keeps
+// them as survivors and returns nil.
 func (r *runner) recheckSurvivors(ctx context.Context, t *tree, ts []*target, start time.Time, tl *lineMutTally) error {
 	if len(tl.survivors) == 0 {
 		return nil
@@ -848,13 +850,13 @@ func (r *runner) recheckSurvivors(ctx context.Context, t *tree, ts []*target, st
 				return err
 			}
 			eligible = r.existingPassing(ctx, head)
-			if len(eligible) == 0 {
-				// no pre-existing test passed at head: none can kill
+			if !inBudget() {
+				tl.notRechecked += len(tl.survivors) - i
 				still = append(still, tl.survivors[i:]...)
 				break
 			}
-			if !inBudget() {
-				tl.notRechecked += len(tl.survivors) - i
+			if len(eligible) == 0 {
+				// no pre-existing test passed at head: none can kill
 				still = append(still, tl.survivors[i:]...)
 				break
 			}
