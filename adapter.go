@@ -98,13 +98,32 @@ type parsed struct {
 	// TypeScript scanner, Python's tokenize); nil when they could not be
 	// trusted (see source.mask).
 	Code []string
+	// RowStart is the byte offset where each git row starts.
+	RowStart []int
 }
 
 // declSpan is one declaration's extent: its name and 1-based rows (git's, from
 // source.extent: every row in this file is computed there).
 type declSpan struct {
-	Name       string
-	Start, End int
+	Name             string
+	Start, End       int
+	StartOff, EndOff int // byte range of the helper; both 0 = unknown
+}
+
+// ownsAt reports whether a helper owns the byte at (no, col) on its git row.
+func (ps parsed) ownsAt(no, col int) bool {
+	for _, s := range ps.Spans {
+		if no < s.Start || no > s.End {
+			continue
+		}
+		if s.EndOff == 0 || no < 1 || no > len(ps.RowStart) {
+			return true
+		}
+		if off := ps.RowStart[no-1] + col; off >= s.StartOff && off < s.EndOff {
+			return true
+		}
+	}
+	return false
 }
 
 // opaqueSpan is one such declaration: name, rows and a short shape name.

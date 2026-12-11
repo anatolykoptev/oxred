@@ -36,6 +36,17 @@ func (s *source) extent(start, end int) (int, int) {
 	return s.row(start), s.row(max(start, end-1))
 }
 
+// rowStarts is 0 plus i+1 for every '\n' at index i.
+func (s *source) rowStarts() []int {
+	starts := []int{0}
+	for i, b := range s.blob {
+		if b == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	return starts
+}
+
 // inside reports whether [start, end) is a non-empty range of the file.
 func (s *source) inside(start, end int) bool {
 	return 0 <= start && start < end && end <= len(s.blob)

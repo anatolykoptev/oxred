@@ -324,3 +324,16 @@ func TestPyCRLFHelperKeepsItsSpan(t *testing.T) {
 		t.Errorf("verdict %s %+v, want the helper's assertion owned by its span", r.Verdict, r.Findings)
 	}
 }
+
+// A lone CR puts a helper on the same git row as a module-level assertion, but the helper owns only its own bytes.
+func TestLoneCRBesideHelperDoesNotHideAnAssertion(t *testing.T) {
+	py := pyPython(t)
+	base := "import lib\n\nVALUE = 1\nassert VALUE >= 1\rhelper = 0\n"
+	head := "import lib\n\nVALUE = 1\nassert VALUE == 1\rhelper = 0\n\ndef test_new():\n    assert lib.f(-3) == 3\n"
+	f := newFixture(t, map[string]string{"lib.py": "def f(x):\n    return x\n", "tests/test_h.py": base},
+		map[string]string{"lib.py": "def f(x):\n    return abs(x)\n", "tests/test_h.py": head})
+	r := f.run("--python", py, "--no-history")
+	if r.Verdict != "UNSUPPORTED" || !hasFinding(r, "unidentified_test", "") {
+		t.Errorf("verdict %s %+v, want UNSUPPORTED with an unidentified_test finding", r.Verdict, r.Findings)
+	}
+}
