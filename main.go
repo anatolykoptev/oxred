@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -368,12 +369,83 @@ func lockHost(stderr io.Writer) (func(), error) {
 // bytes are made terminal-safe here, at the writer, as writeHuman does for the
 // human report; in-memory data stays raw (classification, the repeated-error
 // key and the history read the raw text).
+//
+// sanitiseJSON is many-to-one on object keys too, so after sanitising the
+// document is checked for two keys of one object collapsing to the same
+// string: a collision is an error, never a silent overwrite.
 func marshalReport(v any) ([]byte, error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return nil, err
 	}
-	return sanitiseJSON(b)
+	b, err = sanitiseJSON(b)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectDuplicateKeys(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// rejectDuplicateKeys refuses a sanitised JSON document whose any object
+// (at any depth, inside arrays included) holds the same key twice: after
+// sanitiseJSON those keys are indistinguishable to a consumer decoding the
+// document. It walks the token stream with a per-object seen-set.
+func rejectDuplicateKeys(b []byte) error {
+	type frame struct {
+		isObject  bool
+		expectKey bool
+		seen      map[string]bool
+	}
+	var stack []frame
+	top := func() *frame {
+		if len(stack) == 0 {
+			return nil
+		}
+		return &stack[len(stack)-1]
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("sanitise report: %w", err)
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{':
+				stack = append(stack, frame{isObject: true, expectKey: true, seen: map[string]bool{}})
+			case '[':
+				stack = append(stack, frame{})
+			case '}', ']':
+				stack = stack[:len(stack)-1]
+				if f := top(); f != nil && f.isObject {
+					f.expectKey = true // the nested value just ended
+				}
+			}
+			continue
+		}
+		f := top()
+		if f == nil || !f.isObject {
+			continue
+		}
+		if !f.expectKey {
+			f.expectKey = true // a value string, number, bool or null just ended
+			continue
+		}
+		s, ok := tok.(string)
+		if !ok {
+			continue // a key that is not a string cannot come from json.MarshalIndent
+		}
+		if f.seen[s] {
+			return fmt.Errorf("sanitise report: object key %q: keys collided after sanitising", s)
+		}
+		f.seen[s] = true
+		f.expectKey = false
+	}
 }
 
 // sanitiseJSON applies terminalSafe to every string literal of a JSON
