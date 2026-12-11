@@ -23,11 +23,15 @@ package main
 // the clean-tree check.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
+	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -918,15 +922,29 @@ func (r *runner) existingPassing(ctx context.Context, head runResult) map[string
 }
 
 // baseTestFuncs: the top-level function names of the merge-base _test.go
-// files of a Go package dir. A file that does not parse names nothing.
+// files of a Go package dir that build under this run's GOOS/GOARCH and
+// build tags. A file that does not build here, or does not parse, names
+// nothing.
 func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool {
 	out := map[string]bool{}
+	ctxt := build.Default
+	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
+		b, ok := r.rc.bl.get(ctx, r.rc.mb, path)
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(b)), nil
+	}
 	for _, f := range r.rc.bl.list(ctx, r.rc.mb, unit) {
 		if !strings.HasSuffix(f, "_test.go") || filepath.Dir(f) != unit {
 			continue
 		}
 		src, ok := r.rc.bl.get(ctx, r.rc.mb, f)
 		if !ok {
+			continue
+		}
+		matched, err := ctxt.MatchFile(filepath.Dir(f), filepath.Base(f))
+		if err != nil || !matched {
 			continue
 		}
 		af, err := parser.ParseFile(token.NewFileSet(), f, src, parser.SkipObjectResolution)

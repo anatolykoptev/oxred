@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1041,5 +1042,32 @@ func TestLineMutantsDeadlineInconclusive(t *testing.T) {
 	lm := *r.LineMutants
 	if lm.Generated != 4 || lm.Tried != 4 || lm.Killed != 3 || lm.Inconclusive != 1 || lm.NotBuilt != 0 || lm.Survived != 0 {
 		t.Errorf("line mutants %+v, want generated 4, tried 4, killed 3, inconclusive 1, not_built 0, survived 0", lm)
+	}
+}
+
+// Mutation: revert the MatchFile check in baseTestFuncs and this fails by
+// assertion (FuzzX is present: a base test that does not build here names a
+// PR-added test of the same name as pre-existing).
+func TestBaseTestFuncsSkipsFilesThatDoNotBuildHere(t *testing.T) {
+	other := "windows"
+	if runtime.GOOS == "windows" {
+		other = "linux"
+	}
+	f := newFixture(t, map[string]string{
+		"go.mod":                      goMod,
+		"pkg/other_test.go":           "//go:build " + other + "\n\npackage pkg\n\nimport \"testing\"\n\nfunc FuzzX(f *testing.F) {}\n",
+		"pkg/this_test.go":            "package pkg\n\nimport \"testing\"\n\nfunc TestHere(t *testing.T) {}\n",
+		"pkg/x_" + other + "_test.go": "package pkg\n\nimport \"testing\"\n\nfunc TestSuffixed(t *testing.T) {}\n",
+	}, nil)
+	r := &runner{rc: &runCtx{bl: &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}}, mb: f.base}}
+	got := r.baseTestFuncs(context.Background(), "pkg")
+	if !got["TestHere"] {
+		t.Errorf("baseTestFuncs = %v, want TestHere present", got)
+	}
+	if got["FuzzX"] {
+		t.Errorf("baseTestFuncs = %v, want FuzzX absent: other_test.go does not build here", got)
+	}
+	if got["TestSuffixed"] {
+		t.Errorf("baseTestFuncs = %v, want TestSuffixed absent: its _%s suffix does not build here", got, other)
 	}
 }
