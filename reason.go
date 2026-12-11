@@ -162,6 +162,10 @@ const (
 	briefUnspecified  reasonText = "environment gap"
 )
 
+// briefLock is the stored text of a run that could not take the host lock.
+// The wait is named; the lock path and the run holding a slot are not.
+const briefLock reasonText = "host lock unavailable: gave up waiting for an oxred run slot after OXRED_LOCK_WAIT"
+
 // envError marks an error that comes from the caller's environment (an
 // unreachable PR or commit, a --link source that is not there): the run ends
 // ERROR with class env_setup, not internal. msg is the full error for the

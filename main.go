@@ -165,6 +165,10 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	unlock, err := lockHost(stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred: lock:", err)
+		if !fv.noHistory {
+			rep := &report{Tool: "oxred", Verdict: "ERROR", ExitCode: exitCodes["ERROR"], ReasonClass: classEnvSetup, brief: briefLock}
+			recordRun(stderr, fv.historyFile, o, rep)
+		}
 		return exitCodes["ERROR"]
 	}
 	defer unlock()
