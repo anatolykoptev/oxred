@@ -132,6 +132,7 @@ func TestInternalErrorStoresThePhaseNotTheText(t *testing.T) {
 // Mutation: drop `tg.tr.env = true` (execute.go) and the class is revert_build.
 func TestUnlinkedVitestIsEnvSetup(t *testing.T) {
 	nodeModules(t)
+	noTypescriptFallback(t)
 	f := tsFixture(t, filepath.Join(t.TempDir(), "marker"))
 	r, rec := runRec(t, f)
 	if r.Verdict != "INCONCLUSIVE" || rec.ReasonClass != classEnvSetup || !strings.Contains(string(rec.Reason), "--link node_modules") {

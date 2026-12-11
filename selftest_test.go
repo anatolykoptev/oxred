@@ -9,6 +9,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -33,6 +34,11 @@ func TestMain(m *testing.M) {
 	os.Setenv("GIT_AUTHOR_EMAIL", "fx@example.invalid")
 	os.Setenv("GIT_COMMITTER_NAME", "fx")
 	os.Setenv("GIT_COMMITTER_EMAIL", "fx@example.invalid")
+	if nm := os.Getenv("OXRED_NODE_MODULES"); nm != "" {
+		// The self-test cache already holds the pinned TypeScript 6: use it as
+		// the fallback so no test installs one over the network.
+		typescriptFallback = func(context.Context) string { return filepath.Dir(nm) }
+	}
 	os.Exit(m.Run())
 }
 
