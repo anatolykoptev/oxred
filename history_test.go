@@ -384,6 +384,70 @@ func TestHistoryAtHostLockIsUsageError(t *testing.T) {
 	}
 }
 
+// Once a slot is held, a history path that is a hard link to it is the same
+// file by inode, whatever name refuseAliasedPaths could see before the run.
+// Mutation: drop the os.SameFile check in refuseHeldSlot and this test fails.
+func TestHeldSlotAliasIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OXRED_LOCK", filepath.Join(dir, "lock"))
+	t.Setenv("OXRED_SLOTS", "1")
+	unlock, slot, err := lockHost(io.Discard)
+	if err != nil {
+		t.Fatalf("lockHost: %v", err)
+	}
+	defer unlock()
+	alias := filepath.Join(dir, "alias.jsonl")
+	if err := os.Link(filepath.Join(dir, "lock.0"), alias); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if !refuseHeldSlot(slot, alias, false, &buf) {
+		t.Errorf("refuseHeldSlot(alias) = false, want true (stderr %q)", buf.String())
+	}
+	if !strings.Contains(buf.String(), "same file") {
+		t.Errorf("stderr %q, want it to contain %q", buf.String(), "same file")
+	}
+	other := filepath.Join(dir, "other.jsonl")
+	if err := os.WriteFile(other, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if refuseHeldSlot(slot, other, false, &buf) {
+		t.Errorf("refuseHeldSlot(other) = true, want false")
+	}
+	if refuseHeldSlot(slot, filepath.Join(dir, "missing.jsonl"), false, &buf) {
+		t.Errorf("refuseHeldSlot(missing) = true, want false")
+	}
+	if refuseHeldSlot(slot, alias, true, &buf) {
+		t.Errorf("refuseHeldSlot(alias, noHistory) = true, want false")
+	}
+}
+
+// With no slot file yet, refuseAliasedPaths cannot see that LOCK.0 names
+// lock.0 on a case-insensitive volume (both stats fail before the run), so
+// the held slot must be refused after lockHost. --prod names a file the diff
+// does not change, so that a run without the check stops at its own USAGE
+// error (a different stderr message) instead of deadlocking in the history
+// append. Mutation: drop the refuseHeldSlot call in runMain and this test
+// fails by assertion on a case-insensitive volume.
+func TestHeldSlotCaseInsensitiveHistoryIsUsageError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "X")); err != nil {
+		t.Skip("temp dir is case-sensitive")
+	}
+	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
+	t.Setenv("OXRED_LOCK", filepath.Join(dir, "lock"))
+	t.Setenv("OXRED_SLOTS", "1")
+	t.Setenv("OXRED_LOCK_WAIT", "5s")
+	var stderr bytes.Buffer
+	code := realMain([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--history", filepath.Join(dir, "LOCK.0"), "--prod", "no-such-file.go"}, &bytes.Buffer{}, &stderr)
+	if code != exitCodes["USAGE"] || !strings.Contains(stderr.String(), "same file") {
+		t.Errorf("--history LOCK.0 at the held slot: exit %d, stderr %q", code, stderr.String())
+	}
+}
+
 // Creating the history directory must not rescue a --json path in it: the
 // exit code is the one --no-history gives.
 func TestHistoryDoesNotChangeSummaryWriteOutcome(t *testing.T) {
