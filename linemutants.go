@@ -206,9 +206,14 @@ type lineMutGen struct {
 	edits   []lineMutEdit
 }
 
-func (g *lineMutGen) off(p token.Pos) int    { return g.fset.Position(p).Offset }
-func (g *lineMutGen) lineOf(p token.Pos) int { return g.fset.Position(p).Line }
-func (g *lineMutGen) colOf(p token.Pos) int  { return g.fset.Position(p).Column }
+func (g *lineMutGen) off(p token.Pos) int { return g.fset.Position(p).Offset }
+
+// lineOf and colOf read the PHYSICAL position (PositionFor with adjusted=false):
+// the diff's changed lines are physical line numbers of the file on disk and a
+// //line directive only renames the logical lines — matching or reporting by
+// the adjusted position would miss a changed site or mutate an unchanged one.
+func (g *lineMutGen) lineOf(p token.Pos) int { return g.fset.PositionFor(p, false).Line }
+func (g *lineMutGen) colOf(p token.Pos) int  { return g.fset.PositionFor(p, false).Column }
 
 func (g *lineMutGen) suppressed(start int) bool {
 	for _, s := range g.skips {

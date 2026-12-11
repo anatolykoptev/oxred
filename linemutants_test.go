@@ -199,6 +199,42 @@ func TestLineMutantsSkips(t *testing.T) {
 	}
 }
 
+// Mutation: switching lineMutGen.lineOf back to fset.Position (the adjusted
+// position) fails this by assertion — (a) loses its mutant and (b) gains one.
+func TestLineMutantsIgnoreLineDirectives(t *testing.T) {
+	// Physical lines: 1 package fx, 3 the directive, 4 the func, 5 the
+	// comparison. The directive renames line 4 to the logical 900, so the
+	// comparison's logical line is 901.
+	src := "package fx\n\n//line fx.go:900\nfunc G(a, b int) bool {\n\tif a < b {\n\t\treturn true\n\t}\n\treturn false\n}\n"
+
+	// (a) the diff's changed lines are physical: line 5 changed emits the
+	// mutant, anchored on the physical line 5 (not the logical 901).
+	ms, err := goLineMutants("m.go", []byte(src), map[int]bool{5: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the if emits both its operators, each anchored on the physical line 5
+	wantOps := []string{"condition-negation/negate-condition", "comparison/lt-to-le"}
+	if len(ms) != len(wantOps) {
+		t.Fatalf("changed {5}: got %d mutants %+v, want %d at physical line 5", len(ms), ms, len(wantOps))
+	}
+	for i, op := range wantOps {
+		if ms[i].Line != 5 || ms[i].Op != op {
+			t.Errorf("mutant %d: line %d op %s, want line 5 op %s", i, ms[i].Line, ms[i].Op, op)
+		}
+	}
+
+	// (b) the directive's logical line number must not match a site: 901 is
+	// no physical line of the file, so nothing is mutated.
+	ms, err = goLineMutants("m.go", []byte(src), map[int]bool{901: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) != 0 {
+		t.Errorf("changed {901}: got %d mutants %+v, want none (901 is a logical line the directive invented)", len(ms), ms)
+	}
+}
+
 // isBigHead is the head m.go of the end-to-end fixtures: line 4 changed,
 // with three mutants (return-true, return-false, gt-to-ge).
 const isBigHead = "package fx\n\nfunc IsBig(x int) bool {\n\treturn x > 10\n}\n"
