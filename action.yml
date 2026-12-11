@@ -141,6 +141,18 @@ runs:
           /*) ;;
           *) json="$GITHUB_WORKSPACE/$json" ;;
         esac
+        case "$json" in
+          *\**|*\?*|*\[*|*\]*|*\{*|*\}*)
+            echo "::error::oxred: json-path must be a plain file path, not a glob pattern"
+            exit 2
+            ;;
+        esac
+        case "$OXRED_JSON" in
+          \!*)
+            echo "::error::oxred: json-path must be a plain file path, not a glob pattern"
+            exit 2
+            ;;
+        esac
         report="${json%.*}.txt"
         artifact="$OXRED_ARTIFACT_NAME"
         if [ -n "$artifact" ]; then
@@ -173,6 +185,40 @@ runs:
         # shellcheck disable=SC2206
         extra_args=($OXRED_ARGS)
         set +f
+        history_arg=""
+        for ((i = 0; i < ${#extra_args[@]}; i++)); do
+          case "${extra_args[i]}" in
+            --)
+              break
+              ;;
+            --history)
+              if [ $((i + 1)) -lt ${#extra_args[@]} ]; then
+                history_arg="${extra_args[i + 1]}"
+              fi
+              ;;
+            --history=*)
+              history_arg="${extra_args[i]#--history=}"
+              ;;
+          esac
+        done
+        if [ -n "$history_arg" ]; then
+          case "$history_arg" in
+            /*) ;;
+            *) history_arg="$GITHUB_WORKSPACE/$history_arg" ;;
+          esac
+          same_file=0
+          if [ -e "$history_arg" ] && [ -e "$json" ]; then
+            if [ "$history_arg" -ef "$json" ]; then
+              same_file=1
+            fi
+          elif [ "$(realpath -m -- "$history_arg")" = "$(realpath -m -- "$json")" ]; then
+            same_file=1
+          fi
+          if [ "$same_file" -eq 1 ]; then
+            echo "::error::oxred: --history and json-path name the same file; the report would overwrite the history"
+            exit 2
+          fi
+        fi
         echo "oxred --repo $GITHUB_WORKSPACE --base $base --head $head --json $json${OXRED_ARGS:+ $OXRED_ARGS}"
         # Bash steps run with -e: capture the exit code instead of letting a
         # nonzero verdict end the step before fail-on has been applied.
