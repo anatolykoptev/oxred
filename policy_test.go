@@ -774,3 +774,43 @@ func TestPolicyTitleWithPRIsUsageError(t *testing.T) {
 		t.Errorf("code %d stderr %q, want USAGE naming --title", code, errb.String())
 	}
 }
+
+// The check is whether --title was given, not whether its value is empty:
+// --pr N --title= is the same usage error as --pr N --title=foo. An empty
+// --title on a --base/--head run stays "no title" and is not this error.
+func TestPolicyEmptyTitleWithPRIsUsageError(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		wantTitle bool
+	}{
+		// Mutation: replace the titleSet condition in runMain by the old
+		// o.prTitle != "" and this case fails by assertion (the empty title
+		// slips past the title check to the repo check's different message).
+		{name: "equals_empty_value", args: []string{"--pr", "5", "--title=", "--repo", "someowner/some-repo"}, wantTitle: true},
+		{name: "separate_empty_value", args: []string{"--pr", "5", "--title", "", "--repo", "someowner/some-repo"}, wantTitle: true},
+		{name: "base_head_empty_title", args: []string{"--base", "A", "--head", "B", "--title=", "--repo", "someowner/some-repo"}, wantTitle: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errb bytes.Buffer
+			code := realMain(tc.args, &out, &errb)
+			if tc.wantTitle {
+				if code != exitCodes["USAGE"] || !strings.Contains(errb.String(), "--title is for --base/--head runs") {
+					t.Errorf("code %d stderr %q, want USAGE naming --title", code, errb.String())
+				}
+				return
+			}
+			// Not a usage error for that reason: the run gets past the title
+			// check and stops at the repo check with a different error.
+			if code != exitCodes["USAGE"] {
+				t.Errorf("code %d, want USAGE from the repo check: %s", code, errb.String())
+			}
+			if strings.Contains(errb.String(), "--title is for --base/--head runs") {
+				t.Errorf("code %d stderr %q: an empty --title on a --base/--head run is not the --pr usage error", code, errb.String())
+			}
+			if !strings.Contains(errb.String(), "local git checkout path") {
+				t.Errorf("code %d stderr %q: want the repo-check error, past the title check", code, errb.String())
+			}
+		})
+	}
+}
