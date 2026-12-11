@@ -116,6 +116,26 @@ func TestGoCodeMasksStrings(t *testing.T) {
 	}
 }
 
+// The quotes of a masked string literal stay, so the line still reads as code.
+// Mutation: mask the whole range in srcmap.go mask (drop the lo+1, hi-1 step)
+// and the quotes turn to spaces: this fails by assertion.
+func TestMaskedGoStringKeepsItsQuotes(t *testing.T) {
+	src := "package fx\n\nvar a = \"t.Fatal(x)\"\nvar b = `raw\nrow`\nvar c = \"\"\n"
+	p, err := goAdapter{}.parse(context.Background(), nil, "x_test.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"package fx", "", "var a = \"          \"", "var b = `   ", "   `", "var c = \"\"", ""}
+	if len(p.Code) != len(want) {
+		t.Fatalf("code = %q, want %q", p.Code, want)
+	}
+	for i := range want {
+		if p.Code[i] != want[i] {
+			t.Errorf("row %d = %q, want %q", i+1, p.Code[i], want[i])
+		}
+	}
+}
+
 // A Go test whose doc comment quotes code must not read as an assertion
 // outside every test.
 // Mutation: match p.assert against the raw diff line in changedOutsideTests
