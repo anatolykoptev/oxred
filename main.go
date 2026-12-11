@@ -182,12 +182,14 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		}
 		rep.Error = err.Error()
 	}
+	b, merr := finalReport(ctx, rep)
 	writeHuman(stderr, rep)
-	b, merr := marshalReport(rep)
+	if merr != nil {
+		fmt.Fprintln(stderr, "oxred:", merr)
+	}
 	code := rep.ExitCode
 	switch {
-	case merr != nil:
-		fmt.Fprintln(stderr, "oxred:", merr)
+	case b == nil:
 		code = exitCodes["ERROR"]
 	case o.jsonOut != "":
 		if err := os.WriteFile(o.jsonOut, append(b, '\n'), 0o644); err != nil {
@@ -386,6 +388,28 @@ func marshalReport(v any) ([]byte, error) {
 		return nil, err
 	}
 	return b, nil
+}
+
+// finalReport marshals the run report. When it cannot be written as built
+// (object keys collide after sanitising), the run ends as ERROR and the
+// reduced report, without the per-run detail that held the keys, is written
+// instead, so the printed verdict, the --json file, the history row and the
+// exit code agree. The error is returned beside the reduced report; the bytes
+// are nil only when even the reduced report cannot be written.
+func finalReport(ctx context.Context, rep *report) ([]byte, error) {
+	b, err := marshalReport(rep)
+	if err == nil {
+		return b, nil
+	}
+	rep.Verdict, rep.ExitCode = "ERROR", exitCodes["ERROR"]
+	rep.ReasonClass, rep.brief = classifyError(ctx, err)
+	rep.Error = err.Error()
+	rep.Runs = nil
+	reduced, rerr := marshalReport(rep)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return reduced, err
 }
 
 // rejectDuplicateKeys refuses a sanitised JSON document whose any object
