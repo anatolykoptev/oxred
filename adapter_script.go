@@ -41,18 +41,17 @@ type scriptOut struct {
 // here once and passed as an argument; the stderr text is free).
 const tsExitUnresolvable = 4
 
-// tsNoCompilerAPI is the stderr phrase tsparse.cjs uses when the clone's
-// typescript resolves but lacks the JS compiler API. The pinned fallback can
-// repair that, unlike the other exit-3 failures (a load failure, invalid UTF-8).
-const tsNoCompilerAPI = "has no JS compiler API"
+// tsExitNoCompilerAPI is the exit status oxred asks scripts/tsparse.cjs to use
+// when the clone's typescript resolves but lacks the JS compiler API (defined
+// here once and passed as an argument; the stderr text is free). The pinned
+// fallback can repair that, unlike the other parser failures (a load failure,
+// invalid UTF-8), which keep the generic exit 3.
+const tsExitNoCompilerAPI = 5
 
 // tsNeedsFallback: the parser's status says the clone's own typescript could
 // not parse the file, and the pinned install is what it asked for.
 func tsNeedsFallback(pr procResult) bool {
-	if pr.Exit == tsExitUnresolvable {
-		return true
-	}
-	return pr.Exit == 3 && strings.Contains(string(pr.Stderr), tsNoCompilerAPI)
+	return pr.Exit == tsExitUnresolvable || pr.Exit == tsExitNoCompilerAPI
 }
 
 // provisionTypeScriptFallback installs the pinned fallback on first need and
@@ -121,7 +120,7 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 	run := func(fallback string) (procResult, error) {
 		args := append([]string{}, args...)
 		if ts {
-			args = append(args, rc.jsRoot(), tmp, strconv.Itoa(tsExitUnresolvable), fallback)
+			args = append(args, rc.jsRoot(), tmp, strconv.Itoa(tsExitUnresolvable), strconv.Itoa(tsExitNoCompilerAPI), fallback)
 		} else {
 			args = append(args, tmp)
 		}

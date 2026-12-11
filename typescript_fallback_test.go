@@ -94,6 +94,41 @@ func TestVitestWorkingTypeScriptNeverProvisionsFallback(t *testing.T) {
 	}
 }
 
+// A repo typescript that THROWS on load with a message carrying the
+// "has no JS compiler API" phrase is a load failure (exit 3), not a missing-API
+// one: the decision is by status, so the pinned install is not provisioned and
+// the provider runs 0 times. The parse stays the load failure (ERROR).
+// Mutation: restore the stderr-text match in tsNeedsFallback and the provider
+// runs once for this run, failing the count by assertion.
+func TestVitestTypeScriptLoadFailureWithPhraseNeverProvisionsFallback(t *testing.T) {
+	calls := 0
+	orig := typescriptFallback
+	t.Cleanup(func() { typescriptFallback = orig })
+	typescriptFallback = func(context.Context) string {
+		calls++
+		return ""
+	}
+	base := map[string]string{
+		"package.json": "{\"type\":\"module\"}\n",
+		"src/m.ts":     "export function abs(x: number): number {\n  return x\n}\n",
+		// A typescript package whose entry throws on load with the phrase: a load
+		// failure (exit 3), not a resolvable package missing the API.
+		"node_modules/typescript/package.json": "{\"name\":\"typescript\",\"version\":\"7.0.0\",\"main\":\"index.js\"}\n",
+		"node_modules/typescript/index.js":     "throw new Error('has no JS compiler API')\n",
+	}
+	f := newFixture(t, base, map[string]string{
+		"src/m.ts":      "export function abs(x: number): number {\n  return x < 0 ? -x : x\n}\n",
+		"src/m.test.ts": "import { expect, it } from 'vitest'\nimport { abs } from './m'\n\nit('abs of a negative', () => {\n  expect(abs(-2)).toBe(2)\n})\n",
+	})
+	r := f.run()
+	if calls != 0 {
+		t.Errorf("the fallback provider ran %d time(s) for a load failure whose message carries the phrase", calls)
+	}
+	if r.Verdict != "ERROR" || !strings.Contains(r.Error, "failed to load") {
+		t.Errorf("verdict %s error %q, want ERROR naming the load failure", r.Verdict, r.Error)
+	}
+}
+
 // A repo with no TypeScript at all is parsed with the populated fallback, so
 // the parse is not the missing-typescript INCONCLUSIVE.
 // Mutation: try the fallback only when rc.tsFallback was set at setup and this
