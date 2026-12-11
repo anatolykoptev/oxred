@@ -199,6 +199,42 @@ func TestLineMutantsSkips(t *testing.T) {
 	}
 }
 
+// Mutation: switching lineMutGen.lineOf back to fset.Position (the adjusted
+// position) fails this by assertion — (a) loses its mutant and (b) gains one.
+func TestLineMutantsIgnoreLineDirectives(t *testing.T) {
+	// Physical lines: 1 package fx, 3 the directive, 4 the func, 5 the
+	// comparison. The directive renames line 4 to the logical 900, so the
+	// comparison's logical line is 901.
+	src := "package fx\n\n//line fx.go:900\nfunc G(a, b int) bool {\n\tif a < b {\n\t\treturn true\n\t}\n\treturn false\n}\n"
+
+	// (a) the diff's changed lines are physical: line 5 changed emits the
+	// mutant, anchored on the physical line 5 (not the logical 901).
+	ms, err := goLineMutants("m.go", []byte(src), map[int]bool{5: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the if emits both its operators, each anchored on the physical line 5
+	wantOps := []string{"condition-negation/negate-condition", "comparison/lt-to-le"}
+	if len(ms) != len(wantOps) {
+		t.Fatalf("changed {5}: got %d mutants %+v, want %d at physical line 5", len(ms), ms, len(wantOps))
+	}
+	for i, op := range wantOps {
+		if ms[i].Line != 5 || ms[i].Op != op {
+			t.Errorf("mutant %d: line %d op %s, want line 5 op %s", i, ms[i].Line, ms[i].Op, op)
+		}
+	}
+
+	// (b) the directive's logical line number must not match a site: 901 is
+	// no physical line of the file, so nothing is mutated.
+	ms, err = goLineMutants("m.go", []byte(src), map[int]bool{901: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ms) != 0 {
+		t.Errorf("changed {901}: got %d mutants %+v, want none (901 is a logical line the directive invented)", len(ms), ms)
+	}
+}
+
 // isBigHead is the head m.go of the end-to-end fixtures: line 4 changed,
 // with three mutants (return-true, return-false, gt-to-ge).
 const isBigHead = "package fx\n\nfunc IsBig(x int) bool {\n\treturn x > 10\n}\n"
@@ -691,6 +727,62 @@ func TestLineMutantsRecheckBudget(t *testing.T) {
 	note := lineMutantsResult(tl, 8, 0)
 	if !strings.Contains(note, ", 2 survivors not rechecked at the time budget") || !strings.Contains(note, "1 killed, 0 killed by an existing test, 2 survived") {
 		t.Errorf("note %q lacks the not-rechecked count or the counts", note)
+	}
+}
+
+// slowEmptyRunner is a stub adapter whose run sleeps 150ms and reports no
+// tests, so no pre-existing test passes at head and eligible comes out empty.
+type slowEmptyRunner struct{}
+
+func (slowEmptyRunner) name() string            { return "slow-empty" }
+func (slowEmptyRunner) owns(string) bool        { return true }
+func (slowEmptyRunner) unit(path string) string { return path }
+func (slowEmptyRunner) parse(context.Context, *runCtx, string, []byte) (parsed, error) {
+	return parsed{}, nil
+}
+func (slowEmptyRunner) cover(context.Context, *runCtx, []string, []string, map[string][]int) (coverResult, error) {
+	return coverResult{}, nil
+}
+func (slowEmptyRunner) scope(context.Context, *runCtx, string) []string { return nil }
+func (slowEmptyRunner) run(context.Context, *runCtx, []string, []string) (runResult, error) {
+	time.Sleep(150 * time.Millisecond)
+	return runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}, nil
+}
+
+// The lazy head#full baseline runs first inside recheckSurvivors: when it
+// spends the remaining pass budget, the survivors it leaves unrechecked
+// count in tl.notRechecked even though no eligible test came out of it.
+// Mutation: move the len(eligible) == 0 check ahead of the !inBudget() check
+// after the head run in recheckSurvivors and the budget-spent case fails by
+// assertion (notRechecked stays 0).
+func TestLineMutantsBaselineUsesTheBudget(t *testing.T) {
+	stub := slowEmptyRunner{}
+	for _, tc := range []struct {
+		name             string
+		timeout          time.Duration
+		wantNotRechecked int
+	}{
+		{"head baseline spends the budget", 100 * time.Millisecond, 2},
+		{"head baseline within the budget", time.Minute, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &runner{rc: &runCtx{opt: &options{timeout: tc.timeout}}, rep: &report{}, ads: []adapter{stub}}
+			tr := &tree{dir: t.TempDir(), touched: map[string]bool{}}
+			ts := []*target{{ad: stub, key: "fx::TestA", unit: "fx"}}
+			tl := lineMutTally{survivors: []lineMutant{{File: "m.go", Line: 4}, {File: "m.go", Line: 4}}}
+			if err := r.recheckSurvivors(context.Background(), tr, ts, time.Now(), &tl); err != nil {
+				t.Fatal(err)
+			}
+			if tl.notRechecked != tc.wantNotRechecked || len(tl.survivors) != 2 || tl.killedByExisting != 0 {
+				t.Errorf("tally %+v, want 2 survivors kept, %d not rechecked, 0 killed by existing", tl, tc.wantNotRechecked)
+			}
+			if tc.wantNotRechecked == 2 {
+				tl.survived = len(tl.survivors)
+				if note := lineMutantsResult(tl, 8, 0); !strings.Contains(note, "2 survivors not rechecked at the time budget") {
+					t.Errorf("note %q lacks the not-rechecked count", note)
+				}
+			}
+		})
 	}
 }
 
