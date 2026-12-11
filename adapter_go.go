@@ -66,7 +66,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (
 				out.Opaque = append(out.Opaque, opaqueSpan{d.Name.Name, start, end, goOpaqueShape(d)})
 				continue
 			}
-			out.Spans = append(out.Spans, declSpan{d.Name.Name, start, end})
+			out.Spans = append(out.Spans, declSpan{Name: d.Name.Name, Start: start, End: end})
 		case *ast.GenDecl:
 			if d.Tok == token.IMPORT {
 				continue
@@ -81,7 +81,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (
 					name = names[0]
 				}
 				start, end := ext(s)
-				out.Spans = append(out.Spans, declSpan{name, start, end})
+				out.Spans = append(out.Spans, declSpan{Name: name, Start: start, End: end})
 			}
 		}
 	}

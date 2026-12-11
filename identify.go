@@ -245,18 +245,13 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 	if err != nil {
 		return
 	}
-	inside := func(ps parsed, no int) bool {
+	inside := func(ps parsed, no, col int) bool {
 		for _, t := range ps.Tests {
 			if no >= t.Start && no <= t.End {
 				return true
 			}
 		}
-		for _, s := range ps.Spans {
-			if no >= s.Start && no <= s.End {
-				return true
-			}
-		}
-		return false
+		return ps.ownsAt(no, col)
 	}
 	shapeAt := func(ps parsed, no int) string {
 		for _, o := range ps.Opaque {
@@ -281,13 +276,15 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 	}
 	for _, h := range hs {
 		for i, l := range h.New {
-			if no := h.NewStart + i; p.assert.MatchString(code(hp, no, l)) && !inside(hp, no) {
+			no := h.NewStart + i
+			if loc := p.assert.FindStringIndex(code(hp, no, l)); loc != nil && !inside(hp, no, loc[0]) {
 				report(no, l, shapeAt(hp, no))
 				return
 			}
 		}
 		for i, l := range h.Old {
-			if no := h.OldStart + i; p.assert.MatchString(code(bp, no, l)) && !inside(bp, no) {
+			no := h.OldStart + i
+			if loc := p.assert.FindStringIndex(code(bp, no, l)); loc != nil && !inside(bp, no, loc[0]) {
 				report(no, "- "+l, shapeAt(bp, no))
 				return
 			}
