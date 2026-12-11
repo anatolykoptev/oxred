@@ -565,7 +565,8 @@ func runFixturePR(t *testing.T, f *fixture, title string) *report {
 	script := "#!/bin/sh\n" +
 		"base=$(git rev-parse HEAD~1)\n" +
 		"head=$(git rev-parse HEAD)\n" +
-		fmt.Sprintf("printf '{\"baseRefOid\":\"%%s\",\"headRefOid\":\"%%s\",\"url\":\"https://github.com/o/r/pull/1\",\"title\":%s}\\n' \"$base\" \"$head\"\n", titleJSON)
+		"if [ \"$1\" = api ]; then printf '{\"object\":{\"sha\":\"%s\"}}\\n' \"$base\"; exit 0; fi\n" +
+		fmt.Sprintf("printf '{\"baseRefName\":\"main\",\"baseRefOid\":\"%%s\",\"headRefOid\":\"%%s\",\"url\":\"https://github.com/o/r/pull/1\",\"title\":%s}\\n' \"$base\" \"$head\"\n", titleJSON)
 	if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}

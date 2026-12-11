@@ -6,7 +6,7 @@
 oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 ```
 
-`--base` and `--head` may be any commits. The check runs from `merge-base(BASE, HEAD)` to `HEAD`. `--pr N` asks `gh` for the pull request's base and head commits. The JSON summary goes to stdout, or to the file named by `--json`; the short human report goes to stderr.
+`--base` and `--head` may be any commits. The check runs from `merge-base(BASE, HEAD)` to `HEAD`. `--pr N` asks `gh` for the pull request's head commit and the current tip of its base branch (not `baseRefOid`, which lags a base branch that has moved and would apply an old `.oxred/policy.toml`). The JSON summary goes to stdout, or to the file named by `--json`; the short human report goes to stderr.
 
 ## Flags
 
@@ -49,9 +49,10 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 Resolving a pull request by hand:
 
 ```
-gh pr view N --json baseRefOid,headRefOid          # BASE = baseRefOid, HEAD = headRefOid
-git fetch origin <baseRefOid> <headRefOid>         # oxred also fetches a missing commit itself
-git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
+gh pr view N --json baseRefName,headRefOid         # HEAD = headRefOid; BASE = the tip of baseRefName:
+gh api repos/OWNER/NAME/git/ref/heads/<baseRefName>  # .object.sha
+git fetch origin <BASE> <headRefOid>                     # oxred also fetches a missing commit itself
+git merge-base <BASE> <headRefOid>                         # what oxred reverts to
 ```
 
 ## Policy rules (`.oxred/policy.toml`)

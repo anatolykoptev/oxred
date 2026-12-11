@@ -493,7 +493,9 @@ func TestPRRepoFromURL(t *testing.T) {
 // checkout's origin names); the history records the PR under that repo.
 func TestPRRunIsRecordedUnderTheRepoGhResolved(t *testing.T) {
 	bin := t.TempDir()
-	script := "#!/bin/sh\necho '{\"baseRefOid\":\"b1\",\"headRefOid\":\"h1\",\"url\":\"https://github.com/upstream/widget/pull/7\"}'\n"
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = api ]; then echo '{\"object\":{\"sha\":\"b1\"}}'; exit 0; fi\n" +
+		"echo '{\"baseRefName\":\"main\",\"baseRefOid\":\"b1\",\"headRefOid\":\"h1\",\"url\":\"https://github.com/upstream/widget/pull/7\"}'\n"
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
