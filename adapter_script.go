@@ -80,7 +80,7 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 	}
 	args := append(append([]string{}, argsBefore...), sp)
 	if script == "scripts/tsparse.cjs" {
-		args = append(args, rc.jsRoot(), tmp, strconv.Itoa(tsExitUnresolvable))
+		args = append(args, rc.jsRoot(), tmp, strconv.Itoa(tsExitUnresolvable), rc.tsFallback)
 	} else {
 		args = append(args, tmp)
 	}

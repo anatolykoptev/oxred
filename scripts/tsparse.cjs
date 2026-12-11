@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // oxred: list vitest tests in one spec file with their extents,
-// using the repo's own `typescript` package. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT
+// using the repo's own `typescript` package, or a pinned fallback when the
+// repo's has no JS compiler API. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT [FALLBACK_ROOT]
 // Prints {"tests":[{name,start,end,refs}],"helpers":{name:[start,end]},"comments":[[start,end]]|null}
 // Every position is a UTF-8 byte offset into the file's exact bytes (end exclusive).
 // No line number leaves this script: TypeScript counts U+2028 and U+2029 as line
@@ -9,27 +10,55 @@
 'use strict'
 const fs = require('fs')
 const path = require('path')
-const [root, file, unresolvedExit] = process.argv.slice(2)
+const [root, file, unresolvedExit, fallbackRoot] = process.argv.slice(2)
+// A fallback is only tried for a repo typescript that does not resolve or has
+// no compiler API, and only the fallback's usable compiler API is accepted.
+function loadTypeScript(from) {
+  const tsPath = require.resolve('typescript', { paths: [from] })
+  return require(tsPath)
+}
+function hasCompilerAPI(ts) {
+  return ts !== null && typeof ts === 'object' && typeof ts.createSourceFile === 'function'
+}
+function usableFallback() {
+  if (!fallbackRoot) return null
+  try {
+    const ts = loadTypeScript(fallbackRoot)
+    return hasCompilerAPI(ts) ? ts : null
+  } catch (e) {
+    return null
+  }
+}
 // Exits UNRESOLVED_EXIT (given by oxred, the one definition of it) when
 // typescript does not resolve from ROOT; exit 3 when it resolves but cannot be
-// used. oxred classifies from these statuses only.
+// used. oxred classifies from these statuses only. The statuses and messages
+// stay the repo's own when the fallback also fails.
 let tsPath
+let ts
 try {
   tsPath = require.resolve('typescript', { paths: [root] })
 } catch (e) {
-  process.stderr.write('typescript not resolvable from ' + root + ': ' + e.message + '\n')
-  process.exit(Number(unresolvedExit))
+  ts = usableFallback()
+  if (!ts) {
+    process.stderr.write('typescript not resolvable from ' + root + ': ' + e.message + '\n')
+    process.exit(Number(unresolvedExit))
+  }
 }
-let ts
-try {
-  ts = require(tsPath)
-} catch (e) {
-  process.stderr.write('typescript at ' + tsPath + ' failed to load: ' + e.message + '\n')
-  process.exit(3)
+let repoTS
+if (!ts) {
+  try {
+    repoTS = ts = require(tsPath)
+  } catch (e) {
+    process.stderr.write('typescript at ' + tsPath + ' failed to load: ' + e.message + '\n')
+    process.exit(3)
+  }
 }
-if (typeof ts.createSourceFile !== 'function') {
-  process.stderr.write('typescript ' + ts.version + ' has no JS compiler API (7.x ships it only as unstable); oxred needs typescript <= 6 resolvable from ' + root + '\n')
-  process.exit(3)
+if (!hasCompilerAPI(ts)) {
+  ts = usableFallback()
+  if (!ts) {
+    process.stderr.write('typescript ' + repoTS.version + ' has no JS compiler API (7.x ships it only as unstable); oxred needs typescript <= 6 resolvable from ' + root + '\n')
+    process.exit(3)
+  }
 }
 // Strict decoding keeps the byte offsets below true: a replacement character
 // is three bytes however many the invalid input had. The BOM stays in the text.

@@ -71,6 +71,9 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 	if exe, err := os.Executable(); err == nil {
 		r = append(r, exe) // the GOCACHEPROG
 	}
+	if rc.tsFallback != "" {
+		r = append(r, rc.tsFallback)
+	}
 	for name, b := range iso.bins {
 		r = append(r, b)
 		if name == "node" { // .../bin/node -> the install prefix (lib/node_modules, include)

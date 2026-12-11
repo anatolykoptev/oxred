@@ -60,6 +60,10 @@ type runCtx struct {
 	// passDeadline: the absolute end of the line mutant pass (start +
 	// --timeout); zero outside it. No test command of the pass outlives it.
 	passDeadline time.Time
+	// tsFallback is the root of the pinned TypeScript install passed to
+	// tsparse.cjs when the clone's own typescript has no JS compiler API;
+	// empty means none.
+	tsFallback string
 }
 
 func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }
@@ -499,6 +503,12 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 	}
 	rep.stage = stageSetup
+	// The fallback is prepared outside the sandbox, before the profile is
+	// built, and only a vitest run can need it: never install anything for a
+	// Go or Python repo.
+	if containsAdapter(r.ads, "vitest") {
+		r.rc.tsFallback = typescriptFallback(ctx)
+	}
 	if r.rc.iso, err = newIsolation(ctx, r.rc, run, o.noSandbox); err != nil {
 		return rep, err
 	}

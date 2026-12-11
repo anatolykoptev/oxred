@@ -310,6 +310,7 @@ func writeTS(t *testing.T, nm, index string) {
 // marker check fails.
 func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
 	nm := nodeModules(t)
+	noTypescriptFallback(t)
 	marker := filepath.Join(t.TempDir(), "caller-typescript-loaded")
 	f := tsFixture(t, marker)
 	r := f.run()
@@ -334,6 +335,7 @@ func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
 // Mutation: derive the link name from --js-root again and the first check
 // fails by assertion.
 func TestVitestParseTypescriptReasonWording(t *testing.T) {
+	noTypescriptFallback(t)
 	f := tsFixture(t, filepath.Join(t.TempDir(), "m"))
 	r := f.run("--js-root", "web")
 	if r.Verdict != "INCONCLUSIVE" || !strings.Contains(r.Reason, "workspace root") || strings.Contains(r.Reason, "web/node_modules") {
@@ -350,6 +352,7 @@ func TestVitestParseTypescriptReasonWording(t *testing.T) {
 // Mutation: make tsparse exit with the unresolved status on a load failure
 // and this fails by assertion.
 func TestVitestParseTypescriptLoadFailureErrors(t *testing.T) {
+	noTypescriptFallback(t)
 	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
 	bad := t.TempDir()
 	writeTS(t, bad, "throw new Error('boom')\n")
