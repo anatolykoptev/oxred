@@ -251,6 +251,16 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 				}
 			}
 			continue
+		case st == 'A' && codeLang(p) == "rust":
+			// A function of a file the change adds gets the named stub it would
+			// get in a changed file: the file revert cannot build a test that
+			// imports it, so the stub decides.
+			for _, fn := range rustMutatedFns(nil, headSrc) {
+				if content := rustStubFunction(headSrc, fn); len(content) > 0 {
+					units = append(units, mutant{id: "stub " + fn.name, file: p, content: content})
+				}
+			}
+			continue
 		case st == 'A':
 			if l := codeLang(p); l == "ts" || l == "py" {
 				v.keepsNew = true
@@ -323,8 +333,18 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 			reverted := rustRevertKeepingTests(ctx, r.rc, p, baseSrc, headSrc)
 			v.files[p] = reverted
 			v.applied = append(v.applied, "file revert "+p)
+			// The named stubs need only the two blobs: a hunk-read failure
+			// costs the hunk mutants and marks the variant incomplete, it does
+			// not take the stubs with it.
+			for _, fn := range rustMutatedFns(baseSrc, headSrc) {
+				if content := rustStubFunction(headSrc, fn); len(content) > 0 {
+					units = append(units, mutant{id: "stub " + fn.name, file: p, content: content})
+				}
+			}
 			hs, err := diffHunks(ctx, r.rc.repo, r.rc.mb, r.rc.head, p)
 			if err != nil {
+				v.applied = append(v.applied, fmt.Sprintf("%s: hunk read failed: %v", p, err))
+				v.incomplete = true
 				continue
 			}
 			rows := rustTestRows(headSrc)
@@ -334,11 +354,6 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 				}
 				units = append(units, mutant{id: fmt.Sprintf("hunk %s@%d", p, hs[i].NewStart), file: p,
 					content: revertHunks(headSrc, hs, func(j int) bool { return j == i })})
-			}
-			for _, fn := range rustMutatedFns(baseSrc, headSrc) {
-				if content := rustStubFunction(headSrc, fn); len(content) > 0 {
-					units = append(units, mutant{id: "stub " + fn.name, file: p, content: content})
-				}
 			}
 		default:
 			v.files[p] = baseSrc
