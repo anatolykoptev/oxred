@@ -161,7 +161,7 @@ jobs:
       - name: Run the action on the NOT_RED fixture with fail-on none
         # A verdict outside fail-on must not fail the job (oxred exits 10
         # here): the step passes, the outputs are set and the JSON is
-        # uploaded (the action's own upload step fails when the report is missing; this workflow does not assert the artifact).
+        # uploaded under its explicit artifact-name (downloaded and checked below).
         id: not_red_none
         uses: ./
         with:
@@ -171,6 +171,7 @@ jobs:
           args: --no-history
           fail-on: none
           json-path: oxred-notred-none.json
+          artifact-name: oxred-selftest-named
       - name: Assert the fail-on none outputs
         env:
           VERDICT: ${{ steps.not_red_none.outputs.verdict }}
@@ -183,3 +184,11 @@ jobs:
           fi
           test -s oxred-notred-none.json
           echo "fail-on none: the job passed on NOT_RED with verdict and exit-code set, the JSON written"
+      - name: Download the artifact by its explicit name
+        # Fails when the action ignored artifact-name and uploaded under the JSON file's name.
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oxred-selftest-named
+          path: named-artifact
+      - name: Assert the named artifact holds the report
+        run: test -s named-artifact/oxred-notred-none.json

@@ -357,7 +357,9 @@ func TestHistoryAtHostLockIsUsageError(t *testing.T) {
 	if err := os.Symlink(lock, link); err != nil {
 		t.Fatal(err)
 	}
-	// A run slot file is flocked by the run too (OXRED_SLOTS defaults to 2).
+	// A run slot file is flocked by the run too; OXRED_SLOTS is pinned so the
+	// .1 slot exists whatever the caller's environment says.
+	t.Setenv("OXRED_SLOTS", "2")
 	slot := lock + ".1"
 	for _, hp := range []string{lock, link, slot} { // the lock's own name, a link to it, a slot file
 		t.Setenv("OXRED_LOCK", lock)
