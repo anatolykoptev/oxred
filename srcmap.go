@@ -55,7 +55,11 @@ func (s *source) mask(ranges [][2]int, opens func(rest []byte) bool) (rows []str
 		if !s.inside(r[0], r[1]) || !opens(s.blob[r[0]:r[1]]) {
 			return nil, false
 		}
-		for k := r[0]; k < r[1]; k++ {
+		lo, hi := r[0], r[1]
+		if c := s.blob[lo]; (c == '"' || c == '`') && hi-lo >= 2 {
+			lo, hi = lo+1, hi-1 // a string literal keeps its quotes, so the line still reads as code
+		}
+		for k := lo; k < hi; k++ {
 			if masked[k] != '\n' {
 				masked[k] = ' '
 			}
@@ -67,6 +71,12 @@ func (s *source) mask(ranges [][2]int, opens func(rest []byte) bool) (rows []str
 // opensSlashComment: a range that starts a // or /* comment (Go, TypeScript).
 func opensSlashComment(rest []byte) bool {
 	return bytes.HasPrefix(rest, []byte("//")) || bytes.HasPrefix(rest, []byte("/*"))
+}
+
+// opensGoMasked: a range that starts a comment or a Go string literal, an
+// interpreted string ("...") or a raw string (`...`).
+func opensGoMasked(rest []byte) bool {
+	return opensSlashComment(rest) || (len(rest) > 0 && (rest[0] == '"' || rest[0] == '`'))
 }
 
 // opensHashComment: a range that starts a # comment (Python).

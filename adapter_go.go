@@ -41,7 +41,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (
 	// ext is the rows of a node, through the one line table.
 	ext := func(n ast.Node) (int, int) { return src.extent(off(n.Pos()), off(n.End())) }
 	out := parsed{Helpers: map[string]string{}}
-	if rows, ok := src.mask(goCommentRanges(fset, f, blob), opensSlashComment); ok {
+	if rows, ok := src.mask(append(goCommentRanges(fset, f, blob), goStringRanges(fset, f)...), opensGoMasked); ok {
 		out.Code = rows
 	}
 	text := func(n ast.Node) string { return src.text(off(n.Pos()), off(n.End())) }
@@ -109,6 +109,19 @@ func goCommentRanges(fset *token.FileSet, f *ast.File, src []byte) [][2]int {
 			out = append(out, [2]int{off, end})
 		}
 	}
+	return out
+}
+
+// goStringRanges is the byte range of every string literal, interpreted
+// and raw alike, quotes included.
+func goStringRanges(fset *token.FileSet, f *ast.File) [][2]int {
+	var out [][2]int
+	ast.Inspect(f, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			out = append(out, [2]int{fset.Position(lit.Pos()).Offset, fset.Position(lit.End()).Offset})
+		}
+		return true
+	})
 	return out
 }
 
