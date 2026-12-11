@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -82,6 +84,93 @@ func TestReportJSONRoundTripsSanitised(t *testing.T) {
 		gj, _ := json.MarshalIndent(got, "", "  ")
 		wj, _ := json.MarshalIndent(want, "", "  ")
 		t.Errorf("decoded report differs from the sanitised fill\n got: %s\nwant: %s", gj, wj)
+	}
+}
+
+type collidingKeysNested struct {
+	M map[string]int   `json:"m"`
+	L []map[string]int `json:"l"`
+}
+
+// sanitiseJSON applies terminalSafe to keys as well as values, and
+// terminalSafe is many-to-one: two keys that differ only by a stripped rune
+// (here a zero-width space) serialise under the same key, and a consumer
+// decoding the document keeps only the later entry. marshalReport must
+// refuse such a document at any depth instead, while honest keys (an
+// ordinary non-ASCII letter that terminalSafe keeps) and colliding value
+// strings must still marshal.
+//
+// Mutation: replacing the rejectDuplicateKeys call in marshalReport by nil
+// turns the first two cases RED BY ASSERTION.
+func TestMarshalReportRejectsCollidingKeys(t *testing.T) {
+	const zwsp = "\u200b" // stripped by terminalSafe (unicode.Cf)
+	collide := map[string]int{"ab": 1, "a" + zwsp + "b": 2}
+	tests := []struct {
+		name    string
+		in      any
+		wantKey string // sanitised key the error must name; empty: must marshal
+		want    []string
+	}{
+		{
+			name:    "top-level map",
+			in:      collide,
+			wantKey: "ab",
+		},
+		{
+			name:    "nested map field",
+			in:      collidingKeysNested{M: collide},
+			wantKey: "ab",
+		},
+		{
+			name:    "map inside a slice element",
+			in:      collidingKeysNested{L: []map[string]int{collide}},
+			wantKey: "ab",
+		},
+		{
+			name: "distinct non-ASCII keys marshal",
+			in:   map[string]int{"a\u00e9b": 1, "ab": 2}, // é survives terminalSafe
+			want: []string{"a\u00e9b", "ab"},
+		},
+		{
+			name: "colliding value strings are not keys",
+			in:   map[string]string{"k1": "ab", "k2": "a" + zwsp + "b"},
+			want: []string{"k1", "k2"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b, err := marshalReport(tc.in)
+			if tc.wantKey != "" {
+				if err == nil {
+					t.Fatalf("colliding keys marshalled without error: %s", b)
+				}
+				if got := fmt.Sprintf("%q", tc.wantKey); !strings.Contains(err.Error(), got) {
+					t.Errorf("error does not name the sanitised key %s: %v", got, err)
+				}
+				if !strings.Contains(err.Error(), "collided after sanitising") {
+					t.Errorf("error does not say the keys collided after sanitising: %v", err)
+				}
+				if b != nil {
+					t.Errorf("a refused document returned bytes: %s", b)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("honest document refused: %v", err)
+			}
+			var got map[string]json.RawMessage
+			if err := json.Unmarshal(b, &got); err != nil {
+				t.Fatalf("output does not decode: %v", err)
+			}
+			if len(got) != len(tc.want) {
+				t.Errorf("output holds %d keys, want %d: %s", len(got), len(tc.want), b)
+			}
+			for _, k := range tc.want {
+				if _, ok := got[k]; !ok {
+					t.Errorf("key %q missing from the output: %s", k, b)
+				}
+			}
+		})
 	}
 }
 
@@ -191,5 +280,51 @@ func TestStatsPRTimelineJSONIsTerminalSafe(t *testing.T) {
 	terminalSafeJSONDoc(t, out.Bytes())
 	if !strings.Contains(out.String(), "dev[31min") {
 		t.Fatalf("the tainted agent did not reach the output, so the test proves nothing: %s", out.String())
+	}
+}
+
+// A run report whose per-run keys collide after sanitising ends as ERROR: the
+// reduced report carries that verdict and the error, so the printed verdict,
+// the --json file and the history row agree with the exit code.
+// Mutation: make finalReport return the first marshalReport error as it is,
+// without the reduced report -> this test goes RED by assertion.
+func TestFinalReportEndsACollidingReportAsError(t *testing.T) {
+	const zwsp = "\u200b" // stripped by terminalSafe (unicode.Cf)
+	rep := &report{
+		Tool:     "oxred",
+		Verdict:  "RED",
+		ExitCode: exitCodes["RED"],
+		Reason:   "all 1 diff-derived test(s) fail on the reverted production code",
+		Runs: []runSummary{{
+			Variant:  "head",
+			UnitErrs: map[string]string{"ab.py": "broken", "a" + zwsp + "b.py": "broken"},
+		}},
+		// A second field keyed by input paths: the reduced report must drop it too.
+		Holdout: &holdoutReport{Dir: "h", Status: "pass", Tests: map[string][]tres{
+			"test_ab.py::t": nil, "test_a" + zwsp + "b.py::t": nil,
+		}},
+	}
+	b, err := finalReport(context.Background(), rep)
+	if err == nil || !strings.Contains(err.Error(), "collided after sanitising") {
+		t.Fatalf("the collision was not reported: %v", err)
+	}
+	if b == nil {
+		t.Fatal("no reduced report was written")
+	}
+	if rep.Verdict != "ERROR" || rep.ExitCode != exitCodes["ERROR"] {
+		t.Fatalf("the run did not end as ERROR: %s / %d", rep.Verdict, rep.ExitCode)
+	}
+	var doc map[string]any
+	if jerr := json.Unmarshal(b, &doc); jerr != nil {
+		t.Fatalf("the reduced report is not JSON: %v\n%s", jerr, b)
+	}
+	if doc["verdict"] != "ERROR" || !strings.Contains(fmt.Sprint(doc["error"]), "collided after sanitising") {
+		t.Fatalf("the reduced report does not say ERROR and why: %s", b)
+	}
+	if strings.Contains(string(b), "unit_errors") || strings.Contains(string(b), "holdout") {
+		t.Fatalf("the colliding detail is still in the report: %s", b)
+	}
+	if rep.Reason != "" || strings.Contains(string(b), "fail on the reverted") {
+		t.Fatalf("the reason of the superseded verdict survived: %s", b)
 	}
 }
