@@ -337,3 +337,21 @@ func TestLoneCRBesideHelperDoesNotHideAnAssertion(t *testing.T) {
 		t.Errorf("verdict %s %+v, want UNSUPPORTED with an unidentified_test finding", r.Verdict, r.Findings)
 	}
 }
+
+// A second assertion on the same row, after a helper that holds the first,
+// is outside the helper even though the row starts inside it: every match
+// on a changed row is judged, not only the first.
+// Mutation: judge only the first match (FindStringIndex on both the h.New
+// and h.Old loops in identify.go) and this fails by assertion (the helper's
+// expect hides the module-level one).
+func TestTSAssertionAfterAHelperOnOneRow(t *testing.T) {
+	nm := nodeModules(t)
+	base := "import { expect, it } from 'vitest'\nfunction check() { expect(1).toBe(1) } expect(check()).toBe(undefined)\n"
+	head := strings.Replace(base, ".toBe(undefined)", ".toBeUndefined()", 1) + "it('new', () => {\n  expect(check()).toBeUndefined()\n})\n"
+	f := newFixture(t, map[string]string{"package.json": "{\"type\":\"module\"}\n", ".gitignore": "node_modules\n", "src/m.ts": "export const x = 1\n", "src/m.test.ts": base},
+		map[string]string{"src/m.ts": "export const x = 2\n", "src/m.test.ts": head})
+	r := f.run("--link", "node_modules="+nm, "--no-history")
+	if r.Verdict != "UNSUPPORTED" || !hasFinding(r, "unidentified_test", "") {
+		t.Errorf("verdict %s %+v, want UNSUPPORTED with an unidentified_test finding", r.Verdict, r.Findings)
+	}
+}

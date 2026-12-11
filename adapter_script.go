@@ -106,7 +106,7 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 // leave Code empty (source.mask), so the caller reads the raw diff lines.
 func (so scriptOut) parsed(path string, blob []byte, script string) (parsed, error) {
 	src := newSource(blob)
-	p := parsed{Helpers: map[string]string{}, RowStart: src.rowStarts()}
+	p := parsed{Helpers: map[string]string{}, RowStart: src.f.Lines()}
 	opens := opensHashComment
 	if script == "scripts/tsparse.cjs" {
 		opens = opensSlashComment

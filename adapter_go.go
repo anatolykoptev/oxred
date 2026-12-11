@@ -40,7 +40,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (
 	off := func(p token.Pos) int { return fset.Position(p).Offset }
 	// ext is the rows of a node, through the one line table.
 	ext := func(n ast.Node) (int, int) { return src.extent(off(n.Pos()), off(n.End())) }
-	out := parsed{Helpers: map[string]string{}}
+	out := parsed{Helpers: map[string]string{}, RowStart: src.f.Lines()}
 	if rows, ok := src.mask(goCommentRanges(fset, f, blob), opensSlashComment); ok {
 		out.Code = rows
 	}

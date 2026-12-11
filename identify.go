@@ -277,16 +277,20 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 	for _, h := range hs {
 		for i, l := range h.New {
 			no := h.NewStart + i
-			if loc := p.assert.FindStringIndex(code(hp, no, l)); loc != nil && !inside(hp, no, loc[0]) {
-				report(no, l, shapeAt(hp, no))
-				return
+			for _, loc := range p.assert.FindAllStringIndex(code(hp, no, l), -1) {
+				if !inside(hp, no, loc[0]) {
+					report(no, l, shapeAt(hp, no))
+					return
+				}
 			}
 		}
 		for i, l := range h.Old {
 			no := h.OldStart + i
-			if loc := p.assert.FindStringIndex(code(bp, no, l)); loc != nil && !inside(bp, no, loc[0]) {
-				report(no, "- "+l, shapeAt(bp, no))
-				return
+			for _, loc := range p.assert.FindAllStringIndex(code(bp, no, l), -1) {
+				if !inside(bp, no, loc[0]) {
+					report(no, "- "+l, shapeAt(bp, no))
+					return
+				}
 			}
 		}
 	}
