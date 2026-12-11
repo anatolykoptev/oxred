@@ -62,8 +62,8 @@ func TestGoCodeMasksComments(t *testing.T) {
 		{"line comment", "package fx\n\n// if a != b {\nvar x = 1\n", 3, false},
 		{"line comment, CRLF", "package fx\r\n\r\n// if a != b {\r\nvar x = 1\r\n", 3, false},
 		{"trailing comment after code", "package fx\n\nfunc h() {\n\tif a != b { // if c != d {\n\t}\n}\n", 4, true},
-		{"slashes inside a string", "package fx\n\nvar s = \"// if a != b {\"\n", 3, true},
-		{"raw string with a comment opener", "package fx\n\nvar s = `/* if a != b {\n*/`\n", 3, true},
+		{"slashes inside a string", "package fx\n\nvar s = \"// if a != b {\"\n", 3, false},
+		{"raw string with a comment opener", "package fx\n\nvar s = `/* if a != b {\n*/`\n", 3, false},
 		{"opener in a comment", "package fx\n\n/* /* if a != b {\n*/\nvar x = 1\n", 3, false},
 	} {
 		p, err := goAdapter{}.parse(context.Background(), nil, "x_test.go", []byte(c.src))
@@ -78,6 +78,60 @@ func TestGoCodeMasksComments(t *testing.T) {
 		}
 		if n := strings.Count(c.src, "\n"); len(p.Code) != n+1 {
 			t.Errorf("%s: %d code lines for %d line feeds", c.name, len(p.Code), n)
+		}
+	}
+}
+
+// A string literal is not code either: assertion-shaped text inside one,
+// interpreted or raw, is blanked, while code beside a string on the same
+// line still counts.
+// Mutation: make goStringRanges return nil (or drop it from the mask call
+// in goAdapter.parse) and this fails by assertion.
+func TestGoCodeMasksStrings(t *testing.T) {
+	assert := patterns["go"].assert
+	for _, c := range []struct {
+		name  string
+		src   string
+		line  int // 1-based line to look at
+		match bool
+	}{
+		{"interpreted string", "package fx\n\nvar c = T{src: \"if a != b {\"}\n", 3, false},
+		{"raw string, second row", "package fx\n\nvar s = `first\nrequire.Equal(t, a, b)\nlast`\n", 4, false},
+		{"code beside a string holding slashes", "package fx\n\nfunc h() {\n\tx := \"//\"; if a != b {\n\t}\n}\n", 4, true},
+		{"t.Fatal inside a string", "package fx\n\nvar s = \"t.Fatal(x)\"\n", 3, false},
+	} {
+		p, err := goAdapter{}.parse(context.Background(), nil, "x_test.go", []byte(c.src))
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if c.line > len(p.Code) {
+			t.Fatalf("%s: %d code lines, want line %d", c.name, len(p.Code), c.line)
+		}
+		if got := assert.MatchString(p.Code[c.line-1]); got != c.match {
+			t.Errorf("%s: line %d %q matches=%v, want %v", c.name, c.line, p.Code[c.line-1], got, c.match)
+		}
+		if n := strings.Count(c.src, "\n"); len(p.Code) != n+1 {
+			t.Errorf("%s: %d code lines for %d line feeds", c.name, len(p.Code), n)
+		}
+	}
+}
+
+// The quotes of a masked string literal stay, so the line still reads as code.
+// Mutation: mask the whole range in srcmap.go mask (drop the lo+1, hi-1 step)
+// and the quotes turn to spaces: this fails by assertion.
+func TestMaskedGoStringKeepsItsQuotes(t *testing.T) {
+	src := "package fx\n\nvar a = \"t.Fatal(x)\"\nvar b = `raw\nrow`\nvar c = \"\"\n"
+	p, err := goAdapter{}.parse(context.Background(), nil, "x_test.go", []byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"package fx", "", "var a = \"          \"", "var b = `   ", "   `", "var c = \"\"", ""}
+	if len(p.Code) != len(want) {
+		t.Fatalf("code = %q, want %q", p.Code, want)
+	}
+	for i := range want {
+		if p.Code[i] != want[i] {
+			t.Errorf("row %d = %q, want %q", i+1, p.Code[i], want[i])
 		}
 	}
 }
@@ -116,6 +170,34 @@ func TestInlineCommentBesideAssertionStillCounts(t *testing.T) {
 	}
 	if r := run(headInline); r.Verdict != "UNSUPPORTED" {
 		t.Errorf("code after an inline comment: verdict %s %+v", r.Verdict, r.Findings)
+	}
+}
+
+// Assertion-shaped text inside a string literal in a testify-style suite
+// method is not an assertion outside every test: a changed interpreted
+// string, then a raw string spanning three rows quoting require.Equal,
+// both leave the run to end RED, while real code on that line still ends
+// it UNSUPPORTED.
+// Mutation: make goStringRanges return nil (or drop it from the mask call
+// in goAdapter.parse) and this fails by assertion (UNSUPPORTED instead of RED).
+func TestStringLiteralOutsideATestIsNotAnAssertion(t *testing.T) {
+	base := "package fx\n\nimport \"testing\"\n\ntype suiteFx struct{}\n\nfunc (s *suiteFx) TestOld(t *testing.T) {\n\t_ = \"if x != y {\"\n}\n"
+	headInterpreted := strings.Replace(base, "_ = \"if x != y {\"", "_ = \"if a != b {\"", 1)
+	headRaw := strings.Replace(base, "\t_ = \"if x != y {\"\n", "\t_ = `first\nrequire.Equal(t, a, b)\nlast`\n", 1)
+	headCode := strings.Replace(base, "\t_ = \"if x != y {\"\n", "\tif x != 2 { t.Fatal(\"x\") }\n", 1)
+	run := func(head string) *report {
+		f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": goAbsBuggy, "old_test.go": base},
+			map[string]string{"m.go": absFix, "old_test.go": head, "new_test.go": goTestAbs})
+		return f.run("--no-history")
+	}
+	if r := run(headInterpreted); r.Verdict != "RED" || hasFinding(r, "unidentified_test", "") {
+		t.Errorf("interpreted string: verdict %s %+v", r.Verdict, r.Findings)
+	}
+	if r := run(headRaw); r.Verdict != "RED" || hasFinding(r, "unidentified_test", "") {
+		t.Errorf("raw string: verdict %s %+v", r.Verdict, r.Findings)
+	}
+	if r := run(headCode); r.Verdict != "UNSUPPORTED" {
+		t.Errorf("real code: verdict %s %+v", r.Verdict, r.Findings)
 	}
 }
 
