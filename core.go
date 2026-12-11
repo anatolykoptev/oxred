@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -349,22 +350,59 @@ func (r *runner) cmd(s string) {
 
 func resolveRefs(ctx context.Context, o *options) (base, head string, err error) {
 	if o.pr > 0 {
-		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefOid,headRefOid,url,title")
+		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefName,baseRefOid,headRefOid,url,title")
 		cmd.Dir = o.repo
 		cmd.Env = cleanEnv()
 		b, e := cmd.Output()
 		if e != nil {
 			return "", "", &envError{msg: fmt.Sprintf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e), brief: "gh pr view failed"}
 		}
-		var v struct{ BaseRefOid, HeadRefOid, URL, Title string }
+		var v struct{ BaseRefName, BaseRefOid, HeadRefOid, URL, Title string }
 		if e := json.Unmarshal(b, &v); e != nil {
 			return "", "", e
 		}
 		o.prRepo = prRepoFromURL(v.URL)
 		o.prTitle = v.Title
-		return v.BaseRefOid, v.HeadRefOid, nil
+		tip, e := baseTip(ctx, o, v.BaseRefName, v.BaseRefOid)
+		if e != nil {
+			return "", "", e
+		}
+		return tip, v.HeadRefOid, nil
 	}
 	return o.base, o.head, nil
+}
+
+// baseTip is the commit a --pr run takes as its base: the current tip of the
+// PR's base branch. gh's baseRefOid is the base commit GitHub last recorded for
+// the PR and lags a base branch that has moved since; the policy stage reads
+// .oxred/policy.toml at the base, so a stale base applies a stale policy. The
+// tip is read from the repository gh resolved the PR against (o.prRepo).
+func baseTip(ctx context.Context, o *options, branch, recordedOid string) (string, error) {
+	if o.prRepo == "" || branch == "" {
+		return "", &envError{msg: fmt.Sprintf("gh pr view %d named no base branch or repository to read the base tip from (pass --base and --head)", o.pr), brief: "gh pr view incomplete"}
+	}
+	// Each segment is escaped: a branch name may hold '#' or '?', which gh api
+	// would otherwise send as a URL fragment or query.
+	segs := strings.Split(branch, "/")
+	for i, s := range segs {
+		segs[i] = url.PathEscape(s)
+	}
+	cmd := exec.CommandContext(ctx, "gh", "api", "repos/"+o.prRepo+"/git/ref/heads/"+strings.Join(segs, "/"))
+	cmd.Dir = o.repo
+	cmd.Env = cleanEnv()
+	b, err := cmd.Output()
+	if err != nil {
+		return "", &envError{msg: fmt.Sprintf("gh api: cannot read the tip of %s in %s: %v (the PR's recorded base %s may be stale; pass --base and --head to choose one)", branch, o.prRepo, err, recordedOid), brief: "gh api base tip failed"}
+	}
+	var v struct {
+		Ref    string
+		Object struct{ SHA string }
+	}
+	// The answer must be for this very branch, never a prefix match or a sibling.
+	if err := json.Unmarshal(b, &v); err != nil || v.Object.SHA == "" || v.Ref != "refs/heads/"+branch {
+		return "", &envError{msg: fmt.Sprintf("gh api: no commit in the answer for the base branch tip of %s in %s", branch, o.prRepo), brief: "gh api base tip unreadable"}
+	}
+	return v.Object.SHA, nil
 }
 
 // prRepoFromURL is the owner/name of a pull request URL
