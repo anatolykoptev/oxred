@@ -98,6 +98,26 @@ jobs:
             exit 1
           fi
           echo "RED case: verdict RED and the job passed (RED is not in fail-on)"
+      - name: Run the action with a glob json-path
+        # json-path is an artifact path, and upload-artifact would read glob
+        # characters as a pattern: the action must refuse one before oxred runs.
+        id: glob_json_path
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ env.OXRED_VERSION }}
+          args: --no-history
+          json-path: oxred-glob-*.json
+      - name: Assert the glob json-path refusal
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.glob_json_path.outcome }}" != "failure" ]; then
+            echo "the action accepted a glob json-path"
+            exit 1
+          fi
+          echo "glob json-path: refused before oxred ran"
       - name: Write the NOT_RED fixture head
         run: |
           set -euo pipefail
