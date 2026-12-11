@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
@@ -127,7 +128,7 @@ func stateRecs(t *testing.T, h string) []histRecord {
 	recs, _, _ := readHistory(h)
 	var out []histRecord
 	for _, r := range recs {
-		if isStateSource(r.Source) {
+		if recordKind(r) == recState {
 			out = append(out, r)
 		}
 	}
@@ -198,7 +199,7 @@ func TestRecheckRealReplayLandsInTheSamePRTimeline(t *testing.T) {
 	recs, _, _ := readHistory(h)
 	var runs []histRecord
 	for _, r := range recs {
-		if !isStateSource(r.Source) {
+		if recordKind(r) == recRun {
 			runs = append(runs, r)
 		}
 	}
@@ -341,11 +342,7 @@ func TestRecheckMaxIsRespected(t *testing.T) {
 		gh.prs[fmt.Sprintf("acme/widget#%d", pr)] = ghJSON("OPEN", "new", "", "")
 	}
 	h := recheckHistory(t, recs...)
-	// a replay that writes nothing now yields a USAGE attempt row, which
-	// leaves the PR flagged (non-conclusive), so the default call below can
-	// still re-run all three
-	usage := exitCodes["USAGE"]
-	rr := &fakeRerun{code: &usage}
+	rr := &fakeRerun{}
 	_, _, res := recheck(t, gh, rr, h, "--max", "2")
 	if len(rr.args) != 2 {
 		t.Fatalf("re-runs = %d, want 2", len(rr.args))
@@ -353,7 +350,7 @@ func TestRecheckMaxIsRespected(t *testing.T) {
 	if third := res.Items[2]; third.Done || !strings.Contains(third.Reason, "deferred") {
 		t.Errorf("third item = %+v", third)
 	}
-	rr2 := &fakeRerun{code: &usage}
+	rr2 := &fakeRerun{}
 	recheck(t, gh, rr2, h) // the default is 3
 	if len(rr2.args) != 3 {
 		t.Errorf("default --max ran %d re-runs, want 3", len(rr2.args))
@@ -475,10 +472,7 @@ func TestRecheckDeferredHeadReadsPending(t *testing.T) {
 		"acme/widget#1": ghJSON("OPEN", "new", "", ""),
 		"acme/widget#2": ghJSON("MERGED", "new", "2026-12-04T09:00:00Z", "2026-12-04T09:00:00Z"),
 	}}
-	// the USAGE replay leaves its new head unjudged (a non-conclusive attempt
-	// row), so both PRs still read as pending a re-run
-	usage := exitCodes["USAGE"]
-	recheck(t, gh, &fakeRerun{code: &usage}, h, "--max", "1")
+	recheck(t, gh, &fakeRerun{}, h, "--max", "1")
 	recs, _, _ := readHistory(h)
 	if s := computeStats(recs, time.Time{}, "", ""); s.Outcomes.Pending != 2 || s.Outcomes.Merged != 0 || s.Outcomes.Open != 0 {
 		t.Errorf("outcomes = %+v, want both PRs pending a re-run", s.Outcomes)
@@ -487,6 +481,7 @@ func TestRecheckDeferredHeadReadsPending(t *testing.T) {
 
 // Each PR gets its own lookup deadline, a failed lookup is counted and does
 // not stop the PRs after it.
+
 func TestRecheckPerPRDeadlineAndLookupFailureCount(t *testing.T) {
 	h := recheckHistory(t, flaggedWithArgs("acme/widget", 1, "old"), flaggedWithArgs("acme/widget", 2, "old"), flaggedWithArgs("acme/widget", 3, "old"))
 	gh := &fakeGH{prs: map[string]string{
@@ -561,7 +556,7 @@ func TestRecheckTitleIsCurrentNotStored(t *testing.T) {
 	}
 }
 
-// A replay that ends before recordRun writes no record of its own, so its
+// A replay that ends before recordRun writes no run of its own, so its
 // attempt time must be recorded by recheck itself; otherwise the PR takes
 // the only --max slot on every call. Both PRs were observed on their new
 // heads at the same earlier time, so neither observation is rewritten by
@@ -590,14 +585,14 @@ func TestRecheckFailedReplayDoesNotMonopolizeMax(t *testing.T) {
 			t.Fatalf("recheck code %d: %s", code, errb.String())
 		}
 	}
-	recheckRuns := func(hist string, pr int) []histRecord {
-		recs, _, err := readHistory(hist)
+	attempts := func(pr int) []histRecord {
+		recs, _, err := readHistory(h)
 		if err != nil {
 			t.Fatal(err)
 		}
 		var rows []histRecord
 		for _, r := range recs {
-			if !isStateSource(r.Source) && r.PR == pr && canonRepo(r.Repo, "") == canonRepo("acme/widget", "") && r.Trigger == triggerRecheck {
+			if recordKind(r) == recAttempt && r.PR == pr {
 				rows = append(rows, r)
 			}
 		}
@@ -607,29 +602,88 @@ func TestRecheckFailedReplayDoesNotMonopolizeMax(t *testing.T) {
 	if len(rr.metas) != 1 || rr.metas[0].pr != 1 {
 		t.Fatalf("first call metas = %+v, want PR 1 (oldest first, ties by repo then PR)", rr.metas)
 	}
-	if rows := recheckRuns(h, 1); len(rows) != 1 || rows[0].Trigger != triggerRecheck || rows[0].Verdict != "USAGE" || rows[0].Head != "new1" || rows[0].PrevHead != "old1" {
-		t.Errorf("PR 1 attempt rows after the first call = %+v, want one USAGE recheck run on new1 from old1", rows)
+	if rows := attempts(1); len(rows) != 1 || rows[0].Trigger != triggerRecheck || rows[0].Verdict != "" || rows[0].Head != "new1" || rows[0].PrevHead != "old1" {
+		t.Errorf("PR 1 attempt rows after the first call = %+v, want one attempt record on new1 from old1", rows)
 	}
 	call()
 	if len(rr.metas) != 2 || rr.metas[1].pr != 2 {
 		t.Fatalf("second call metas = %+v, want PR 2 (PR 1 must not monopolize --max)", rr.metas)
 	}
-	if rows := recheckRuns(h, 1); len(rows) != 1 {
-		t.Errorf("PR 1 recheck run rows = %d, want 1", len(rows))
+	if rows := attempts(1); len(rows) != 1 {
+		t.Errorf("PR 1 attempt rows = %d, want 1", len(rows))
 	}
+}
 
-	// A replay that writes its own recheck run row gets no second row.
-	h2 := recheckHistory(t, flaggedWithArgs("acme/widget", 1, "old1"))
-	gh2 := &fakeGH{prs: map[string]string{"acme/widget#1": ghJSON("OPEN", "new1", "", "")}}
-	writer := &fakeRerun{code: &usage, hist: h2}
+// Every dispatch appends one typed attempt record before the replay: it
+// moves the PR's attempt time even when the replay writes no run (USAGE),
+// but it is not itself a run, so stats must not count it.
+func TestRecheckDispatchWritesTypedAttemptNotRun(t *testing.T) {
+	h := recheckHistory(t,
+		flaggedWithArgs("acme/widget", 1, "old1"),
+		flaggedWithArgs("acme/widget", 2, "old2"),
+	)
+	gh := &fakeGH{prs: map[string]string{
+		"acme/widget#1": ghJSON("OPEN", "new1", "", ""),
+		"acme/widget#2": ghJSON("OPEN", "new2", "", ""),
+	}}
+	usage := exitCodes["USAGE"]
+	rr := &fakeRerun{code: &usage}
+	before, _, _ := readHistory(h)
+	runsBefore := computeStats(before, time.Time{}, "", "").Runs
 	var out, errb bytes.Buffer
-	if code := recheckRun([]string{"--history", h2, "--json", "--max", "1"}, &out, &errb, recheckEnvOf(gh2, writer)); code != 0 {
-		t.Fatalf("self-writing replay call: code %d: %s", code, errb.String())
+	if code := recheckRun([]string{"--history", h, "--json", "--max", "1"}, &out, &errb, recheckEnvOf(gh, rr)); code != 0 {
+		t.Fatalf("recheck code %d: %s", code, errb.String())
 	}
-	if len(writer.metas) != 1 {
-		t.Fatalf("self-writing replay metas = %+v, want one re-run", writer.metas)
+	if len(rr.metas) != 1 || rr.metas[0].pr != 1 {
+		t.Fatalf("metas = %+v, want one dispatch for PR 1", rr.metas)
 	}
-	if rows := recheckRuns(h2, 1); len(rows) != 1 || rows[0].Verdict != "USAGE" {
-		t.Errorf("rows after a self-writing replay = %+v, want only its own one USAGE row", rows)
+	recs, _, err := readHistory(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attempts []histRecord
+	for _, r := range recs {
+		if r.Source == "attempt" && r.PR == 1 {
+			attempts = append(attempts, r)
+		}
+	}
+	if len(attempts) != 1 {
+		t.Errorf("attempt rows for PR 1 = %+v, want exactly one row with Source == attempt", attempts)
+	} else if a := attempts[0]; a.Source != "attempt" || a.Trigger != triggerRecheck || a.Head != "new1" || a.PrevHead != "old1" || len(a.Args) != 0 || a.Verdict != "" {
+		t.Errorf("attempt row = %+v, want Source=attempt trigger=recheck head=new1 prev_head=old1 no Args no Verdict", a)
+	}
+	if got := computeStats(recs, time.Time{}, "", "").Runs; got != runsBefore {
+		t.Errorf("stats Runs after a USAGE replay = %d, want unchanged %d (an attempt is not a run)", got, runsBefore)
+	}
+}
+
+// When the history cannot be written for the attempt record, recheck says
+// so on stderr through its history-not-written warning instead of dropping
+// the attempt silently. The file goes unwritable after the observation
+// append (the second now() call is the attempt record's timestamp), so the
+// warning can only come from reporting the attempt append's error.
+func TestRecheckUnwritableHistoryWarnsOnAttempt(t *testing.T) {
+	h := recheckHistory(t, flaggedWithArgs("acme/widget", 1, "old1"))
+	defer func() { _ = os.Chmod(h, 0o600) }()
+	gh := &fakeGH{prs: map[string]string{"acme/widget#1": ghJSON("OPEN", "new1", "", "")}}
+	usage := exitCodes["USAGE"]
+	rr := &fakeRerun{code: &usage}
+	env := recheckEnvOf(gh, rr)
+	nows := 0
+	env.now = func() time.Time {
+		nows++
+		if nows == 2 {
+			if err := os.Chmod(h, 0o000); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return recheckNow
+	}
+	var out, errb bytes.Buffer
+	if code := recheckRun([]string{"--history", h, "--json", "--max", "1"}, &out, &errb, env); code != 0 {
+		t.Fatalf("recheck code %d: %s", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "history not written") {
+		t.Errorf("stderr = %q, want it to contain %q", errb.String(), "history not written")
 	}
 }

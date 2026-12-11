@@ -210,7 +210,9 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 			it.Reason = fmt.Sprintf("head moved; deferred, --max %d re-runs reached", *max)
 		case it.Action == "rerun" && !*dry:
 			reruns++
-			doRerun(env, path, g, last, &it)
+			if err := doRerun(env, path, g, last, &it); err != nil {
+				fmt.Fprintf(stderr, "oxred recheck: warning: history not written: %v\n", err)
+			}
 		case it.Action == "rerun":
 			reruns++
 		}
@@ -236,7 +238,7 @@ func recheckRun(args []string, stdout, stderr io.Writer, env recheckEnv) int {
 // or a lookup), zero when it never touched it.
 func lastRecheckAttempt(g *prGroup) time.Time {
 	var t time.Time
-	for _, rs := range [][]timedRec{g.runs, g.states} {
+	for _, rs := range [][]timedRec{g.runs, g.states, g.attempts} {
 		for _, r := range rs {
 			if r.Trigger == triggerRecheck && r.at.After(t) {
 				t = r.at
@@ -331,7 +333,7 @@ func appendStateIfChanged(path string, h histRecord) (bool, error) {
 		}
 		for i := len(existing) - 1; i >= 0; i-- {
 			e := existing[i]
-			if !isStateSource(e.Source) || e.PR != h.PR || canonRepo(e.Repo, "") != canonRepo(h.Repo, "") {
+			if recordKind(e) != recState || e.PR != h.PR || canonRepo(e.Repo, "") != canonRepo(h.Repo, "") {
 				continue
 			}
 			if e.Head == h.Head && e.PRState == h.PRState && e.Source == h.Source && e.PRClosedAt == h.PRClosedAt {
@@ -350,13 +352,13 @@ func appendStateIfChanged(path string, h histRecord) (bool, error) {
 
 // doRerun runs oxred again over the stored argv, under the identity recheck
 // planned, and fills the item with the result; the run appends its own record.
-// A replay that ends before recordRun (an early USAGE verdict, say) appends
-// nothing, so its attempt time would never move and the PR would take the
-// --max slot on every call: count this PR's recheck runs around the replay
-// and, when the count did not grow, append one run-shaped attempt record
-// (no Args, so it is never replayed itself). A history read or write error
-// here is not fatal and is ignored (doRerun has no stderr of its own).
-func doRerun(env recheckEnv, histPath string, g *prGroup, last timedRec, it *recheckItem) {
+// Before dispatching it appends one attempt record (Source "attempt", no Args
+// and no Verdict, so it is never replayed and never counted as a run): a
+// replay that ends before recordRun (an early USAGE verdict, say) appends
+// nothing of its own, and without the attempt its time would never move and
+// the PR would take the --max slot on every call. The append error is
+// returned for the caller to warn about; the replay still runs.
+func doRerun(env recheckEnv, histPath string, g *prGroup, last timedRec, it *recheckItem) error {
 	args := rerunArgs(last.Args, last.Cwd, last.RepoDir, histPath, it.base, it.NewHead)
 	if it.title != "" {
 		// the re-run pins base and head, so the PR title travels as a flag;
@@ -365,17 +367,15 @@ func doRerun(env recheckEnv, histPath string, g *prGroup, last timedRec, it *rec
 		args = append(args, "--title="+it.title)
 	}
 	meta := runMeta{trigger: triggerRecheck, prevHead: last.Head, repo: g.key.repo, pr: g.key.pr}
-	countRecheckRuns := func() int {
-		recs, _, _ := readHistory(histPath)
-		n := 0
-		for _, r := range recs {
-			if !isStateSource(r.Source) && r.PR == g.key.pr && canonRepo(r.Repo, "") == canonRepo(g.key.repo, "") && r.Trigger == triggerRecheck {
-				n++
-			}
-		}
-		return n
+	head := it.NewHead
+	if head == "" {
+		head = last.Head
 	}
-	before := countRecheckRuns()
+	err := appendHistory(histPath, histRecord{
+		V: historyVersion, TS: env.now().UTC().Format(time.RFC3339Nano), Version: oxredVersion(), Source: sourceAttempt,
+		Repo: last.Repo, PR: last.PR, Head: head, PrevHead: last.Head,
+		RepoDir: last.RepoDir, Cwd: last.Cwd, Agent: last.Agent, Trigger: triggerRecheck,
+	})
 	code := env.rerun(args, meta)
 	it.Done, it.ExitCode = true, &code
 	for v, c := range exitCodes {
@@ -383,18 +383,7 @@ func doRerun(env recheckEnv, histPath string, g *prGroup, last timedRec, it *rec
 			it.Verdict = v
 		}
 	}
-	if countRecheckRuns() <= before {
-		head := it.NewHead
-		if head == "" {
-			head = last.Head
-		}
-		_ = appendHistory(histPath, histRecord{
-			V: historyVersion, TS: env.now().UTC().Format(time.RFC3339Nano), Version: oxredVersion(),
-			Repo: last.Repo, PR: last.PR, Head: head, PrevHead: last.Head,
-			Verdict: it.Verdict, ExitCode: code,
-			RepoDir: last.RepoDir, Cwd: last.Cwd, Agent: last.Agent, Trigger: triggerRecheck,
-		})
-	}
+	return err
 }
 
 func writeRecheck(w io.Writer, o recheckOut) {

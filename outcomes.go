@@ -80,15 +80,37 @@ type prKey struct {
 	pr   int
 }
 
-// prGroup is one PR's runs and its state records (what recheck observed on
-// GitHub: Source observation or outcome), each in time order.
+// prGroup is one PR's runs, its state records (what recheck observed on
+// GitHub: Source observation or outcome) and its attempt records (one per
+// recheck dispatch), each in time order.
 type prGroup struct {
-	key    prKey
-	runs   []timedRec
-	states []timedRec
+	key      prKey
+	runs     []timedRec
+	states   []timedRec
+	attempts []timedRec
 }
 
-func isStateSource(src string) bool { return src == sourceOutcome || src == sourceObserved }
+// recKind classifies a history record: a run oxred judged, a state recheck
+// observed, or an attempt recheck dispatched (typed, never replayed, no
+// verdict). Every reader asks recordKind instead of testing Source directly.
+type recKind int
+
+const (
+	recRun recKind = iota
+	recState
+	recAttempt
+)
+
+func recordKind(h histRecord) recKind {
+	switch h.Source {
+	case sourceAttempt:
+		return recAttempt
+	case sourceOutcome, sourceObserved:
+		return recState
+	default:
+		return recRun
+	}
+}
 
 // conclusive: a run that judged the change. A tool failure (ERROR) says
 // nothing about the PR, so it never moves a PR between outcome rows and never
@@ -167,15 +189,19 @@ func groupPRs(recs []timedRec) map[prKey]*prGroup {
 			g = &prGroup{key: k}
 			groups[k] = g
 		}
-		if isStateSource(r.Source) {
+		switch recordKind(r.histRecord) {
+		case recState:
 			g.states = append(g.states, r)
-		} else {
+		case recAttempt:
+			g.attempts = append(g.attempts, r)
+		default:
 			g.runs = append(g.runs, r)
 		}
 	}
 	for _, g := range groups {
 		sort.SliceStable(g.runs, func(i, j int) bool { return g.runs[i].at.Before(g.runs[j].at) })
 		sort.SliceStable(g.states, func(i, j int) bool { return g.states[i].at.Before(g.states[j].at) })
+		sort.SliceStable(g.attempts, func(i, j int) bool { return g.attempts[i].at.Before(g.attempts[j].at) })
 	}
 	return groups
 }
