@@ -287,6 +287,7 @@ var deniedMach = []string{
 func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	run := canonPath(iso.run)
 	out := filepath.Join(run, "out")
+	iso.reads = reads
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
 	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))\n(deny file-write*%s)\n",
@@ -315,6 +316,18 @@ func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	iso.profile = filepath.Join(out, "sandbox.sb")
 	_, err := iso.profileNow()
 	return err
+}
+
+// allowRead adds a toolchain root resolved after the profile was built (the
+// TypeScript fallback, installed on first need) to what test runs may read.
+func (iso *isolation) allowRead(p string) error {
+	if iso.profile == "" || p == "" {
+		return nil
+	}
+	iso.mu.Lock()
+	defer iso.mu.Unlock()
+	iso.reads = append(append(iso.reads, p), symlinkChain(p)...)
+	return iso.writeProfile(iso.reads, iso.loopback)
 }
 
 // profileNow writes the profile for the next command: the base plus a deny
