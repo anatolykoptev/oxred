@@ -294,13 +294,18 @@ func TestFinalReportEndsACollidingReportAsError(t *testing.T) {
 		Tool:     "oxred",
 		Verdict:  "RED",
 		ExitCode: exitCodes["RED"],
+		Reason:   "all 1 diff-derived test(s) fail on the reverted production code",
 		Runs: []runSummary{{
 			Variant:  "head",
 			UnitErrs: map[string]string{"ab.py": "broken", "a" + zwsp + "b.py": "broken"},
 		}},
+		// A second field keyed by input paths: the reduced report must drop it too.
+		Holdout: &holdoutReport{Dir: "h", Status: "pass", Tests: map[string][]tres{
+			"test_ab.py::t": nil, "test_a" + zwsp + "b.py::t": nil,
+		}},
 	}
 	b, err := finalReport(context.Background(), rep)
-	if err == nil || !strings.Contains(err.Error(), `"ab.py"`) {
+	if err == nil || !strings.Contains(err.Error(), "collided after sanitising") {
 		t.Fatalf("the collision was not reported: %v", err)
 	}
 	if b == nil {
@@ -316,7 +321,10 @@ func TestFinalReportEndsACollidingReportAsError(t *testing.T) {
 	if doc["verdict"] != "ERROR" || !strings.Contains(fmt.Sprint(doc["error"]), "collided after sanitising") {
 		t.Fatalf("the reduced report does not say ERROR and why: %s", b)
 	}
-	if strings.Contains(string(b), "unit_errors") {
+	if strings.Contains(string(b), "unit_errors") || strings.Contains(string(b), "holdout") {
 		t.Fatalf("the colliding detail is still in the report: %s", b)
+	}
+	if rep.Reason != "" || strings.Contains(string(b), "fail on the reverted") {
+		t.Fatalf("the reason of the superseded verdict survived: %s", b)
 	}
 }

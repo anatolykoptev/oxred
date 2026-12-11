@@ -391,20 +391,35 @@ func marshalReport(v any) ([]byte, error) {
 }
 
 // finalReport marshals the run report. When it cannot be written as built
-// (object keys collide after sanitising), the run ends as ERROR and the
-// reduced report, without the per-run detail that held the keys, is written
-// instead, so the printed verdict, the --json file, the history row and the
-// exit code agree. The error is returned beside the reduced report; the bytes
-// are nil only when even the reduced report cannot be written.
+// (object keys collide after sanitising), the run ends as ERROR and the report
+// is replaced, in place, by one made of the run's identity and the error only:
+// no field holding keys derived from the input (per-run unit errors, holdout
+// tests) survives, so the printed verdict, the --json file, the history row and
+// the exit code agree. The error is returned beside the reduced report; the
+// bytes are nil only when even that cannot be written.
 func finalReport(ctx context.Context, rep *report) ([]byte, error) {
 	b, err := marshalReport(rep)
 	if err == nil {
 		return b, nil
 	}
-	rep.Verdict, rep.ExitCode = "ERROR", exitCodes["ERROR"]
-	rep.ReasonClass, rep.brief = classifyError(ctx, err)
-	rep.Error = err.Error()
-	rep.Runs = nil
+	class, brief := classifyError(ctx, err)
+	*rep = report{
+		Tool:        rep.Tool,
+		Repo:        rep.Repo,
+		BaseRef:     rep.BaseRef,
+		Head:        rep.Head,
+		MergeBase:   rep.MergeBase,
+		Verdict:     "ERROR",
+		ExitCode:    exitCodes["ERROR"],
+		ReasonClass: class,
+		Error:       err.Error(),
+		DurationS:   rep.DurationS,
+		Sandbox:     rep.Sandbox,
+		Gates:       rep.Gates,
+		RunDir:      rep.RunDir,
+		stage:       rep.stage,
+		brief:       brief,
+	}
 	reduced, rerr := marshalReport(rep)
 	if rerr != nil {
 		return nil, rerr
