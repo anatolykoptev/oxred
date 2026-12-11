@@ -14,6 +14,7 @@ import (
 	"go/token"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -1238,15 +1239,19 @@ func TestBaseTestFuncsMatchesGoList(t *testing.T) {
 	}
 	funcOf := map[string]string{
 		"a_test.go":               "TestA",
+		"gc_test.go":              "TestGC",
+		"gccgo_test.go":           "TestGCCGo",
 		"i_test.go":               "TestI",
 		"o_test.go":               "TestO",
 		"ab_test.go":              "TestAB",
 		"x_" + other + "_test.go": "TestOtherOS",
 	}
 	base := map[string]string{
-		"go.mod":                      goMod,
+		"go.mod":                      strings.Replace(goMod, "module fx", "module example.invalid/oracle", 1),
 		"pkg/pkg.go":                  "package pkg\n",
 		"pkg/a_test.go":               mk("", "TestA"),
+		"pkg/gc_test.go":              mk("gc", "TestGC"),
+		"pkg/gccgo_test.go":           mk("gccgo", "TestGCCGo"),
 		"pkg/i_test.go":               mk("integration", "TestI"),
 		"pkg/o_test.go":               mk("other && integration", "TestO"),
 		"pkg/ab_test.go":              mk("a && b", "TestAB"),
@@ -1276,10 +1281,12 @@ func TestBaseTestFuncsMatchesGoList(t *testing.T) {
 		{"quoted a b", "'a b'", ""},
 		{"quoted elements", "'a' 'b'", ""},
 		{"GOFLAGS", "", "-tags=integration"},
+		{"GOFLAGS JSON", "", "-json"},
+		{"GOFLAGS compiler", "", "-compiler=gccgo"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := envFor(tc.goflags)
-			args := []string{"list"}
+			args := []string{"list", "-json=false"}
 			if tc.tags != "" {
 				args = append(args, "-tags", tc.tags)
 			}
@@ -1327,5 +1334,17 @@ func TestBaseTestFuncsMatchesGoList(t *testing.T) {
 				t.Errorf("--go-tags %q GOFLAGS %q: baseTestFuncs files = %v, go list selects %v", tc.tags, tc.goflags, gs, ws)
 			}
 		})
+	}
+}
+
+func TestBaseTestFuncsLeavesTestsUncreditedWhenGoListFails(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":        goMod,
+		"pkg/a_test.go": "package pkg\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+	}, nil)
+	r := baseTestRunner(f, "")
+	r.rc.iso.bins["go"] = filepath.Join(f.dir, "missing-go")
+	if got := r.baseTestFuncs(context.Background(), "pkg"); len(got) != 0 {
+		t.Errorf("baseTestFuncs = %v after go list failed, want no eligible tests", got)
 	}
 }

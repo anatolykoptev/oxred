@@ -932,21 +932,21 @@ func (r *runner) existingPassing(ctx context.Context, head runResult) map[string
 // files of a Go package dir that build under this run's build context
 // (GOOS/GOARCH/cgo and build tags, as `go list` reports them for the
 // run's flags and environment: see buildContext). A file that does not
-// build here, or does not parse, names nothing. When the context query
-// fails the unit gets no tag filter: every merge-base _test.go counts.
+// build here, or does not parse, names nothing. A failed context query
+// leaves the unit's tests ineligible for existing-test credit.
 func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool {
 	out := map[string]bool{}
-	var ctxt *build.Context
-	if c := r.buildContext(ctx, unit); c != nil {
-		text := *c // copy: the cached context is shared, OpenFile is per call
-		text.OpenFile = func(path string) (io.ReadCloser, error) {
-			b, ok := r.rc.bl.get(ctx, r.rc.mb, path)
-			if !ok {
-				return nil, os.ErrNotExist
-			}
-			return io.NopCloser(bytes.NewReader(b)), nil
+	c := r.buildContext(ctx, unit)
+	if c == nil {
+		return out
+	}
+	ctxt := *c // copy: the cached context is shared, OpenFile is per call
+	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
+		b, ok := r.rc.bl.get(ctx, r.rc.mb, path)
+		if !ok {
+			return nil, os.ErrNotExist
 		}
-		ctxt = &text
+		return io.NopCloser(bytes.NewReader(b)), nil
 	}
 	for _, f := range r.rc.bl.list(ctx, r.rc.mb, unit) {
 		if !strings.HasSuffix(f, "_test.go") || filepath.Dir(f) != unit {
@@ -956,11 +956,9 @@ func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool
 		if !ok {
 			continue
 		}
-		if ctxt != nil {
-			matched, err := ctxt.MatchFile(filepath.Dir(f), filepath.Base(f))
-			if err != nil || !matched {
-				continue
-			}
+		matched, err := ctxt.MatchFile(filepath.Dir(f), filepath.Base(f))
+		if err != nil || !matched {
+			continue
 		}
 		af, err := parser.ParseFile(token.NewFileSet(), f, src, parser.SkipObjectResolution)
 		if err != nil {
@@ -1136,7 +1134,7 @@ func lineMutVariant(m lineMutant) string {
 // root, cached on the runner. The result feeds build.Context.MatchFile
 // in baseTestFuncs, so the file selection is go's own rather than a
 // guess at how -tags splits --go-tags. A failed query (no go, a broken
-// module) caches nil: the caller then skips the tag filter.
+// module) caches nil and disables existing-test credit for that module.
 func (r *runner) buildContext(ctx context.Context, unit string) *build.Context {
 	rc := r.rc
 	if rc == nil || rc.opt == nil || rc.wt == "" || rc.iso == nil {
@@ -1144,6 +1142,7 @@ func (r *runner) buildContext(ctx context.Context, unit string) *build.Context {
 	}
 	root, _, err := goModule(rc.wt, unit)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "oxred: cannot determine Go build context for %q: %v\n", unit, err)
 		return nil
 	}
 	if r.buildCtxCache == nil {
@@ -1152,12 +1151,15 @@ func (r *runner) buildContext(ctx context.Context, unit string) *build.Context {
 	if c, ok := r.buildCtxCache[root]; ok {
 		return c
 	}
-	c := r.queryBuildContext(ctx, root, unit)
+	c, err := r.queryBuildContext(ctx, root, unit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "oxred: cannot determine Go build context for %q: %v\n", unit, err)
+	}
 	r.buildCtxCache[root] = c
 	return c
 }
 
-func (r *runner) queryBuildContext(ctx context.Context, root, unit string) *build.Context {
+func (r *runner) queryBuildContext(ctx context.Context, root, unit string) (*build.Context, error) {
 	pkgArg := "."
 	if rel, _ := filepath.Rel(root, filepath.Join(r.rc.wt, unit)); rel != "." {
 		pkgArg = "./" + filepath.ToSlash(rel)
@@ -1165,31 +1167,34 @@ func (r *runner) queryBuildContext(ctx context.Context, root, unit string) *buil
 	// The tag lists are printed %q, not joined on ",": a legacy-form tag
 	// can itself contain a comma ("other," from "other, integration"),
 	// and a comma join would resurrect it as the tag "other".
-	const format = "{{context.GOOS}}\n{{context.GOARCH}}\n{{context.CgoEnabled}}\n{{printf \"%q\" context.BuildTags}}\n{{printf \"%q\" context.ToolTags}}\n{{printf \"%q\" context.ReleaseTags}}"
+	const format = "{{context.GOOS}}\n{{context.GOARCH}}\n{{context.CgoEnabled}}\n{{context.Compiler}}\n{{printf \"%q\" context.BuildTags}}\n{{printf \"%q\" context.ToolTags}}\n{{printf \"%q\" context.ReleaseTags}}"
 	args := append([]string{"list", "-e"}, goBuildFlags(r.rc)...)
-	args = append(args, "-f", format, pkgArg)
+	args = append(args, "-json=false", "-f", format, pkgArg)
 	pr, err := r.rc.exec(ctx, root, "go", args...)
-	if err != nil || pr.Exit != 0 {
-		return nil
+	if err != nil {
+		return nil, err
+	}
+	if pr.Exit != 0 {
+		return nil, fmt.Errorf("go list exited with code %d: %s", pr.Exit, tail(string(pr.Stderr), 5))
 	}
 	lines := strings.Split(strings.TrimRight(string(pr.Stdout), "\n"), "\n")
-	if len(lines) != 6 {
-		return nil
+	if len(lines) != 7 || lines[3] == "" {
+		return nil, fmt.Errorf("unexpected go list build context output")
 	}
 	cgo, err := strconv.ParseBool(lines[2])
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("invalid go list cgo setting: %w", err)
 	}
-	buildTags, ok1 := parseQuotedList(lines[3])
-	toolTags, ok2 := parseQuotedList(lines[4])
-	releaseTags, ok3 := parseQuotedList(lines[5])
+	buildTags, ok1 := parseQuotedList(lines[4])
+	toolTags, ok2 := parseQuotedList(lines[5])
+	releaseTags, ok3 := parseQuotedList(lines[6])
 	if !ok1 || !ok2 || !ok3 {
-		return nil
+		return nil, fmt.Errorf("invalid go list build context tags")
 	}
 	ctxt := build.Default
-	ctxt.GOOS, ctxt.GOARCH, ctxt.CgoEnabled = lines[0], lines[1], cgo
+	ctxt.GOOS, ctxt.GOARCH, ctxt.CgoEnabled, ctxt.Compiler = lines[0], lines[1], cgo, lines[3]
 	ctxt.BuildTags, ctxt.ToolTags, ctxt.ReleaseTags = buildTags, toolTags, releaseTags
-	return &ctxt
+	return &ctxt, nil
 }
 
 // parseQuotedList parses a %q-printed []string ("[]", or quoted elements
