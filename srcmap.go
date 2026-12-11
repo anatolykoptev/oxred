@@ -69,5 +69,11 @@ func opensSlashComment(rest []byte) bool {
 	return bytes.HasPrefix(rest, []byte("//")) || bytes.HasPrefix(rest, []byte("/*"))
 }
 
+// opensGoMasked: a range that starts a comment or a Go string literal, an
+// interpreted string ("...") or a raw string (`...`).
+func opensGoMasked(rest []byte) bool {
+	return opensSlashComment(rest) || (len(rest) > 0 && (rest[0] == '"' || rest[0] == '`'))
+}
+
 // opensHashComment: a range that starts a # comment (Python).
 func opensHashComment(rest []byte) bool { return len(rest) > 0 && rest[0] == '#' }
