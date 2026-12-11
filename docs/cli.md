@@ -50,7 +50,7 @@ Resolving a pull request by hand:
 
 ```
 gh pr view N --json baseRefName,headRefOid         # HEAD = headRefOid; BASE = the tip of baseRefName:
-gh api repos/OWNER/NAME/git/ref/heads/<baseRefName>  # .object.sha
+gh api repos/OWNER/NAME/git/ref/heads/<baseRefName>  # .object.sha; percent-escape each path segment of the name
 git fetch origin <BASE> <headRefOid>                     # oxred also fetches a missing commit itself
 git merge-base <BASE> <headRefOid>                         # what oxred reverts to
 ```
