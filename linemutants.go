@@ -666,21 +666,21 @@ func (r *runner) lineMutantsNote(res string) {
 	r.rep.Tried = append(r.rep.Tried, tried{Variant: "line_mutants", Result: res})
 }
 
-// lineMutantDynamicNote: TypeScript/Python production files in the diff have
-// no ported line operators. A second entry names the count.
+// lineMutantDynamicNote: TypeScript/Python/Rust production files in the diff
+// have no ported line operators. A second entry names the count.
 func (r *runner) lineMutantDynamicNote() {
 	n := 0
 	for _, p := range r.prod {
 		if r.status[p] != 'A' && r.status[p] != 'M' {
 			continue
 		}
-		if l := codeLang(p); l == "ts" || l == "py" {
+		if l := codeLang(p); l == "ts" || l == "py" || l == "rust" {
 			n++
 		}
 	}
 	if n > 0 {
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "line_mutants_dynamic",
-			Result: fmt.Sprintf("not run for %d TypeScript/Python production files: no line operators exist for them", n)})
+			Result: fmt.Sprintf("not run for %d TypeScript/Python/Rust production files: no line operators exist for them", n)})
 	}
 }
 

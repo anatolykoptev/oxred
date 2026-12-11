@@ -2,14 +2,15 @@
 
 **Terms.** FAIL_TO_PASS is the behaviour gate on the change's own tests: pass at head and fail when the production change is reverted. PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
 
-**Scope.** For Go, PASS_TO_PASS covers every package with a changed test or production file. For Python and TypeScript, it covers the changed test files only: a pre-existing test in an untouched file is not run.
+**Scope.** For Go, PASS_TO_PASS covers every package with a changed test or production file. For Python and TypeScript, it covers the changed test files only: a pre-existing test in an untouched file is not run. For Rust, it covers the Cargo package of a changed Rust file; because Rust unit tests often sit in an inline `#[cfg(test)]` module, production `.rs` files are scanned for tests as well as files classified as tests by name.
 
 ## Which tests
 
 Tests come from the diff, never from the author: test functions added
 or changed between merge-base and head (Go: `go/ast` over `func TestX(t
 *testing.T)`; Python: `ast`; TypeScript: the repository's TypeScript compiler API over
-`it`/`test` inside `describe`), plus tests in the same scope that use a test
+`it`/`test` inside `describe`; Rust: a hand-rolled lexer over `#[test]`-style
+attributes, however stacked or commented), plus tests in the same scope that use a test
 helper the diff changed. A test moved unchanged to another file is not a
 target. A deleted test whose body survives (by identifier overlap) in a new
 test of the same unit is a rename; other deletions are `deleted_test`. The
@@ -20,7 +21,7 @@ expands (`it.each`, `%`-format) or an assertion the change edits outside every
 parsed test and helper (a `TestCase` class without a `Test` name, a suite
 method, a Fuzz or Example function). The edited-assertion check reads each line
 as code: the parse blanks every comment (Go from `go/parser`, TypeScript from
-the TypeScript scanner, Python from `tokenize`), so an assertion a comment
+the TypeScript scanner, Python from `tokenize`, Rust from its own lexer), so an assertion a comment
 quotes is not one, and code beside a comment is still code. Rows are git's
 (a line ends at a line feed only): every parser reports byte offsets into the
 exact file and one line table turns them into rows, so a lone carriage return
@@ -89,6 +90,13 @@ git in the clone (see [Safety and isolation](safety.md)).
    - TypeScript/Python: hunk level. Every hunk goes back except import-only hunks and
      pure additions that open a new declaration: top-level, or an indented
      method, getter or nested def.
+   - Rust: hunk level with test preservation. Production hunks go back to
+     merge-base, while hunks inside the head file's `#[cfg(test)]` modules or
+     marked test functions stay at head: inline Rust tests share the production
+     file, so a whole-file revert would remove the test under check together
+     with the production change. Rust has no declaration operators; its
+     single-unit mutants are the production hunks plus one named mutation per
+     added or changed production function.
    - A test that passes here calls only new code (a helper) while the call site
      that mattered is reverted: `NOT_RED`. A Go test that passes here and
      whose subject is a function of a file the change adds is not decided
@@ -96,7 +104,10 @@ git in the clone (see [Safety and isolation](safety.md)).
      zero results (rung 5) first.
 5. *single-unit mutants* (last resort): each changed declaration or hunk
    reverted alone; for a change that only adds Go functions, each new function
-   stubbed to zero results. RED if the test kills a mutant that builds;
+   stubbed to zero results. A Rust function the diff added or changed keeps
+   its head signature and has its body replaced by a divergence, so the test
+   can compile against the new API and still fail inside the mutated unit.
+   RED if the test kills a mutant that builds;
    `BUILD_ONLY` if no mutant builds. If only unit reverts build and the test
    passes on each, that is `INCONCLUSIVE` (the units are named; they may be
    off the test's path). Passing every stub of the change's own new functions
@@ -174,7 +185,7 @@ survivor is a question for the reviewer, not a defect.
 
 After the ladder, oxred reruns the diff-derived tests that passed at head, once more at head with coverage on, and maps the coverage data onto the added or modified lines of the changed production files (`--no-coverage` skips the step). The result is review-only: it never changes the verdict or the exit code, and one `uncovered_change` finding per contiguous range of uncovered lines fires only through an explicit `--fail-on uncovered_change`.
 
-Per language, and only when the tool is installed: Go runs `go test -covermode=set -coverpkg=<the import paths of the packages of the changed production files> -coverprofile=<a file in the run dir>`; Vitest runs with the v8 provider (`@vitest/coverage-v8` must be in the linked `node_modules`; `--coverage.include` names every changed TS/JS production file, because Vitest 4/5 report only loaded files without it); pytest runs with `--cov=.` (pytest-cov must import with the chosen interpreter). A language whose coverage tool is missing is "not measured": the JSON `coverage.reason` says so and the run never fails because of it.
+Per language, and only when the tool is installed: Go runs `go test -covermode=set -coverpkg=<the import paths of the packages of the changed production files> -coverprofile=<a file in the run dir>`; Vitest runs with the v8 provider (`@vitest/coverage-v8` must be in the linked `node_modules`; `--coverage.include` names every changed TS/JS production file, because Vitest 4/5 report only loaded files without it); pytest runs with `--cov=.` (pytest-cov must import with the chosen interpreter); Rust runs `cargo llvm-cov` (the `cargo-llvm-cov` subcommand must be on PATH). A language whose coverage tool is missing is "not measured": the JSON `coverage.reason` says so and the run never fails because of it.
 
 Line rules: a Go profile block `file:SL.SC,EL.EC` covers lines SL..EL, except that an end column of 1 means the block ends at the start of line EL, so the last covered line is EL-1; a line is executable when some block covers it and covered only when every block covering it ran (two blocks on one line, one never run, means the line is uncovered). Istanbul (Vitest) counts a statement on its first line only and a line is covered when every statement starting on it ran. coverage.py (pytest) reports executed and missing lines directly. A changed line that the coverage data does not list counts nowhere, and the reason names the file as "not in the coverage data".
 

@@ -176,6 +176,11 @@ func (r *runner) fileRevert(ctx context.Context) variant {
 		src, ok := r.rc.bl.get(ctx, r.rc.mb, p)
 		if ok {
 			v.files[p] = src
+			if codeLang(p) == "rust" && r.status[p] == 'M' {
+				if headSrc, headOK := r.rc.bl.get(ctx, r.rc.head, p); headOK {
+					v.files[p] = rustRevertKeepingTests(ctx, r.rc, p, src, headSrc)
+				}
+			}
 		} else {
 			v.files[p] = nil
 		}
@@ -243,6 +248,16 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 					if out, ap, err := goRevert(filepath.Join(r.rc.wt, p), nil, headSrc, goRevertSpec{stub: map[string]bool{d.key: true}}); err == nil && len(ap) > 0 {
 						stubs = append(stubs, mutant{id: "stub " + d.key, file: p, content: out, newFile: true})
 					}
+				}
+			}
+			continue
+		case st == 'A' && codeLang(p) == "rust":
+			// A function of a file the change adds gets the named stub it would
+			// get in a changed file: the file revert cannot build a test that
+			// imports it, so the stub decides.
+			for _, fn := range rustMutatedFns(nil, headSrc) {
+				if content := rustStubFunction(headSrc, fn); len(content) > 0 {
+					units = append(units, mutant{id: "stub " + fn.name, file: p, content: content})
 				}
 			}
 			continue
@@ -314,13 +329,112 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 				v.files[p] = revertHunks(headSrc, hs, pick)
 				v.applied = append(v.applied, fmt.Sprintf("%s: reverted %d of %d hunks (kept imports and new declarations)", p, n, len(hs)))
 			}
+		case "rust":
+			reverted := rustRevertKeepingTests(ctx, r.rc, p, baseSrc, headSrc)
+			v.files[p] = reverted
+			v.applied = append(v.applied, "file revert "+p)
+			// The named stubs need only the two blobs: a hunk-read failure
+			// costs the hunk mutants and marks the variant incomplete, it does
+			// not take the stubs with it.
+			for _, fn := range rustMutatedFns(baseSrc, headSrc) {
+				if content := rustStubFunction(headSrc, fn); len(content) > 0 {
+					units = append(units, mutant{id: "stub " + fn.name, file: p, content: content})
+				}
+			}
+			hs, err := diffHunks(ctx, r.rc.repo, r.rc.mb, r.rc.head, p)
+			if err != nil {
+				v.applied = append(v.applied, fmt.Sprintf("%s: hunk read failed: %v", p, err))
+				v.incomplete = true
+				continue
+			}
+			rows := rustTestRows(headSrc)
+			for i := range hs {
+				if rustHunkInTests(hs[i], rows) {
+					continue
+				}
+				units = append(units, mutant{id: fmt.Sprintf("hunk %s@%d", p, hs[i].NewStart), file: p,
+					content: revertHunks(headSrc, hs, func(j int) bool { return j == i })})
+			}
 		default:
 			v.files[p] = baseSrc
 			v.applied = append(v.applied, "file revert "+p)
 			units = append(units, mutant{id: "file " + p, file: p, content: baseSrc})
 		}
 	}
-	return v, units, stubs
+	return v, r.orderRustMutants(units), stubs
+}
+
+// orderRustMutants puts the Rust mutants most likely to decide a target
+// inside the --max-mutants cap: named stubs whose bare name appears in the
+// target body or test name (as a whole identifier or a snake_case component),
+// then the other named stubs of files whose inline tests are under check,
+// then hunk reverts. Named stubs compile far more often than partial reverts
+// of a Rust type refactor, so the hunks are the fallback rather than the
+// first spend of the cap. Rust diffs can add dozens of small hunks across a
+// workspace; the input order is the file order and would otherwise spend the
+// whole cap before reaching the crate under test.
+func (r *runner) orderRustMutants(muts []mutant) []mutant {
+	return r.orderRustMutantsFor(muts, r.targets)
+}
+
+func (r *runner) orderRustMutantsFor(muts []mutant, targets []*target) []mutant {
+	type scored struct {
+		m          mutant
+		group      int
+		score, idx int
+	}
+	targetTokens := make([]map[string]bool, len(targets))
+	fileScore := map[string]int{}
+	for i, tg := range targets {
+		tokens := map[string]bool{}
+		for _, tok := range identRe.FindAllString(tg.tr.body+"\n"+tg.name, -1) {
+			tokens[tok] = true
+			for _, part := range strings.Split(tok, "_") {
+				tokens[part] = true
+			}
+		}
+		targetTokens[i] = tokens
+		fileScore[tg.tr.file] += 5
+	}
+	var rs []scored
+	var pos []int
+	for i, m := range muts {
+		if !strings.HasSuffix(m.file, ".rs") {
+			continue
+		}
+		pos = append(pos, i)
+		s := scored{m: m, idx: i, score: fileScore[m.file]}
+		if strings.HasPrefix(m.id, "stub ") {
+			s.group = 1
+			name := strings.TrimPrefix(m.id, "stub ")
+			direct := false
+			for _, tokens := range targetTokens {
+				if tokens[name] {
+					s.score += 100
+					direct = true
+				}
+			}
+			if direct {
+				s.group = 0
+			}
+		} else {
+			s.group = 2
+		}
+		rs = append(rs, s)
+	}
+	sort.SliceStable(rs, func(i, j int) bool {
+		if rs[i].group != rs[j].group {
+			return rs[i].group < rs[j].group
+		}
+		if rs[i].score != rs[j].score {
+			return rs[i].score > rs[j].score
+		}
+		return rs[i].idx < rs[j].idx
+	})
+	for i, at := range pos {
+		muts[at] = rs[i].m
+	}
+	return muts
 }
 
 // failKind decides whether a failure on a revert is a real behaviour failure,
@@ -523,7 +637,7 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 			regress = append(regress, k)
 		}
 	}
-	r.findUnidentified(baseRes, headA)
+	r.findUnidentified(ctx, baseRes, headA)
 	// head run B: targets + holdout + regression candidates
 	onlyB := keysOf(r.targets)
 	for a, ks := range r.hoKeys {
@@ -909,7 +1023,11 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 	killed := map[string][]string{}
 	killedKeys := map[string][]string{} // target -> mutant.key() of its kills
 	survived := map[string]bool{}
-	for _, m := range muts {
+	triedN := 0
+	for len(muts) > 0 {
+		m := muts[0]
+		muts = muts[1:]
+		triedN++
 		files := map[string][]byte{}
 		for f, c := range base {
 			files[f] = c
@@ -943,6 +1061,25 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			}
 		}
 		r.rep.Mutants = append(r.rep.Mutants, mr)
+		allKilled := true
+		for _, tg := range ts {
+			if len(killed[tg.key]) == 0 {
+				allKilled = false
+				break
+			}
+		}
+		if tree == "" {
+			if allKilled {
+				break
+			}
+			var open []*target
+			for _, tg := range ts {
+				if len(killed[tg.key]) == 0 {
+					open = append(open, tg)
+				}
+			}
+			muts = r.orderRustMutantsFor(muts, open)
+		}
 	}
 	for _, tg := range ts {
 		switch {
@@ -961,7 +1098,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			tg.tr.Reason = "no revert of the change builds with this test: it proves only that new code exists"
 		}
 	}
-	r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("%d single-unit reverts", len(muts))})
+	r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("%d single-unit reverts", triedN)})
 	return killedKeys, nil
 }
 
@@ -1134,7 +1271,7 @@ func baseTestName(n string) string {
 // Example functions, it.each and computed vitest names). Each is a finding,
 // and the verdict becomes UNSUPPORTED: oxred cannot vouch for tests it
 // cannot address.
-func (r *runner) findUnidentified(baseRes, headA runResult) {
+func (r *runner) findUnidentified(ctx context.Context, baseRes, headA runResult) {
 	if r.rc.opt.noP2P {
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "unidentified_tests", Result: "off: --no-p2p skips the merge-base run it compares against"})
 		return
@@ -1146,7 +1283,7 @@ func (r *runner) findUnidentified(baseRes, headA runResult) {
 		}
 		for _, a := range r.ads {
 			if a.owns(c.Path) {
-				changedUnits[a.unit(c.Path)] = true
+				changedUnits[adapterUnit(ctx, r.rc, a, c.Path)] = true
 			}
 		}
 	}
