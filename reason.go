@@ -163,8 +163,8 @@ const (
 )
 
 // briefLock is the stored text of a run that could not take the host lock.
-// The wait is named; the lock path and the run holding a slot are not.
-const briefLock reasonText = "host lock unavailable: gave up waiting for an oxred run slot after OXRED_LOCK_WAIT"
+// The wait and the lock file are named; the lock path and the run holding a slot are not.
+const briefLock reasonText = "host lock unavailable: no oxred run slot was taken (OXRED_LOCK_WAIT elapsed or the lock file failed)"
 
 // envError marks an error that comes from the caller's environment (an
 // unreachable PR or commit, a --link source that is not there): the run ends
