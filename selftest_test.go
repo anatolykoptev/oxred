@@ -292,6 +292,11 @@ func TestMutantPassStopsWhenEveryTargetKilled(t *testing.T) {
 	if len(r.Mutants) != 1 {
 		t.Fatalf("%d mutant runs, want 1: %+v", len(r.Mutants), r.Mutants)
 	}
+	for _, tr := range r.Tried {
+		if tr.Variant == "mutants" && tr.Result != "1 single-unit reverts" {
+			t.Fatalf("mutants tried = %q, want 1 single-unit reverts", tr.Result)
+		}
+	}
 }
 
 // Mixed diff: a changed function plus a new file. The fine rung reverts the

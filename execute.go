@@ -1008,9 +1008,11 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 	killed := map[string][]string{}
 	killedKeys := map[string][]string{} // target -> mutant.key() of its kills
 	survived := map[string]bool{}
+	triedN := 0
 	for len(muts) > 0 {
 		m := muts[0]
 		muts = muts[1:]
+		triedN++
 		files := map[string][]byte{}
 		for f, c := range base {
 			files[f] = c
@@ -1081,7 +1083,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			tg.tr.Reason = "no revert of the change builds with this test: it proves only that new code exists"
 		}
 	}
-	r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("%d single-unit reverts", len(muts))})
+	r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("%d single-unit reverts", triedN)})
 	return killedKeys, nil
 }
 
