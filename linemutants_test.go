@@ -1087,11 +1087,26 @@ func TestBaseTestFuncsHonoursGoTags(t *testing.T) {
 		{"", "TestDefault", "TestTagged"},
 		{"integration", "TestTagged", "TestDefault"},
 		{"other,integration", "TestTagged", "TestDefault"},
+		// legacy space form: go keeps the comma in "other," so only integration is set
+		{"other, integration", "TestTagged", "TestDefault"},
 	} {
 		r := &runner{rc: &runCtx{opt: &options{goTags: tc.tags}, bl: &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}}, mb: f.base}}
 		got := r.baseTestFuncs(context.Background(), "pkg")
 		if !got[tc.present] || got[tc.not] {
 			t.Errorf("--go-tags %q: baseTestFuncs = %v, want %s present and %s absent", tc.tags, got, tc.present, tc.not)
+		}
+	}
+}
+
+func TestSplitGoTagsFollowsGoTagsFlag(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                   "",
+		"a,b":                "a|b",
+		"a b":                "a|b",
+		"other, integration": "other,|integration",
+	} {
+		if got := strings.Join(splitGoTags(in), "|"); got != want {
+			t.Errorf("splitGoTags(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

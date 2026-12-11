@@ -929,8 +929,9 @@ func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool
 	out := map[string]bool{}
 	ctxt := build.Default
 	if r.rc.opt != nil {
-		// go test -tags takes a comma-separated list.
-		ctxt.BuildTags = strings.FieldsFunc(r.rc.opt.goTags, func(c rune) bool { return c == ',' || c == ' ' })
+		// Same split as go's -tags flag: whitespace-separated when the value has a
+		// space (the legacy form), comma-separated otherwise.
+		ctxt.BuildTags = splitGoTags(r.rc.opt.goTags)
 	}
 	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
 		b, ok := r.rc.bl.get(ctx, r.rc.mb, path)
@@ -1117,4 +1118,14 @@ func (r *runner) judgeLineMutant(ts []*target, res runResult, cand []*target, ag
 // runVariant gets the same name with a #confirm suffix).
 func lineMutVariant(m lineMutant) string {
 	return fmt.Sprintf("line_mutant %s:%d %s: %s to %s", m.File, m.Line, m.Op, m.From, m.To)
+}
+
+// splitGoTags splits a --go-tags value the way go's -tags flag does: a value
+// with a space is the legacy space-separated form (commas stay in the words),
+// otherwise it is comma-separated.
+func splitGoTags(v string) []string {
+	if strings.Contains(v, " ") {
+		return strings.Fields(v)
+	}
+	return strings.FieldsFunc(v, func(c rune) bool { return c == ',' })
 }
