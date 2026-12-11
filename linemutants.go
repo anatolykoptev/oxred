@@ -928,6 +928,10 @@ func (r *runner) existingPassing(ctx context.Context, head runResult) map[string
 func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool {
 	out := map[string]bool{}
 	ctxt := build.Default
+	if r.rc.opt != nil {
+		// go test -tags takes a comma-separated list.
+		ctxt.BuildTags = strings.FieldsFunc(r.rc.opt.goTags, func(c rune) bool { return c == ',' || c == ' ' })
+	}
 	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
 		b, ok := r.rc.bl.get(ctx, r.rc.mb, path)
 		if !ok {

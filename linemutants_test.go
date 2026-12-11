@@ -1071,3 +1071,27 @@ func TestBaseTestFuncsSkipsFilesThatDoNotBuildHere(t *testing.T) {
 		t.Errorf("baseTestFuncs = %v, want TestSuffixed absent: its _%s suffix does not build here", got, other)
 	}
 }
+
+// Mutation: drop the ctxt.BuildTags assignment in baseTestFuncs and the tagged
+// case fails by assertion (TestTagged absent, TestUntagged present).
+func TestBaseTestFuncsHonoursGoTags(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":              goMod,
+		"pkg/tagged_test.go":  "//go:build integration\n\npackage pkg\n\nimport \"testing\"\n\nfunc TestTagged(t *testing.T) {}\n",
+		"pkg/default_test.go": "//go:build !integration\n\npackage pkg\n\nimport \"testing\"\n\nfunc TestDefault(t *testing.T) {}\n",
+	}, nil)
+	for _, tc := range []struct {
+		tags         string
+		present, not string
+	}{
+		{"", "TestDefault", "TestTagged"},
+		{"integration", "TestTagged", "TestDefault"},
+		{"other,integration", "TestTagged", "TestDefault"},
+	} {
+		r := &runner{rc: &runCtx{opt: &options{goTags: tc.tags}, bl: &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}}, mb: f.base}}
+		got := r.baseTestFuncs(context.Background(), "pkg")
+		if !got[tc.present] || got[tc.not] {
+			t.Errorf("--go-tags %q: baseTestFuncs = %v, want %s present and %s absent", tc.tags, got, tc.present, tc.not)
+		}
+	}
+}
