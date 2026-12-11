@@ -55,12 +55,22 @@ func (e *envGapError) Error() string { return e.reason }
 // tsGap is the reason for a tsparse "typescript not resolvable" status.
 func (rc *runCtx) tsGap(path string) error {
 	fix := "pass --link node_modules[=SRC] naming an install that has typescript (the workspace root when it is hoisted)"
+	jr := filepath.Clean(rc.opt.jsRoot)
 	for _, l := range rc.opt.links {
 		name, _, _ := strings.Cut(l, "=")
-		if filepath.Base(filepath.Clean(name)) == "node_modules" {
-			fix = "the source of your --link " + name + " lacks typescript: replace it with an install that has it (the workspace root when it is hoisted)"
-			break
+		dir := filepath.Clean(name)
+		if filepath.Base(dir) != "node_modules" {
+			continue
 		}
+		// Node resolves from the js root upward, so a linked node_modules is
+		// the install to fix only when it sits at the js root or one of its
+		// ancestors up to the clone root; a sibling workspace's is never seen
+		// from there and the generic fix applies.
+		if rel, err := filepath.Rel(filepath.Dir(dir), jr); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		fix = "the source of your --link " + name + " lacks typescript: replace it with an install that has it (the workspace root when it is hoisted)"
+		break
 	}
 	return &envGapError{reason: fmt.Sprintf("cannot parse %s: typescript is not resolvable in the clone (an environment failure, not a test failure): %s", path, fix), brief: briefTypescript}
 }
