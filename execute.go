@@ -359,14 +359,18 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 // workspace; the input order is the file order and would otherwise spend the
 // whole cap before reaching the crate under test.
 func (r *runner) orderRustMutants(muts []mutant) []mutant {
+	return r.orderRustMutantsFor(muts, r.targets)
+}
+
+func (r *runner) orderRustMutantsFor(muts []mutant, targets []*target) []mutant {
 	type scored struct {
 		m          mutant
 		group      int
 		score, idx int
 	}
-	targetTokens := make([]map[string]bool, len(r.targets))
+	targetTokens := make([]map[string]bool, len(targets))
 	fileScore := map[string]int{}
-	for i, tg := range r.targets {
+	for i, tg := range targets {
 		tokens := map[string]bool{}
 		for _, tok := range identRe.FindAllString(tg.tr.body+"\n"+tg.name, -1) {
 			tokens[tok] = true
@@ -1004,7 +1008,9 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 	killed := map[string][]string{}
 	killedKeys := map[string][]string{} // target -> mutant.key() of its kills
 	survived := map[string]bool{}
-	for _, m := range muts {
+	for len(muts) > 0 {
+		m := muts[0]
+		muts = muts[1:]
 		files := map[string][]byte{}
 		for f, c := range base {
 			files[f] = c
@@ -1045,8 +1051,17 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 				break
 			}
 		}
-		if allKilled && tree == "" {
-			break
+		if tree == "" {
+			if allKilled {
+				break
+			}
+			var open []*target
+			for _, tg := range ts {
+				if len(killed[tg.key]) == 0 {
+					open = append(open, tg)
+				}
+			}
+			muts = r.orderRustMutantsFor(muts, open)
 		}
 	}
 	for _, tg := range ts {

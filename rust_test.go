@@ -227,6 +227,22 @@ func TestOrderRustMutantsPrefersNamedStubs(t *testing.T) {
 	}
 }
 
+func TestOrderRustMutantsForOpenTargets(t *testing.T) {
+	r := &runner{}
+	open := []*target{{tr: &testReport{
+		body: "let rows = render_status(&status);",
+		file: "src/session.rs",
+	}}}
+	in := []mutant{
+		{id: "stub start_servers", file: "src/session.rs"},
+		{id: "stub render_status", file: "src/session.rs"},
+	}
+	got := r.orderRustMutantsFor(append([]mutant(nil), in...), open)
+	if got[0].id != "stub render_status" {
+		t.Fatalf("first open-target mutant = %q, want stub render_status", got[0].id)
+	}
+}
+
 func TestRustMutatedFnsAndStub(t *testing.T) {
 	base := []byte(`pub fn unchanged(x: i32) -> i32 { x }
 fn altered(x: i32) -> i32 { x }
