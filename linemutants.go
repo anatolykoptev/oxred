@@ -961,7 +961,7 @@ func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool
 			continue
 		}
 		af, err := parser.ParseFile(token.NewFileSet(), f, src, parser.SkipObjectResolution)
-		if err != nil {
+		if err != nil || af.Name.Name == "documentation" {
 			continue
 		}
 		for _, d := range af.Decls {

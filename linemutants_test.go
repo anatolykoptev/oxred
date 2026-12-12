@@ -8,6 +8,7 @@ package main
 // the four ported families) measured on the same sources.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"go/parser"
@@ -1250,6 +1251,7 @@ func TestBaseTestFuncsMatchesGoList(t *testing.T) {
 		"go.mod":                      strings.Replace(goMod, "module fx", "module example.invalid/oracle", 1),
 		"pkg/pkg.go":                  "package pkg\n",
 		"pkg/a_test.go":               mk("", "TestA"),
+		"pkg/documentation_test.go":   strings.Replace(mk("", "TestDocumentation"), "package pkg", "package documentation", 1),
 		"pkg/gc_test.go":              mk("gc", "TestGC"),
 		"pkg/gccgo_test.go":           mk("gccgo", "TestGCCGo"),
 		"pkg/i_test.go":               mk("integration", "TestI"),
@@ -1294,9 +1296,11 @@ func TestBaseTestFuncsMatchesGoList(t *testing.T) {
 			cmd := exec.Command("go", args...)
 			cmd.Dir = f.dir
 			cmd.Env = env
-			out, err := cmd.CombinedOutput()
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
 			if err != nil {
-				t.Fatalf("go %v: %v\n%s", args, err, out)
+				t.Fatalf("go %v: %v\n%s", args, err, stderr.String())
 			}
 			want := map[string]bool{}
 			first := strings.TrimSpace(string(out)) // -test prints one line per package variant; all name the same files
