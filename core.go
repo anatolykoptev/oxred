@@ -60,6 +60,13 @@ type runCtx struct {
 	// passDeadline: the absolute end of the line mutant pass (start +
 	// --timeout); zero outside it. No test command of the pass outlives it.
 	passDeadline time.Time
+	// tsFallback is the root of the pinned TypeScript install passed to
+	// tsparse.cjs when the clone's own typescript has no JS compiler API;
+	// empty means none. It is provisioned on first need, never at setup.
+	tsFallback string
+	// tsFallbackTried: the provider was consulted once. A failed install is
+	// not retried for every spec of the same run.
+	tsFallbackTried bool
 }
 
 func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }

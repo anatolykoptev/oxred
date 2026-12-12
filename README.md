@@ -30,7 +30,7 @@ redgreen-check is the closest prior art: it runs the same revert check for five 
 go install github.com/anatolykoptev/oxred@latest
 ```
 
-Go 1.27.4 or newer is required to build oxred. At run time you need `git`; `go` for Go repositories; `node` plus the checked repository's own `vitest` and `typescript` for TypeScript/JavaScript repositories (TypeScript must be 6 or older because TypeScript 7 has no stable JavaScript compiler API yet); and `python3` with `pytest` for Python repositories.
+Go 1.27.4 or newer is required to build oxred. At run time you need `git`; `go` for Go repositories; `node` plus the checked repository's own `vitest` and `typescript` for TypeScript/JavaScript repositories (when the repository's TypeScript has no stable JavaScript compiler API, as TypeScript 7 does not, oxred parses with a pinned TypeScript 6 that it installs into its user cache when needed); and `python3` with `pytest` for Python repositories.
 
 ## Quick start
 

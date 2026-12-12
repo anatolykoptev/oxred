@@ -41,6 +41,43 @@ type scriptOut struct {
 // here once and passed as an argument; the stderr text is free).
 const tsExitUnresolvable = 4
 
+// tsExitNoCompilerAPI is the exit status oxred asks scripts/tsparse.cjs to use
+// when the clone's typescript resolves but lacks the JS compiler API (defined
+// here once and passed as an argument; the stderr text is free). The pinned
+// fallback can repair that, unlike the other parser failures (a load failure,
+// invalid UTF-8), which keep the generic exit 3.
+const tsExitNoCompilerAPI = 5
+
+// tsNeedsFallback: the parser's status says the clone's own typescript could
+// not parse the file, and the pinned install is what it asked for.
+func tsNeedsFallback(pr procResult) bool {
+	return pr.Exit == tsExitUnresolvable || pr.Exit == tsExitNoCompilerAPI
+}
+
+// provisionTypeScriptFallback installs the pinned fallback on first need and
+// lets the sandbox read it. The install runs outside the sandbox, once per
+// run: a clone whose typescript works never reaches it.
+func (rc *runCtx) provisionTypeScriptFallback(ctx context.Context) string {
+	if rc.tsFallback != "" {
+		return rc.tsFallback
+	}
+	if rc.tsFallbackTried {
+		return ""
+	}
+	rc.tsFallbackTried = true
+	dir := typescriptFallback(ctx)
+	if dir == "" {
+		return ""
+	}
+	if rc.iso != nil {
+		if err := rc.iso.allowRead(dir); err != nil {
+			return ""
+		}
+	}
+	rc.tsFallback = dir
+	return dir
+}
+
 // envGapError: the run cannot judge because the clone has no typescript (an
 // unlinked node_modules). It ends the run as INCONCLUSIVE with the reason,
 // like a vitest collection error does. It is decided from the sandboxed
@@ -79,17 +116,35 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 		return parsed{}, err
 	}
 	args := append(append([]string{}, argsBefore...), sp)
-	if script == "scripts/tsparse.cjs" {
-		args = append(args, rc.jsRoot(), tmp, strconv.Itoa(tsExitUnresolvable))
-	} else {
-		args = append(args, tmp)
+	ts := script == "scripts/tsparse.cjs"
+	run := func(fallback string) (procResult, error) {
+		args := append([]string{}, args...)
+		if ts {
+			args = append(args, rc.jsRoot(), tmp, strconv.Itoa(tsExitUnresolvable), strconv.Itoa(tsExitNoCompilerAPI), fallback)
+		} else {
+			args = append(args, tmp)
+		}
+		return rc.exec(ctx, rc.out, interp, args...)
 	}
-	pr, err := rc.exec(ctx, rc.out, interp, args...)
+	fallback := ""
+	if ts {
+		fallback = rc.tsFallback
+	}
+	pr, err := run(fallback)
 	if err != nil {
 		return parsed{}, err
 	}
+	// The clone's own typescript is tried first. Only its own status for
+	// "cannot parse this" provisions the pinned install, and only once.
+	if ts && fallback == "" && tsNeedsFallback(pr) {
+		if fb := rc.provisionTypeScriptFallback(ctx); fb != "" {
+			if pr, err = run(fb); err != nil {
+				return parsed{}, err
+			}
+		}
+	}
 	if pr.Exit != 0 {
-		if script == "scripts/tsparse.cjs" && pr.Exit == tsExitUnresolvable {
+		if ts && pr.Exit == tsExitUnresolvable {
 			return parsed{}, rc.tsGap(path)
 		}
 		return parsed{}, fmt.Errorf("parse %s: %s", path, tail(string(pr.Stderr), 10))
