@@ -630,8 +630,23 @@ func TestRecheckDispatchWritesTypedAttemptNotRun(t *testing.T) {
 	rr := &fakeRerun{code: &usage}
 	before, _, _ := readHistory(h)
 	runsBefore := computeStats(before, time.Time{}, "", "").Runs
+	env := recheckEnvOf(gh, rr)
+	runReplay := env.rerun
+	env.rerun = func(args []string, meta runMeta) int {
+		recs, _, err := readHistory(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range recs {
+			if r.Source == "attempt" && r.Repo == meta.repo && r.PR == meta.pr && r.Head == "new1" {
+				return runReplay(args, meta)
+			}
+		}
+		t.Fatalf("typed attempt for %s#%d on new1 is missing at replay entry", meta.repo, meta.pr)
+		return runReplay(args, meta)
+	}
 	var out, errb bytes.Buffer
-	if code := recheckRun([]string{"--history", h, "--json", "--max", "1"}, &out, &errb, recheckEnvOf(gh, rr)); code != 0 {
+	if code := recheckRun([]string{"--history", h, "--json", "--max", "1"}, &out, &errb, env); code != 0 {
 		t.Fatalf("recheck code %d: %s", code, errb.String())
 	}
 	if len(rr.metas) != 1 || rr.metas[0].pr != 1 {
