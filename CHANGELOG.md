@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.2.7](https://github.com/anatolykoptev/oxred/compare/v0.2.6...v0.2.7) (2026-12-12)
+
+
+### Added
+
+* **action:** artifact-name input for the uploaded JSON report ([#101](https://github.com/anatolykoptev/oxred/issues/101)) ([c5d76a4](https://github.com/anatolykoptev/oxred/commit/c5d76a45997ee7b482066fcbac16d0aa3144d61c))
+
+
+### Fixed
+
+* **adapter:** strip the run dir from compiler detail only where a path starts ([#112](https://github.com/anatolykoptev/oxred/issues/112)) ([988f0ac](https://github.com/anatolykoptev/oxred/commit/988f0ac28c17128cc9603543a898e812a0a6150d))
+* **cli:** an explicitly empty --title with --pr is a usage error ([#107](https://github.com/anatolykoptev/oxred/issues/107)) ([2c828af](https://github.com/anatolykoptev/oxred/commit/2c828afd3e003e464f366164084e47c8d57333a1))
+* **history:** record a history row when a run gives up on the host lock ([#108](https://github.com/anatolykoptev/oxred/issues/108)) ([2e1e842](https://github.com/anatolykoptev/oxred/commit/2e1e842eadf0daffa2e137cbe03cbb161adf4148))
+* **identify:** mask Go string literals before judging a changed line as an assertion ([#109](https://github.com/anatolykoptev/oxred/issues/109)) ([71c600a](https://github.com/anatolykoptev/oxred/commit/71c600a9df08d0d8668828fa8ab4bbd24276664f))
+* **linemutants:** count only base tests that build under the current GOOS/GOARCH ([#113](https://github.com/anatolykoptev/oxred/issues/113)) ([5fbc823](https://github.com/anatolykoptev/oxred/commit/5fbc82329d329314b78cdeaf36b2930c404eb4f7))
+* **linemutants:** count survivors as not rechecked when the head baseline spends the pass budget ([#116](https://github.com/anatolykoptev/oxred/issues/116)) ([627c5ef](https://github.com/anatolykoptev/oxred/commit/627c5ef92df0b90fa457d64a708da64b56c30d1f))
+* **linemutants:** match changed lines by physical position, not by //line directive ([#111](https://github.com/anatolykoptev/oxred/issues/111)) ([8f5e382](https://github.com/anatolykoptev/oxred/commit/8f5e3823c06f51b3b0b8ea04f0516ac781537599))
+* **recheck:** record an attempt for a replay that wrote no run ([#115](https://github.com/anatolykoptev/oxred/issues/115)) ([17a2b52](https://github.com/anatolykoptev/oxred/commit/17a2b5213633f8aba6c4e4611bd310a8a1b3c954))
+* **report:** refuse a report whose object keys collide after sanitising ([#106](https://github.com/anatolykoptev/oxred/issues/106)) ([9a6cd20](https://github.com/anatolykoptev/oxred/commit/9a6cd2097578ae1ad137f76cbfe56561df3f3619))
+* **ts:** the missing-compiler-API case has its own parser exit status; the fallback no longer keys on stderr text ([#131](https://github.com/anatolykoptev/oxred/issues/131)) ([#134](https://github.com/anatolykoptev/oxred/issues/134)) ([8932d54](https://github.com/anatolykoptev/oxred/commit/8932d54be2efb3bf1a3cf74b7e72b5dafaadc11f))
+* **vitest:** parse specs with a pinned TypeScript 6 when the repo has none with a JS API ([#130](https://github.com/anatolykoptev/oxred/issues/130)) ([d879340](https://github.com/anatolykoptev/oxred/commit/d87934077251fcffcf26ddfee04f7df97d1f7bc3))
+
 ## [0.2.6](https://github.com/anatolykoptev/oxred/compare/v0.2.5...v0.2.6) (2026-12-10)
 
 
