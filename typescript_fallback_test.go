@@ -94,6 +94,35 @@ func TestVitestWorkingTypeScriptNeverProvisionsFallback(t *testing.T) {
 	}
 }
 
+// The parser reports a throwing TypeScript package as a load failure even
+// when its message contains the missing-API phrase.
+// Mutation: restore the stderr-text match in tsNeedsFallback and the provider
+// runs once, failing the count by assertion.
+func TestVitestTypeScriptLoadFailureWithPhraseNeverProvisionsFallback(t *testing.T) {
+	calls := 0
+	orig := typescriptFallback
+	t.Cleanup(func() { typescriptFallback = orig })
+	typescriptFallback = func(context.Context) string {
+		calls++
+		return ""
+	}
+	rc := &runCtx{
+		opt: &options{timeout: time.Minute},
+		wt:  t.TempDir(),
+		out: t.TempDir(),
+		iso: &isolation{},
+	}
+	writeTS(t, filepath.Join(rc.wt, "node_modules"), "throw new Error('has no JS compiler API')\n")
+	src := []byte("import { it } from 'vitest'\n\nit('runs', () => {})\n")
+	_, err := (vitestAdapter{}).parse(context.Background(), rc, "src/m.test.ts", src)
+	if calls != 0 {
+		t.Errorf("the fallback provider ran %d time(s) for a load failure, want 0", calls)
+	}
+	if err == nil || !strings.Contains(err.Error(), "failed to load: has no JS compiler API") {
+		t.Errorf("parse error %v, want the TypeScript load failure", err)
+	}
+}
+
 // A repo with no TypeScript at all is parsed with the populated fallback, so
 // the parse is not the missing-typescript INCONCLUSIVE.
 // Mutation: try the fallback only when rc.tsFallback was set at setup and this

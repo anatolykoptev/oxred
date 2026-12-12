@@ -2,7 +2,7 @@
 
 // oxred: list vitest tests in one spec file with their extents,
 // using the repo's own `typescript` package, or a pinned fallback when the
-// repo's has no JS compiler API. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT [FALLBACK_ROOT]
+// repo's has no JS compiler API. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT NO_COMPILER_API_EXIT [FALLBACK_ROOT]
 // Prints {"tests":[{name,start,end,refs}],"helpers":{name:[start,end]},"comments":[[start,end]]|null}
 // Every position is a UTF-8 byte offset into the file's exact bytes (end exclusive).
 // No line number leaves this script: TypeScript counts U+2028 and U+2029 as line
@@ -10,7 +10,7 @@
 'use strict'
 const fs = require('fs')
 const path = require('path')
-const [root, file, unresolvedExit, fallbackRoot] = process.argv.slice(2)
+const [root, file, unresolvedExit, noCompilerAPIExit, fallbackRoot] = process.argv.slice(2)
 // A fallback is only tried for a repo typescript that does not resolve or has
 // no compiler API, and only the fallback's usable compiler API is accepted.
 function loadTypeScript(from) {
@@ -29,10 +29,11 @@ function usableFallback() {
     return null
   }
 }
-// Exits UNRESOLVED_EXIT (given by oxred, the one definition of it) when
-// typescript does not resolve from ROOT; exit 3 when it resolves but cannot be
-// used. oxred classifies from these statuses only. The statuses and messages
-// stay the repo's own when the fallback also fails.
+// Exits UNRESOLVED_EXIT or NO_COMPILER_API_EXIT (both given by oxred, the one
+// definition of them) when typescript does not resolve from ROOT, or resolves
+// but has no JS compiler API; exit 3 when it resolves but cannot be used at all
+// (a load failure, invalid UTF-8). oxred classifies from these statuses only.
+// The statuses and messages stay the repo's own when the fallback also fails.
 let tsPath
 let ts
 try {
@@ -57,7 +58,7 @@ if (!hasCompilerAPI(ts)) {
   ts = usableFallback()
   if (!ts) {
     process.stderr.write('typescript ' + repoTS.version + ' has no JS compiler API (7.x ships it only as unstable); oxred needs typescript <= 6 resolvable from ' + root + '\n')
-    process.exit(3)
+    process.exit(Number(noCompilerAPIExit))
   }
 }
 // Strict decoding keeps the byte offsets below true: a replacement character
