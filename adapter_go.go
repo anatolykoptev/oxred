@@ -21,6 +21,20 @@ import (
 
 type goAdapter struct{}
 
+// goBuildFlags is the one definition of the build flags the Go runs:
+// -tags <value> when --go-tags is set, else none. The go test runs and
+// the go list build-context query (buildContext in linemutants.go) all
+// take their flags from here, so GOFLAGS in the environment (carried by
+// rc.exec's test env) is honoured by all of them the same way go honours
+// it, and the --go-tags value is passed to go verbatim for go to split
+// its own way.
+func goBuildFlags(rc *runCtx) []string {
+	if rc.opt != nil && rc.opt.goTags != "" {
+		return []string{"-tags", rc.opt.goTags}
+	}
+	return nil
+}
+
 func (goAdapter) name() string         { return "go" }
 func (goAdapter) owns(p string) bool   { return strings.HasSuffix(p, "_test.go") }
 func (goAdapter) unit(p string) string { return filepath.Dir(p) }
@@ -251,9 +265,7 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 	for root, us := range byMod {
 		sort.Strings(us)
 		args := []string{"test", "-json", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String()}
-		if rc.opt.goTags != "" {
-			args = append(args, "-tags", rc.opt.goTags)
-		}
+		args = append(args, goBuildFlags(rc)...)
 		if only != nil {
 			names := map[string]bool{}
 			for _, u := range us {
@@ -361,9 +373,7 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 		sort.Strings(ips)
 		args := []string{"test", "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String(),
 			"-coverpkg=" + strings.Join(ips, ",")}
-		if rc.opt.goTags != "" {
-			args = append(args, "-tags", rc.opt.goTags)
-		}
+		args = append(args, goBuildFlags(rc)...)
 		names := map[string]bool{}
 		for _, u := range us {
 			for _, n := range wanted[u] {
