@@ -116,7 +116,7 @@ func computeStatsOpts(recs []histRecord, o statsOpts) statsOut {
 	s := statsOut{ByVerdict: map[string]int{}, ByReason: map[string]reasonStat{}, ByRepo: map[string]repoStat{}, ByWeek: map[string]repoStat{}, ByAgent: map[string]attemptStats{}}
 	filtered := filterRecords(recs, o)
 	for _, r := range filtered {
-		if isStateSource(r.Source) { // a state record is not a run
+		if recordKind(r.histRecord) != recRun { // a state or attempt record is not a run
 			continue
 		}
 		s.Runs++
@@ -390,8 +390,8 @@ func importSummaries(dir, path, owner string) (added, skipped, dup int, err erro
 		}
 		seen := map[string]bool{}
 		for _, h := range existing {
-			if isStateSource(h.Source) {
-				continue // a GitHub observation is no run: it must not hide a real summary
+			if recordKind(h) != recRun {
+				continue // only a run hides a summary: a state or attempt record must not
 			}
 			seen[importKey(h, owner)] = true
 		}

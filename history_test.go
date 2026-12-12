@@ -514,14 +514,18 @@ func TestReadHistoryCountsBadTimestamp(t *testing.T) {
 	}
 }
 
-// A GitHub observation of a head is not a run: a real summary for that head is
-// still imported.
-func TestImportIgnoresObservationsWhenDeduping(t *testing.T) {
+// Observations and dispatches leave room for the first run at the same head.
+func TestHistoryImportDedupesOnlyRuns(t *testing.T) {
 	dir, h := t.TempDir(), filepath.Join(t.TempDir(), "h.jsonl")
 	writeSummary(t, dir, "my-repo-12.json", "NOT_RED", "aaa", time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
 	obs := rec("my-repo", 12, "aaa", "NOT_RED", "2026-12-01T08:00:00Z")
 	obs.Source, obs.PRState = sourceObserved, prOpen
 	if err := appendHistory(h, obs); err != nil {
+		t.Fatal(err)
+	}
+	attempt := rec("my-repo", 12, "aaa", "", "2026-12-01T08:30:00Z")
+	attempt.Source, attempt.Trigger = sourceAttempt, triggerRecheck
+	if err := appendHistory(h, attempt); err != nil {
 		t.Fatal(err)
 	}
 	if added, _, dup, err := importSummaries(dir, h, ""); err != nil || added != 1 || dup != 0 {

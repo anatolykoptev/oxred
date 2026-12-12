@@ -32,7 +32,7 @@ type histRecord struct {
 	V         int      `json:"v"`
 	TS        string   `json:"ts"`
 	Version   string   `json:"version"`
-	Source    string   `json:"source,omitempty"` // "import" for backfilled records, "outcome" for recheck outcomes
+	Source    string   `json:"source,omitempty"` // "import" for backfilled records, "outcome"/"observation" for recheck state, "attempt" for a recheck dispatch
 	Repo      string   `json:"repo"`
 	PR        int      `json:"pr,omitempty"`
 	Base      string   `json:"base,omitempty"`
@@ -90,6 +90,7 @@ type histRecord struct {
 const (
 	sourceOutcome  = "outcome"
 	sourceObserved = "observation"
+	sourceAttempt  = "attempt"
 	triggerManual  = "manual"
 	triggerRecheck = "recheck"
 )
@@ -369,7 +370,7 @@ func readHistory(path string) ([]histRecord, int, error) {
 			continue
 		}
 		var h histRecord
-		if json.Unmarshal([]byte(line), &h) != nil || h.Verdict == "" {
+		if json.Unmarshal([]byte(line), &h) != nil || (h.Verdict == "" && recordKind(h) != recAttempt) {
 			bad++
 			continue
 		}
