@@ -13,14 +13,14 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | Field | Meaning |
 |---|---|
 | `v` | record format version (`2`; `1` rows, written before the reason existed, are read as before) |
-| `ts` | UTC time the run finished, RFC 3339 |
+| `ts` | UTC time in RFC 3339. For an attempt, this is the dispatch time. For a run, it is the finish time. |
 | `version` | oxred module version, `devel` for an unversioned build, `import` for backfilled records |
-| `source` | `import` for backfilled records, `observation` or `outcome` for the state records `recheck` appends, `attempt` for the record `recheck` appends on every replay dispatch (no `args`, no `verdict`; it moves the PR's attempt time even when the replay writes no run of its own, and `stats` does not count it as a run), absent otherwise |
+| `source` | `import` for backfilled records, `observation` or `outcome` for the state records `recheck` appends, `attempt` for a replay dispatch (no `args`; it moves the PR's attempt time even when the replay writes no run of its own, and `stats` excludes it from the run count), absent otherwise |
 | `repo` | the checkout's `origin` remote as `owner/name`; the directory's base name when there is no usable remote |
 | `pr` | the `--pr` number, absent for `--base/--head` runs |
 | `base`, `head`, `merge_base` | commit SHAs |
 | `adapters` | languages/runners involved |
-| `verdict`, `exit_code` | as in [verdicts](verdicts.md) |
+| `verdict`, `exit_code` | as in [verdicts](verdicts.md). An attempt records an empty verdict and exit code zero as placeholders for a dispatch with no replay result. |
 | `tests`, `tests_by_verdict` | number of diff-derived tests and their per-test verdicts (the failure classes) |
 | `coverage_covered`, `coverage_total`, `uncovered_lines` | changed production lines run by the diff-derived tests, and how many are not |
 | `line_mutants_tried`, `line_mutants_survived` | the review-only line mutant pass |

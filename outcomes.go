@@ -80,9 +80,8 @@ type prKey struct {
 	pr   int
 }
 
-// prGroup is one PR's runs, its state records (what recheck observed on
-// GitHub: Source observation or outcome) and its attempt records (one per
-// recheck dispatch), each in time order.
+// prGroup holds one PR's runs and state records in time order, plus one
+// attempt record per recheck dispatch.
 type prGroup struct {
 	key      prKey
 	runs     []timedRec
@@ -201,7 +200,6 @@ func groupPRs(recs []timedRec) map[prKey]*prGroup {
 	for _, g := range groups {
 		sort.SliceStable(g.runs, func(i, j int) bool { return g.runs[i].at.Before(g.runs[j].at) })
 		sort.SliceStable(g.states, func(i, j int) bool { return g.states[i].at.Before(g.states[j].at) })
-		sort.SliceStable(g.attempts, func(i, j int) bool { return g.attempts[i].at.Before(g.attempts[j].at) })
 	}
 	return groups
 }
