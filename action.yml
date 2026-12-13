@@ -126,6 +126,7 @@ runs:
         OXRED_HEAD: ${{ inputs.head }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
       run: |
         set -uo pipefail
         base="$OXRED_BASE"
@@ -176,8 +177,15 @@ runs:
         echo "oxred --repo $GITHUB_WORKSPACE --base $base --head $head --json $json${OXRED_ARGS:+ $OXRED_ARGS}"
         # Bash steps run with -e: capture the exit code instead of letting a
         # nonzero verdict end the step before fail-on has been applied.
+        # The policy stage's title rules and exempt markers match the PR title:
+        # the action runs pinned to --base/--head, so pass the event's title
+        # with --title when there is one (a push event has none, and the title
+        # rules then report as skipped). args cannot carry it: a title holds
+        # whitespace, which the args input word-splits.
+        title_args=()
+        if [ -n "${PR_TITLE:-}" ]; then title_args=(--title "$PR_TITLE"); fi
         code=0
-        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$run_json" ${extra_args[@]+"${extra_args[@]}"} 2> "$run_report" || code=$?
+        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$run_json" ${title_args[@]+"${title_args[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2> "$run_report" || code=$?
         # The wrapper owns --repo, --base, --head and --json: a second --json in
         # args would redirect the report, and the run then fails below for want
         # of a readable verdict.
