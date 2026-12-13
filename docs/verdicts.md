@@ -17,6 +17,7 @@
 | 19 | `INCONCLUSIVE` | neither the file nor the fine revert builds, and the single-unit reverts that do build leave the test passing: they may not be on its path. Needs a named call-site mutation. Also: pytest fails at head on a missing import (`ModuleNotFoundError`/`ImportError` in collection or a conftest) and the module is not in the head tree — an environment failure, the reason names the interpreter and the module. Same for vitest, when both head runs hit a collection error (`Cannot find package`/`Failed to resolve import` on an npm package, or `Tsconfig not found` on a package's tsconfig) and the caller's checkout resolves the package (for a tsconfig, the full target as a regular file) that the clone lacks because its `node_modules` was not linked, or lacks the right source: the reason names it and the `--link` to pass (or the link source to replace). An alias-style tsconfig target (`$app/tsconfig`) names no package the caller can be shown to resolve, so it stays `HEAD_FAILS`; when the clone has no `node_modules` where the caller's checkout does, the reason adds a hint that a missing `--link` may be the cause. Everything else stays `HEAD_FAILS`: a package or tsconfig file the caller's checkout does not resolve either (mistyped, undeclared), a relative or alias import, a relative or alias-style `extends`, and a pair of head runs that includes a collection error and differs (an environment error beside any other outcome is `HEAD_FAILS`, not `FLAKY`) |
 | 20 | `NO_PROD_CHANGE` | no production path remains after `--prod` filtering, so nothing is guarded: the verdict comes either from the no-adapter early return when an unsupported-language test path is changed or from `overall()` rule 7 when every non-skipped, non-absent diff-derived test is `NO_PROD_CHANGE` |
 | 21 | `GH_UNAVAILABLE` | `oxred recheck` only: `gh` is missing or not authenticated. A tool outcome, never a finding; no run has it as its verdict |
+| 22 | `POLICY_FAIL` | a declared policy rule failed (`.oxred/policy.toml` at the base commit, [cli.md#policy-rules](cli.md#policy-rules)). It replaces the verdict only when the test verdict flags nothing (`RED` and the nothing-to-judge verdicts); a verdict that already flags a problem is kept and the policy failure is additive (`policy_ok: false`, the `policy` section, the history's `policy_failures`) — `POLICY_FAIL` never hides a worse test verdict |
 | 2 | `USAGE` | bad arguments |
 | 3 | `ERROR` | git/tool failure, or a test wrote into the tree (the JSON carries `error`) |
 
@@ -38,6 +39,8 @@ FAIL_TO_PASS is the behaviour gate on the change's own tests: pass at head and f
 12. Otherwise `NOT_RED`.
 
 Findings other than `regression` and `unidentified_test` never change the verdict except through `--fail-on` in step 8.
+
+The policy stage ([cli.md#policy-rules](cli.md#policy-rules)) runs after the test stage, on the same base and head, and folds in after these rules: a failed rule sets the verdict to `POLICY_FAIL` only when the verdict `overall()` returned flags no problem; a verdict that already flags is kept, and the policy failure is additive — `policy_ok: false`, the `policy` section and the history's `policy_failures` count, which `stats` reports as `policy_failed_runs`. The config is read from the base commit, so head never relaxes it; no config at base means the stage is skipped and nothing in the output changes.
 
 Per-test verdicts (`tests[].verdict`): `RED`, `NOT_RED`, `BUILD_ONLY`,
 `HEAD_FAILS`, `FLAKY` (the two head runs disagree), `SKIPPED`, `ABSENT` (the
@@ -113,6 +116,15 @@ runner never ran it: a build tag, a runner config that excludes it),
     "file": "pkg/m.go",
     "lines": [7, 8, 10]
   }],
+  "policy_ok": false,
+  "policy": [{
+    "id": "sw-cache-bump",
+    "kind": "paired",
+    "ok": false,
+    "files": ["web/app.js"],
+    "message": "1 changed path(s) match the when globs but no changed path matches the then globs [public/sw.js]",
+    "exempt_hint": "[no-sw-bump]"
+  }],
   "findings": [{
     "detector": "weakened_assert",
     "file": "...",
@@ -144,6 +156,6 @@ runner never ran it: a build tag, a runner config that excludes it),
 }
 ```
 
-Optional fields are omitted when empty. A `mutants[].tree` is set only on the stub runs of a new Go file that a mixed diff repeats on the fine-revert and the head tree (a test is `RED` there only when the same stub kills it on both). `coverage` and `uncovered` are omitted when no coverage step ran; `--no-coverage` runs nothing and reports `coverage.supported: false` with the reason instead. `line_mutants` is the review-only line mutation pass, separate from the single-unit `mutants` array and its findings never changing the verdict or the exit code, except that an explicit `--fail-on surviving_mutant` can turn a `RED` into `FLAGGED`: omitted when the pass did not run (`--no-line-mutants`, no diff-derived go test passing at head, a `--timeout` too small for one mutant run, or no mutation site on the changed Go lines). `generated` is before the cap; `tried` is killed + killed_by_existing + survived + not_built + inconclusive; `killed_by_existing` counts the mutants the diff-derived tests missed and a pre-existing test of the package killed in the whole-package recheck; `inconclusive` counts mutant runs that hit oxred's termination deadline or whose targets could not run for a reason other than a compile error. When one mutant run cannot fit in `--timeout` the pass is skipped and `line_mutants` is omitted, with a tried note naming the `--timeout` it needs. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
+Optional fields are omitted when empty. `policy_ok` and `policy` are present only when the policy stage ran (`.oxred/policy.toml` at the base commit): `policy_ok` is false when at least one rule failed, and the verdict is then `POLICY_FAIL` unless the test verdict already flags a problem. `policy[]` lists every rule's outcome in config order; `files` names the changed paths that matched the rule's `when` globs (a `mode` rule: the paths that lost the executable bit), and `exempt_hint` the rule's exempt marker. A `mutants[].tree` is set only on the stub runs of a new Go file that a mixed diff repeats on the fine-revert and the head tree (a test is `RED` there only when the same stub kills it on both). `coverage` and `uncovered` are omitted when no coverage step ran; `--no-coverage` runs nothing and reports `coverage.supported: false` with the reason instead. `line_mutants` is the review-only line mutation pass, separate from the single-unit `mutants` array and its findings never changing the verdict or the exit code, except that an explicit `--fail-on surviving_mutant` can turn a `RED` into `FLAGGED`: omitted when the pass did not run (`--no-line-mutants`, no diff-derived go test passing at head, a `--timeout` too small for one mutant run, or no mutation site on the changed Go lines). `generated` is before the cap; `tried` is killed + killed_by_existing + survived + not_built + inconclusive; `killed_by_existing` counts the mutants the diff-derived tests missed and a pre-existing test of the package killed in the whole-package recheck; `inconclusive` counts mutant runs that hit oxred's termination deadline or whose targets could not run for a reason other than a compile error. When one mutant run cannot fit in `--timeout` the pass is skipped and `line_mutants` is omitted, with a tried note naming the `--timeout` it needs. `counts` keys are the outcome values `pass`, `fail`, `error`, `skip` and `absent`; a key with no occurrences may be absent.
 
 For a Go build failure, `msg` starts with `build failed:` and carries the first 20 lines of compiler output, including failures in dependency packages. Paths inside the run directory are relative to it. The human report prints the same error detail under the affected test.

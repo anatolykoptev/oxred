@@ -25,6 +25,7 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | `coverage_covered`, `coverage_total`, `uncovered_lines` | changed production lines run by the diff-derived tests, and how many are not |
 | `line_mutants_tried`, `line_mutants_survived` | the review-only line mutant pass |
 | `findings` | detector name to hit count |
+| `policy_failures` | policy rules that failed in this run (`.oxred/policy.toml`, [cli.md#policy-rules](cli.md#policy-rules)); absent when the policy stage did not run or every rule passed |
 | `duration_s` | wall time of the run |
 | `repo_dir` | absolute path of the checkout the run used |
 | `cwd` | the working directory of the run; relative flag values resolve against it on replay |
@@ -40,7 +41,7 @@ Zero-valued counters are omitted.
 
 ## What "flagged a problem" means
 
-A run flagged a problem when its verdict is one of the [verdicts](verdicts.md#verdicts-and-exit-codes) that reports something about the change. In code, every verdict in the exit-code table (`exitCodes`, `core.go`) flags a problem unless it is listed in `notFlagging` (`stats.go`): the passing verdict, the verdicts with nothing for oxred to judge, the inconclusive one, and the two tool outcomes (`USAGE`, `ERROR`). A new verdict therefore counts as flagging until someone lists it there. `oxred stats` prints a FLAGS column per verdict, which is the current answer.
+A run flagged a problem when its verdict is one of the [verdicts](verdicts.md#verdicts-and-exit-codes) that reports something about the change. In code, every verdict in the exit-code table (`exitCodes`, `core.go`) flags a problem unless it is listed in `notFlagging` (`stats.go`): the passing verdict, the verdicts with nothing for oxred to judge, the inconclusive one, and the two tool outcomes (`USAGE`, `ERROR`). A new verdict therefore counts as flagging until someone lists it there. `oxred stats` prints a FLAGS column per verdict, which is the current answer. A run whose policy stage failed rules is counted in `policy_failed_runs` (the stats JSON and its totals line) even when its verdict is kept because it already flags a problem; a `POLICY_FAIL` run is flagged by verdict like every other flagging verdict.
 
 For a pull request with several runs (same repo and `pr`, ordered by time), `stats` counts it as fixed after oxred complained when a run with a flagging verdict is followed by a later `RED` run. Runs without `--pr` are not followed.
 

@@ -14,6 +14,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 |---|---|
 | `--repo DIR` | git checkout or linked worktree to check (default `.`); it is never modified because oxred uses a throwaway shared clone |
 | `--pr N` | pull request number; needs `gh` |
+| `--title TEXT` | the PR title for the policy stage's title rule and exempt markers; default: resolved from `gh` with `--pr N` (the composite action passes the event's title) |
 | `--base REF` | base revision |
 | `--head REF` | head revision |
 | `--prod PATH` | narrow the production set to these files/directories (repeatable). Default: every changed file that is not test-side or kept |
@@ -52,6 +53,58 @@ git fetch origin <baseRefOid> <headRefOid>         # oxred also fetches a missin
 git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
 ```
 
+## Policy rules
+
+A repository may declare mechanical paired-change rules in `.oxred/policy.toml`, checked after the test stage so repo-policy misses are caught before the LLM reviewers ever see the diff. The file is read from the PR's **base** commit (`git show <base>:.oxred/policy.toml`), never from head, so a pull request cannot relax its own rules by rewriting the config at head. No such file at base: the stage is skipped and nothing in the report changes. A config that does not parse or validate is an `ERROR` (exit 3), never a silent skip.
+
+The stage runs on the same base and head as the test stage (merge-base..head) and needs no runner: its checks are the diff, the file modes and the PR title. It runs only when the test stage ran: a change with no diff-derived tests to run (the `NO_TESTS` and `UNSUPPORTED` early returns) is not policy-checked. Every rule has an `id` and a `kind`; `when`/`then` take a glob or a list of globs (doublestar semantics: `**` crosses `/`, `*` does not — `web/**` matches every file under `web/`, a literal `sw.js` matches that one path); the optional `exempt` is a literal marker that, when present in the PR title, skips that rule (the hint is echoed in the JSON as `exempt_hint` and printed with every failed rule).
+
+```toml
+# .oxred/policy.toml
+
+# A web change must bump the service worker's cache, on a line that names it.
+[[rule]]
+id = "sw-cache-bump"
+kind = "paired"
+when = ["web/**", "src/app/**"]
+then = ["public/sw.js"]
+then_line = 'CACHE_VERSION\s*=\s*"v\d+"'
+exempt = "[no-sw-bump]"
+
+# PR titles follow Conventional Commits, when production code changes.
+[[rule]]
+id = "title-conventional"
+kind = "title"
+when = ["src/**"]
+pattern = '^(feat|fix|chore|docs|refactor|test|perf|build|ci)(\([a-z0-9-]+\))?!?: .+'
+exempt = "[no-title-rule]"
+
+# A new plan document must enter the index, with front matter.
+[[rule]]
+id = "plan-doc"
+kind = "new_file"
+when = ["docs/plans/**"]
+then = ["docs/INDEX.md"]
+front_matter = ["title", "status"]
+
+# Helper scripts keep their executable bit.
+[[rule]]
+id = "keep-exec"
+kind = "mode"
+when = ["scripts/**"]
+```
+
+| Kind | Checks |
+|---|---|
+| `paired` | a changed path matching a `when` glob requires some changed path to match a `then` glob; `then_line` (regex) must match an **added** line of the `then` path's diff (a cache version bump) |
+| `title` | the PR title must match `pattern` (regex); with `when`, only when a `when` glob changed |
+| `new_file` | an **added** file matching `when` requires the `then` paths to change too, and must carry the `front_matter` keys in its leading YAML front-matter block (`---`-delimited) |
+| `mode` | a changed file matching `when` (default: every changed file) must not lose its executable bit (`100755 => 100644` in `git diff --summary`) |
+
+The PR title comes from `--pr N` (`gh`) or `--title TEXT`. A run with neither has no title: `title` rules report as skipped and exempt markers cannot fire; the composite action passes the event's title.
+
+A failed rule makes the run's verdict `POLICY_FAIL` (exit 22) when the test verdict flags nothing (`RED` and the nothing-to-judge verdicts). A verdict that already flags a problem (`NOT_RED`, `PARTIAL`, ...) is **kept** — `POLICY_FAIL` never hides a worse test verdict — and the failure is additive: `"policy_ok": false`, the `policy` section in the JSON (every rule's `{id, kind, ok, files, message, exempt_hint}`, in config order), and `policy_failures` in the [history](history.md), which `stats` counts as `policy_failed_runs`. The text report prints one line per failed rule naming the files and the exempt marker.
+
 ## `oxred stats`
 
 ```
@@ -60,7 +113,7 @@ oxred stats [--history PATH] [--since DATE] [--repo R] [--agent NAME] [--pr OWNE
 
 Reads the [run history](history.md) and answers how often oxred is useful: how many runs flagged a problem, and what became of each flagged PR. `--since` takes `YYYY-MM-DD` or RFC 3339; `--repo` takes `owner/name` (a bare name takes `--import-owner`); `--agent` keeps the PRs whose runs carry that `--agent` (`unspecified` for runs without one); `--json` prints the same numbers as JSON. The three filters apply to every number below. `--import DIR` first backfills the history from the summary files in DIR (what `--json FILE` wrote), skipping runs already recorded; `--import-owner OWNER` is the owner given to bare repo names (default: the owner of the current directory's `origin`). See [Run history](history.md#repo-identity).
 
-The output has, in order: the totals, a one-line trend (runs/flagged/fixed per ISO week for the last 8 calendar ISO weeks, zero-filled, ending in the current week; `trend` in the JSON), then these blocks.
+The output has, in order: the totals, the policy-failure count (`policy_failed_runs` in the JSON: runs whose policy stage failed at least one rule), a one-line trend (runs/flagged/fixed per ISO week for the last 8 calendar ISO weeks, zero-filled, ending in the current week; `trend` in the JSON), then these blocks.
 
 **Outcomes of flagged PRs** (`outcomes`): each PR that was flagged at least once is in exactly one row.
 

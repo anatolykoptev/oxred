@@ -63,10 +63,11 @@ Python: set up Python and the project's venv (or pass `--python PATH`), then `ar
 ## What the action runs
 
 ```
-oxred --repo $GITHUB_WORKSPACE --base <base> --head <head> --json <private-report> <args>
+oxred --repo $GITHUB_WORKSPACE --base <base> --head <head> --title <PR title> --json <private-report> <args>
 ```
 
 - `base` and `head` default to `github.event.pull_request.base.sha` and `github.event.pull_request.head.sha`, so the action needs a `pull_request` event and a checkout with `fetch-depth: 0` so both commits exist in the workspace; with neither the inputs nor the event providing them, it fails with a usage error.
+- The action passes `--title` from `github.event.pull_request.title`, so the policy stage's title rule and exempt markers ([cli.md#policy-rules](cli.md#policy-rules)) see the PR title; a push event has no title and the title rules report as skipped.
 - The text report (oxred's stderr) is appended to the job summary, fenced.
 - The JSON summary is uploaded as an artifact named after the JSON file without its extension (`oxred-report` by default). A workflow that runs the action more than once gives each run a different `json-path`, which also gives each artifact a different name (artifact names must be unique in a workflow run).
 - The job fails when the verdict is in `fail-on`, and always on `ERROR`/`USAGE`. The verdict is read from the run's JSON with `jq` (preinstalled on GitHub-hosted runners); oxred writes its report to a private temporary file that is copied to `json-path` after the run, so a report left at `json-path` by an earlier run is never read, and a run that writes no readable verdict fails the job.

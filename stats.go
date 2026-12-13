@@ -35,22 +35,27 @@ func flagsProblem(verdict string) bool {
 }
 
 type statsOut struct {
-	History      string                  `json:"history"`
-	Since        string                  `json:"since,omitempty"`
-	Repo         string                  `json:"repo,omitempty"`
-	Agent        string                  `json:"agent,omitempty"`
-	SkippedLines int                     `json:"skipped_lines,omitempty"`
-	Runs         int                     `json:"runs"`
-	Flagged      int                     `json:"flagged_runs"`
-	FlaggedPct   float64                 `json:"flagged_pct"`
-	ByVerdict    map[string]int          `json:"by_verdict"`
-	ByRepo       map[string]repoStat     `json:"by_repo"`
-	ByWeek       map[string]repoStat     `json:"by_week"`
-	Trend        []weekStat              `json:"trend"` // the last trendWeeks weeks of by_week, oldest first
-	PRs          prStats                 `json:"prs"`
-	Outcomes     outcomeStats            `json:"outcomes"`
-	Attempts     attemptStats            `json:"attempts"`
-	ByAgent      map[string]attemptStats `json:"by_agent"`
+	History      string  `json:"history"`
+	Since        string  `json:"since,omitempty"`
+	Repo         string  `json:"repo,omitempty"`
+	Agent        string  `json:"agent,omitempty"`
+	SkippedLines int     `json:"skipped_lines,omitempty"`
+	Runs         int     `json:"runs"`
+	Flagged      int     `json:"flagged_runs"`
+	FlaggedPct   float64 `json:"flagged_pct"`
+	// PolicyFailedRuns counts the runs whose policy stage failed at least one
+	// rule (histRecord.policy_failures). A POLICY_FAIL run is flagged by its
+	// verdict; a run whose test verdict already flags keeps that verdict, so
+	// this count is where its policy failure shows.
+	PolicyFailedRuns int                     `json:"policy_failed_runs"`
+	ByVerdict        map[string]int          `json:"by_verdict"`
+	ByRepo           map[string]repoStat     `json:"by_repo"`
+	ByWeek           map[string]repoStat     `json:"by_week"`
+	Trend            []weekStat              `json:"trend"` // the last trendWeeks weeks of by_week, oldest first
+	PRs              prStats                 `json:"prs"`
+	Outcomes         outcomeStats            `json:"outcomes"`
+	Attempts         attemptStats            `json:"attempts"`
+	ByAgent          map[string]attemptStats `json:"by_agent"`
 }
 
 type repoStat struct {
@@ -96,6 +101,9 @@ func computeStatsOpts(recs []histRecord, o statsOpts) statsOut {
 			rs.Flagged++
 			ws.Flagged++
 		}
+		if r.PolicyFailures > 0 {
+			s.PolicyFailedRuns++
+		}
 		s.ByRepo[r.Repo], s.ByWeek[wk] = rs, ws
 	}
 	if s.Runs > 0 {
@@ -112,6 +120,7 @@ func writeStats(w io.Writer, s statsOut) {
 		fmt.Fprintf(w, "skipped %d unreadable lines\n", s.SkippedLines)
 	}
 	fmt.Fprintf(w, "runs: %d   flagged a problem: %d (%.1f%%)\n", s.Runs, s.Flagged, s.FlaggedPct)
+	fmt.Fprintf(w, "policy failures: %d run(s) failed at least one policy rule\n", s.PolicyFailedRuns)
 	fmt.Fprintf(w, "PRs: %d seen, %d with several runs, %d flagged at least once, %d went from flagged to RED in a later run\n",
 		s.PRs.Distinct, s.PRs.Rerun, s.PRs.EverFlagged, s.PRs.FlaggedThenRed)
 	writeTrend(w, s.Trend)

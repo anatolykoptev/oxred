@@ -125,6 +125,7 @@ func rec(repo string, pr int, head, verdict, ts string) histRecord {
 func TestFlagsProblemFollowsVerdictTable(t *testing.T) {
 	want := map[string]bool{"NOT_RED": true, "PARTIAL": true, "BUILD_ONLY": true, "HEAD_FAILS": true, "NO_TESTS": true,
 		"HOLDOUT_FAILS": true, "REGRESSION": true, "FLAGGED": true}
+	want["POLICY_FAIL"] = true // the policy stage's failure verdict flags a problem like every other
 	for v := range exitCodes {
 		if got := flagsProblem(v); got != want[v] {
 			t.Errorf("flagsProblem(%s) = %v, want %v", v, got, want[v])

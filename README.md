@@ -23,6 +23,8 @@ Pass/fail comes from the runner's structured output, never from matching prose. 
 
 redgreen-check is the closest prior art: it runs the same revert check for five runners, oxred for three (go, Vitest, pytest), and what oxred adds around the check is what a CI gate needs: the verdict taxonomy, environment setup into the throwaway clone, the run history that `stats` and `recheck` read, and the integrity detectors. Mutation testing asks a different question — would some test notice a synthetic bug — and Reapr and TraceAxiom Verify (in development) scope that question to the PR diff; oxred keeps mutation review-only and gates only on the real revert. Review bots read the diff with a model; oxred never does. What oxred does not do: it does not propose tests or fixes, it has no mutant-kill score threshold, and for jest or cargo repositories redgreen-check is the tool. The ideas oxred builds on are credited in [docs/prior-art.md](docs/prior-art.md).
 
+Repositories can also declare mechanical paired-change rules in `.oxred/policy.toml`, read from the PR's base commit so a pull request cannot relax its own rules: a web change without the `sw.js` cache bump, a PR title off-pattern, a new plan document without its index entry or front matter, a lost executable bit. The rules run after the test stage; a failure reports `POLICY_FAIL` (exit 22), or `policy_ok: false` beside a test verdict that already flags a problem. See the [CLI reference](docs/cli.md#policy-rules).
+
 ## Install
 
 ```

@@ -28,6 +28,13 @@ type options struct {
 	noLineMutants             bool
 	loopbackPorts             []int
 	failOn                    map[string]bool
+	// title is the PR title the policy stage matches against: --pr resolves it
+	// from gh, --title gives it (the composite action passes the event's). titleSet
+	// says a title source answered, so an empty title is a real empty title
+	// rather than a missing one: the title rules judge it then, and skip when
+	// there is no title at all.
+	title    string
+	titleSet bool
 	// history metadata (see histRecord): argv, author lane, and the recheck link
 	args                     []string
 	agent, trigger, prevHead string
@@ -242,17 +249,22 @@ type report struct {
 	LineMutants *lineMutantReport `json:"line_mutants,omitempty"`
 	Coverage    *coverageReport   `json:"coverage,omitempty"`
 	Uncovered   []uncoveredFile   `json:"uncovered,omitempty"`
-	Findings    []finding         `json:"findings"`
-	Holdout     *holdoutReport    `json:"holdout,omitempty"`
-	Exempt      []string          `json:"exempt,omitempty"`
-	Commands    []string          `json:"commands"`
-	Runs        []runSummary      `json:"runs"`
-	DurationS   float64           `json:"duration_s"`
-	Error       string            `json:"error,omitempty"`
-	Sandbox     string            `json:"sandbox"`
-	Gates       string            `json:"gates"` // "on", or "off: ..." under --no-p2p
-	Setup       []string          `json:"setup,omitempty"`
-	RunDir      string            `json:"run_dir,omitempty"`
+	// PolicyOK is set when the policy stage ran (.oxred/policy.toml at the base
+	// commit): false when at least one declared rule failed. The policy array
+	// carries every rule's outcome. Both are omitted when the stage was skipped.
+	PolicyOK  *bool              `json:"policy_ok,omitempty"`
+	Policy    []policyRuleResult `json:"policy,omitempty"`
+	Findings  []finding          `json:"findings"`
+	Holdout   *holdoutReport     `json:"holdout,omitempty"`
+	Exempt    []string           `json:"exempt,omitempty"`
+	Commands  []string           `json:"commands"`
+	Runs      []runSummary       `json:"runs"`
+	DurationS float64            `json:"duration_s"`
+	Error     string             `json:"error,omitempty"`
+	Sandbox   string             `json:"sandbox"`
+	Gates     string             `json:"gates"` // "on", or "off: ..." under --no-p2p
+	Setup     []string           `json:"setup,omitempty"`
+	RunDir    string             `json:"run_dir,omitempty"`
 }
 
 type runSummary struct {
@@ -305,18 +317,26 @@ func (r *runner) cmd(s string) {
 
 func resolveRefs(ctx context.Context, o *options) (base, head string, err error) {
 	if o.pr > 0 {
-		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefOid,headRefOid,url")
+		cmd := exec.CommandContext(ctx, "gh", "pr", "view", fmt.Sprint(o.pr), "--json", "baseRefOid,headRefOid,url,title")
 		cmd.Dir = o.repo
 		cmd.Env = cleanEnv()
 		b, e := cmd.Output()
 		if e != nil {
 			return "", "", fmt.Errorf("gh pr view %d: %v (install and authenticate gh, check the PR number, or pass --base and --head)", o.pr, e)
 		}
-		var v struct{ BaseRefOid, HeadRefOid, URL string }
+		var v struct {
+			BaseRefOid string
+			HeadRefOid string
+			URL        string
+			Title      string
+		}
 		if e := json.Unmarshal(b, &v); e != nil {
 			return "", "", e
 		}
 		o.prRepo = prRepoFromURL(v.URL)
+		if !o.titleSet { // --title wins over what gh reports
+			o.title, o.titleSet = v.Title, true
+		}
 		return v.BaseRefOid, v.HeadRefOid, nil
 	}
 	return o.base, o.head, nil
@@ -469,6 +489,13 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.execute(ctx, t); err != nil {
 		return rep, err
 	}
+	// The policy stage runs after the test stage, on the same base and head:
+	// mechanical repo rules are caught before the LLM reviewers ever see the
+	// diff (docs/cli.md#policy-rules). It never hides a test verdict: a failed
+	// rule sets POLICY_FAIL only when the test verdict flags nothing.
+	if err := r.policy(ctx); err != nil {
+		return rep, err
+	}
 	// findings must exist before overall(): a --fail-on uncovered_change gates
 	// the verdict like every other detector
 	if err := r.coverage(ctx, t); err != nil {
@@ -481,7 +508,11 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}
-	return r.finish(r.overall()), nil
+	verdict, reason := r.overall()
+	if r.rep.PolicyOK != nil && !*r.rep.PolicyOK && !flagsProblem(verdict) {
+		verdict, reason = "POLICY_FAIL", policyFailReason(verdict, r.rep.Policy)
+	}
+	return r.finish(verdict, reason), nil
 }
 
 func (r *runner) classifyFiles() error {
@@ -594,5 +625,5 @@ func (r *runner) finish(verdict, reason string) *report {
 var exitCodes = map[string]int{
 	"RED": 0, "NOT_RED": 10, "PARTIAL": 11, "BUILD_ONLY": 12, "HEAD_FAILS": 13,
 	"NO_TESTS": 14, "UNSUPPORTED": 15, "HOLDOUT_FAILS": 16, "REGRESSION": 17, "FLAGGED": 18,
-	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "GH_UNAVAILABLE": 21, "USAGE": 2, "ERROR": 3,
+	"INCONCLUSIVE": 19, "NO_PROD_CHANGE": 20, "GH_UNAVAILABLE": 21, "POLICY_FAIL": 22, "USAGE": 2, "ERROR": 3,
 }

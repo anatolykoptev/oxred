@@ -82,6 +82,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs.Usage = func() { fmt.Fprint(out, usageText); fs.PrintDefaults() }
 	fs.StringVar(&o.repo, "repo", ".", "git checkout or linked worktree to check (never modified; a throwaway shared clone is used)")
 	fs.IntVar(&o.pr, "pr", 0, "pull request number (needs gh)")
+	fs.StringVar(&o.title, "title", "", "PR title for the policy stage's title rule and exempt markers (default: resolved from gh with --pr; the composite action passes the event's title)")
 	fs.StringVar(&o.base, "base", "", "base revision")
 	fs.StringVar(&o.head, "head", "", "head revision")
 	fs.Var(&v.prod, "prod", "narrow the production set to this path or dir (repeatable; default: every changed non-test file)")
@@ -122,6 +123,9 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		return exitCodes["USAGE"]
 	}
 	o.prod, o.links, o.exempt, o.vitestArgs = fv.prod, fv.links, fv.exempt, fv.vargs
+	if o.title != "" {
+		o.titleSet = true
+	}
 	for _, v := range fv.lports {
 		for _, p := range strings.Split(v, ",") {
 			n, err := strconv.Atoi(strings.TrimSpace(p))
@@ -284,6 +288,21 @@ func writeHuman(out io.Writer, r *report) {
 	}
 	if r.Error != "" {
 		fmt.Fprintf(w, "  error: %s\n", r.Error)
+	}
+	// One line per failed policy rule, naming the files and the exempt marker
+	// (docs/cli.md#policy-rules).
+	for _, p := range r.Policy {
+		if p.Ok {
+			continue
+		}
+		extra := ""
+		if len(p.Files) > 0 {
+			extra += " files: " + strings.Join(p.Files, ", ")
+		}
+		if p.ExemptHint != "" {
+			extra += fmt.Sprintf(" exempt: add %s to the PR title", p.ExemptHint)
+		}
+		fmt.Fprintf(w, "  policy %s failed (%s): %s%s\n", p.ID, p.Kind, p.Message, extra)
 	}
 	if len(r.ProdFiles) > 0 {
 		fmt.Fprintf(w, "  prod: %s\n", strings.Join(r.ProdFiles, ", "))

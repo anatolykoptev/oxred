@@ -52,7 +52,12 @@ type histRecord struct {
 	LineMutantsTried    int            `json:"line_mutants_tried,omitempty"`
 	LineMutantsSurvived int            `json:"line_mutants_survived,omitempty"`
 	Findings            map[string]int `json:"findings,omitempty"` // detector -> hits
-	DurationS           float64        `json:"duration_s"`
+	// PolicyFailures counts the policy rules that failed in this run; absent
+	// when the policy stage did not run (.oxred/policy.toml not at the base
+	// commit) or every rule passed. `stats` counts such runs in
+	// policy_failed_runs.
+	PolicyFailures int     `json:"policy_failures,omitempty"`
+	DurationS      float64 `json:"duration_s"`
 	// RepoDir and Args let `oxred recheck` re-run the same check later: the
 	// absolute checkout path and the run's argv after the binary name, verbatim.
 	// Args holds no secret: oxred has no secret-bearing flag (a test over the
@@ -113,6 +118,7 @@ func recordOf(rep *report) histRecord {
 		}
 		h.Findings[f.Detector]++
 	}
+	h.PolicyFailures = policyFailures(rep.Policy)
 	return h
 }
 
