@@ -100,8 +100,11 @@ On macOS, every test and parse command runs under `sandbox-exec` with the profil
   and loopback to ports nothing on the host was listening on when the
   command started (a test's own `httptest` server or port-0 listener). The
   host's listeners (a browser control port, databases, development servers) are read
-  with `netstat` before each command and denied; `--loopback-port` allows
-  one back;
+  with `netstat` before each command and denied. If either protocol yields
+  no usable ports, oxred supplements the snapshot with `lsof` and stops
+  if that lookup fails or returns no usable ports. This fallback can miss
+  other users' sockets. Neither snapshot covers listeners started later.
+  Use `--loopback-port` to allow a specific port back;
 - Mach services: no Keychain (`SecurityServer`, `securityd`),
   LaunchServices, pasteboard or Apple Events; Apple Event sending and job
   creation are denied.

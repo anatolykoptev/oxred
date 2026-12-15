@@ -603,3 +603,17 @@ func TestTreeCleanCaseFold(t *testing.T) {
 		t.Errorf("dirty = %v, %v; want clean", got, err)
 	}
 }
+
+func TestSandboxRefusesEmptyListenerSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	for _, tool := range []string{"netstat", "lsof"} {
+		if err := os.WriteFile(filepath.Join(dir, tool), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir)
+	iso := &isolation{profile: filepath.Join(dir, "sandbox.sb")}
+	if _, err := iso.profileNow(); err == nil || !strings.Contains(err.Error(), "host listeners") {
+		t.Fatalf("empty listener snapshot should block profile creation, got %v", err)
+	}
+}
