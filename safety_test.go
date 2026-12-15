@@ -631,6 +631,14 @@ func TestListenerSnapshotCompleteness(t *testing.T) {
 		}
 	}
 	iso := &isolation{profile: filepath.Join(t.TempDir(), "test.sb"), loopback: []int{34567}}
+	warnings, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer warnings.Close()
+	previous := os.Stderr
+	os.Stderr = warnings
+	defer func() { os.Stderr = previous }()
 	for i, input := range []string{tcp, "", ""} {
 		path, err := iso.profileWithSnapshot(func(proto string) ([]byte, error) {
 			if proto == "tcp" {
@@ -653,5 +661,12 @@ func TestListenerSnapshotCompleteness(t *testing.T) {
 		if !strings.Contains(string(data), `(allow network-outbound (remote ip "localhost:34567"))`) || len(iso.notes) != min(i, 1) {
 			t.Fatalf("unexpected profile or warnings: %s %v", data, iso.notes)
 		}
+	}
+	output, err := os.ReadFile(warnings.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(output), "host listener inventory unavailable") != 1 {
+		t.Fatalf("expected one late warning, got %q", output)
 	}
 }
