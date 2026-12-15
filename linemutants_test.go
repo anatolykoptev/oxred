@@ -8,10 +8,15 @@ package main
 // the four ported families) measured on the same sources.
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"go/parser"
 	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1133,5 +1138,217 @@ func TestLineMutantsDeadlineInconclusive(t *testing.T) {
 	lm := *r.LineMutants
 	if lm.Generated != 4 || lm.Tried != 4 || lm.Killed != 3 || lm.Inconclusive != 1 || lm.NotBuilt != 0 || lm.Survived != 0 {
 		t.Errorf("line mutants %+v, want generated 4, tried 4, killed 3, inconclusive 1, not_built 0, survived 0", lm)
+	}
+}
+
+// baseTestRunner is a runner over fixture f whose build-context query
+// runs in f.dir with the test process's environment (minus any host
+// GOFLAGS, so a case sets its own), the way the Go adapter's runs do.
+func baseTestRunner(f *fixture, tags string) *runner {
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "GOFLAGS=") {
+			env = append(env, e)
+		}
+	}
+	rc := &runCtx{
+		opt: &options{goTags: tags, timeout: time.Minute},
+		wt:  f.dir,
+		bl:  &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}},
+		mb:  f.base,
+		iso: &isolation{env: env, bins: map[string]string{}},
+	}
+	return &runner{rc: rc}
+}
+
+// Mutation: revert the MatchFile check in baseTestFuncs and this fails by
+// assertion (FuzzX is present: a base test that does not build here names a
+// PR-added test of the same name as pre-existing).
+func TestBaseTestFuncsSkipsFilesThatDoNotBuildHere(t *testing.T) {
+	other := "windows"
+	if runtime.GOOS == "windows" {
+		other = "linux"
+	}
+	f := newFixture(t, map[string]string{
+		"go.mod":                      goMod,
+		"pkg/other_test.go":           "//go:build " + other + "\n\npackage pkg\n\nimport \"testing\"\n\nfunc FuzzX(f *testing.F) {}\n",
+		"pkg/this_test.go":            "package pkg\n\nimport \"testing\"\n\nfunc TestHere(t *testing.T) {}\n",
+		"pkg/x_" + other + "_test.go": "package pkg\n\nimport \"testing\"\n\nfunc TestSuffixed(t *testing.T) {}\n",
+	}, nil)
+	r := baseTestRunner(f, "")
+	got := r.baseTestFuncs(context.Background(), "pkg")
+	if !got["TestHere"] {
+		t.Errorf("baseTestFuncs = %v, want TestHere present", got)
+	}
+	if got["FuzzX"] {
+		t.Errorf("baseTestFuncs = %v, want FuzzX absent: other_test.go does not build here", got)
+	}
+	if got["TestSuffixed"] {
+		t.Errorf("baseTestFuncs = %v, want TestSuffixed absent: its _%s suffix does not build here", got, other)
+	}
+}
+
+// Mutation: drop the go list build-context query (or the -tags flag from
+// goBuildFlags) and the tagged case fails by assertion (TestTagged absent,
+// TestDefault present).
+func TestBaseTestFuncsHonoursGoTags(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":              goMod,
+		"pkg/tagged_test.go":  "//go:build integration\n\npackage pkg\n\nimport \"testing\"\n\nfunc TestTagged(t *testing.T) {}\n",
+		"pkg/default_test.go": "//go:build !integration\n\npackage pkg\n\nimport \"testing\"\n\nfunc TestDefault(t *testing.T) {}\n",
+	}, nil)
+	for _, tc := range []struct {
+		tags         string
+		present, not string
+	}{
+		{"", "TestDefault", "TestTagged"},
+		{"integration", "TestTagged", "TestDefault"},
+		{"other,integration", "TestTagged", "TestDefault"},
+		// legacy space form: go keeps the comma in "other," so only integration is set
+		{"other, integration", "TestTagged", "TestDefault"},
+	} {
+		r := baseTestRunner(f, tc.tags)
+		got := r.baseTestFuncs(context.Background(), "pkg")
+		if !got[tc.present] || got[tc.not] {
+			t.Errorf("--go-tags %q: baseTestFuncs = %v, want %s present and %s absent", tc.tags, got, tc.present, tc.not)
+		}
+	}
+}
+
+// TestBaseTestFuncsMatchesGoList is the oracle for baseTestFuncs: on a
+// fixture where base equals head, the test functions it selects must be
+// exactly those of the files `go list -test` selects under the same
+// --go-tags / GOFLAGS. Go's own selection is the expected set; nothing is
+// hard-coded. Each fixture file defines one uniquely named test, so the
+// function set reads the file selection back.
+// Mutation: guessing the -tags split (or ignoring GOFLAGS) in
+// baseTestFuncs makes the quoted and GOFLAGS cases fail by assertion.
+func TestBaseTestFuncsMatchesGoList(t *testing.T) {
+	other := "windows"
+	for _, cand := range []string{"windows", "linux", "darwin", "freebsd"} {
+		if cand != runtime.GOOS {
+			other = cand
+			break
+		}
+	}
+	mk := func(constraint, fn string) string {
+		s := "package pkg\n\nimport \"testing\"\n\nfunc " + fn + "(t *testing.T) {}\n"
+		if constraint != "" {
+			s = "//go:build " + constraint + "\n\n" + s
+		}
+		return s
+	}
+	funcOf := map[string]string{
+		"a_test.go":               "TestA",
+		"gc_test.go":              "TestGC",
+		"gccgo_test.go":           "TestGCCGo",
+		"i_test.go":               "TestI",
+		"o_test.go":               "TestO",
+		"ab_test.go":              "TestAB",
+		"x_" + other + "_test.go": "TestOtherOS",
+	}
+	base := map[string]string{
+		"go.mod":                      strings.Replace(goMod, "module fx", "module example.invalid/oracle", 1),
+		"pkg/pkg.go":                  "package pkg\n",
+		"pkg/a_test.go":               mk("", "TestA"),
+		"pkg/documentation_test.go":   strings.Replace(mk("", "TestDocumentation"), "package pkg", "package documentation", 1),
+		"pkg/gc_test.go":              mk("gc", "TestGC"),
+		"pkg/gccgo_test.go":           mk("gccgo", "TestGCCGo"),
+		"pkg/i_test.go":               mk("integration", "TestI"),
+		"pkg/o_test.go":               mk("other && integration", "TestO"),
+		"pkg/ab_test.go":              mk("a && b", "TestAB"),
+		"pkg/x_" + other + "_test.go": mk("", "TestOtherOS"),
+	}
+	f := newFixture(t, base, nil)
+	envFor := func(goflags string) []string {
+		var env []string
+		for _, e := range os.Environ() {
+			if !strings.HasPrefix(e, "GOFLAGS=") {
+				env = append(env, e)
+			}
+		}
+		if goflags != "" {
+			env = append(env, "GOFLAGS="+goflags)
+		}
+		return env
+	}
+	for _, tc := range []struct {
+		name    string
+		tags    string
+		goflags string
+	}{
+		{"empty", "", ""},
+		{"integration", "integration", ""},
+		{"other comma space", "other, integration", ""},
+		{"quoted a b", "'a b'", ""},
+		{"quoted elements", "'a' 'b'", ""},
+		{"GOFLAGS", "", "-tags=integration"},
+		{"GOFLAGS JSON", "", "-json"},
+		{"GOFLAGS compiler", "", "-compiler=gccgo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := envFor(tc.goflags)
+			args := []string{"list", "-json=false"}
+			if tc.tags != "" {
+				args = append(args, "-tags", tc.tags)
+			}
+			args = append(args, "-test", "-f", "{{join .TestGoFiles \",\"}}", "./pkg")
+			cmd := exec.Command("go", args...)
+			cmd.Dir = f.dir
+			cmd.Env = env
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("go %v: %v\n%s", args, err, stderr.String())
+			}
+			want := map[string]bool{}
+			first := strings.TrimSpace(string(out)) // -test prints one line per package variant; all name the same files
+			if i := strings.IndexByte(first, '\n'); i >= 0 {
+				first = first[:i]
+			}
+			for _, file := range strings.Split(first, ",") {
+				if file == "" {
+					continue
+				}
+				fn, ok := funcOf[file]
+				if !ok {
+					t.Fatalf("oracle selected unexpected file %q (all: %s)", file, out)
+				}
+				want[fn] = true
+			}
+			rc := &runCtx{
+				opt: &options{goTags: tc.tags, timeout: time.Minute},
+				wt:  f.dir,
+				bl:  &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}},
+				mb:  f.base,
+				iso: &isolation{env: env, bins: map[string]string{}},
+			}
+			got := (&runner{rc: rc}).baseTestFuncs(context.Background(), "pkg")
+			var gs, ws []string
+			for n := range got {
+				gs = append(gs, n)
+			}
+			for n := range want {
+				ws = append(ws, n)
+			}
+			slices.Sort(gs)
+			slices.Sort(ws)
+			if !slices.Equal(gs, ws) {
+				t.Errorf("--go-tags %q GOFLAGS %q: baseTestFuncs files = %v, go list selects %v", tc.tags, tc.goflags, gs, ws)
+			}
+		})
+	}
+}
+
+func TestBaseTestFuncsLeavesTestsUncreditedWhenGoListFails(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"go.mod":        goMod,
+		"pkg/a_test.go": "package pkg\n\nimport \"testing\"\n\nfunc TestA(t *testing.T) {}\n",
+	}, nil)
+	r := baseTestRunner(f, "")
+	r.rc.iso.bins["go"] = filepath.Join(f.dir, "missing-go")
+	if got := r.baseTestFuncs(context.Background(), "pkg"); len(got) != 0 {
+		t.Errorf("baseTestFuncs = %v after go list failed, want no eligible tests", got)
 	}
 }
