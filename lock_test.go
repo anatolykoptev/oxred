@@ -2,7 +2,7 @@
 
 package main
 
-// Tests for the host lock: N slot files behind a FIFO ticket queue.
+// Tests for the host lock: N slot files behind a project-aware ticket queue.
 
 import (
 	"fmt"
@@ -447,5 +447,77 @@ func TestLockHostLiveEarlierTicketDelaysAndOwnTicketLossDoesNot(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("a waiter whose ticket vanished was never admitted")
+	}
+}
+
+type queueWriter func()
+
+func (w queueWriter) Write(p []byte) (int, error) { w(); return len(p), nil }
+
+// A linked worktree waiting ahead of two other projects gets the spare
+// only after both have had a turn. When they finish, A can use both slots.
+func TestLockHostProjectFairness(t *testing.T) {
+	lockTestEnv(t)
+	t.Setenv("OXRED_SLOTS", "2")
+	t.Setenv("OXRED_LOCK_WAIT", "10s")
+	git := func(dir string, args ...string) {
+		t.Helper()
+		if b, err := exec.Command("git", append([]string{"-C", dir, "-c", "core.hooksPath=/dev/null"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, b)
+		}
+	}
+	a, b, c := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, dir := range []string{a, b, c} {
+		git(dir, "init", "-q")
+		git(dir, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "base", "--allow-empty")
+	}
+	linked := filepath.Join(t.TempDir(), "linked")
+	git(a, "worktree", "add", "-q", "--detach", linked)
+	var wg sync.WaitGroup
+	acquired := make(chan int, 5)
+	var releases []chan struct{}
+	defer func() {
+		for _, ch := range releases {
+			if ch != nil {
+				close(ch)
+			}
+		}
+		wg.Wait()
+	}()
+	release := func(i int) { close(releases[i]); releases[i] = nil }
+	for i, repo := range []string{a, a, linked, b, c} {
+		rel := make(chan struct{})
+		releases = append(releases, rel)
+		notice := make(chan struct{})
+		var notify sync.Once
+		// The CLI publishes its report while still holding the slot. Block
+		// there to control release order without guessing how long a run takes.
+		out := queueWriter(func() { acquired <- i; <-rel })
+		errOut := queueWriter(func() { notify.Do(func() { close(notice) }) })
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rc := realMain([]string{"--repo", repo, "--base", "HEAD", "--head", "HEAD", "--no-history"}, out, errOut)
+			if rc == exitCodes["ERROR"] || rc == exitCodes["USAGE"] {
+				t.Errorf("run %d failed with exit %d", i, rc)
+			}
+		}()
+		if i < 2 {
+			if got := waitAcquire(t, acquired, "same project could not fill idle capacity"); got != i {
+				t.Fatalf("got %d want %d", got, i)
+			}
+		} else {
+			select {
+			case <-notice:
+			case <-time.After(3 * time.Second):
+				t.Fatalf("run %d did not queue", i)
+			}
+		}
+	}
+	for _, pair := range [][2]int{{1, 3}, {3, 4}, {4, 2}} {
+		release(pair[0])
+		if got := waitAcquire(t, acquired, "no next project"); got != pair[1] {
+			t.Fatalf("admitted run %d, want %d", got, pair[1])
+		}
 	}
 }
