@@ -107,8 +107,8 @@ On macOS, every test and parse command runs under `sandbox-exec` with the profil
   and loopback to ports nothing on the host was listening on when the
   command started (a test's own `httptest` server or port-0 listener). The
   host's listeners (a browser control port, databases, development servers) are read
-  with `netstat` before each command and denied; `--loopback-port` allows
-  one back;
+  with `netstat` before each command and denied. If either protocol returns no usable
+  listener information, only ports explicitly allowed by `--loopback-port` are reachable on loopback;
 - Mach services: no Keychain (`SecurityServer`, `securityd`),
   LaunchServices, pasteboard or Apple Events; Apple Event sending and job
   creation are denied.

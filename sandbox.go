@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -212,30 +213,18 @@ func linkTargets(wt string, links []string) []string {
 	return out
 }
 
-// hostListeners lists the TCP/UDP ports anything on the host listens on now
-// (netstat sees other users' sockets too; lsof would not).
-func hostListeners() []int {
+// An empty or unrecognised netstat response is not evidence that all
+// loopback ports are free. Only open implicit loopback with both snapshots.
+func netstatSnapshot(proto string) ([]byte, error) {
+	return exec.Command("/usr/sbin/netstat", "-an", "-p", proto).Output()
+}
+
+func hostListeners(read func(string) ([]byte, error)) ([]int, bool) {
 	seen := map[int]bool{}
 	for _, proto := range []string{"tcp", "udp"} {
-		out, err := exec.Command("netstat", "-an", "-p", proto).Output()
-		if err != nil {
-			continue
-		}
-		sc := bufio.NewScanner(bytes.NewReader(out))
-		for sc.Scan() {
-			f := strings.Fields(sc.Text())
-			if len(f) < 4 || (proto == "tcp" && !strings.Contains(sc.Text(), "LISTEN")) {
-				continue
-			}
-			if proto == "udp" && !strings.HasPrefix(f[0], "udp") {
-				continue
-			}
-			local := f[3]
-			if i := strings.LastIndex(local, "."); i >= 0 {
-				if p, err := strconv.Atoi(local[i+1:]); err == nil {
-					seen[p] = true
-				}
-			}
+		out, err := read(proto)
+		if err != nil || !collectPorts(out, proto, seen) {
+			return nil, false
 		}
 	}
 	var ports []int
@@ -243,7 +232,39 @@ func hostListeners() []int {
 		ports = append(ports, p)
 	}
 	sort.Ints(ports)
-	return ports
+	return ports, true
+}
+
+func collectPorts(out []byte, proto string, seen map[int]bool) bool {
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	found := false
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 0 || !strings.HasPrefix(f[0], proto) {
+			continue
+		}
+		if len(f) < 5 || (proto == "tcp" && len(f) < 6) {
+			return false
+		}
+		if proto == "tcp" && f[5] != "LISTEN" {
+			continue
+		}
+		local := f[3]
+		i := strings.LastIndexByte(local, '.')
+		if i < 0 {
+			return false
+		}
+		if proto == "udp" && local[i+1:] == "*" {
+			continue // unbound datagram socket
+		}
+		port, err := strconv.Atoi(local[i+1:])
+		if err != nil || port < 1 || port > 65535 {
+			return false
+		}
+		seen[port] = true
+		found = true
+	}
+	return found && sc.Err() == nil
 }
 
 func sbString(s string) string {
@@ -335,7 +356,6 @@ func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	}
 	b.WriteString(")\n(deny appleevent-send)\n(deny job-creation)\n")
 	fmt.Fprintf(&b, "(deny network-outbound)\n(allow network-outbound (remote unix-socket%s))\n", sbPaths("subpath", []string{run}))
-	b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
 	iso.loopback = loopback
 	iso.params = nil
 	// in out/: the profile denies writes there, so test code cannot rewrite
@@ -364,9 +384,25 @@ func (iso *isolation) allowRead(p string) error {
 // the ephemeral range as an allow list costs 1-3 s of profile compile per
 // command). --loopback-port ports are allowed back.
 func (iso *isolation) profileNow() (string, error) {
+	return iso.profileWithSnapshot(netstatSnapshot)
+}
+
+func (iso *isolation) profileWithSnapshot(read func(string) ([]byte, error)) (string, error) {
 	var b strings.Builder
 	b.WriteString(iso.profileBase)
-	for _, p := range hostListeners() {
+	ports, ok := hostListeners(read)
+	if ok {
+		b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
+	} else {
+		const note = "host listener inventory unavailable: loopback restricted to --loopback-port"
+		if !slices.Contains(iso.notes, note) {
+			iso.notes = append(iso.notes, note)
+			if iso.seq > 0 {
+				fmt.Fprintln(os.Stderr, "oxred:", note)
+			}
+		}
+	}
+	for _, p := range ports {
 		fmt.Fprintf(&b, "(deny network-outbound (remote ip \"localhost:%d\"))\n", p)
 	}
 	for _, p := range iso.loopback {
