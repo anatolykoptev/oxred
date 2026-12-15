@@ -354,6 +354,7 @@ func TestVitestParseTypescriptReasonWording(t *testing.T) {
 // Mutation: drop the location check in tsGap (adapter_script.go) and the first
 // case fails by assertion (the reason names the sibling link).
 func TestVitestParseTypescriptHintIsLocationAware(t *testing.T) {
+	noTypescriptFallback(t)
 	f := tsFixture(t, filepath.Join(t.TempDir(), "m"))
 	r := f.run("--js-root", "web", "--link", "other/node_modules="+t.TempDir())
 	if r.Verdict != "INCONCLUSIVE" {
