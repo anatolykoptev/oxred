@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.12](https://github.com/anatolykoptev/oxred/compare/v0.2.11...v0.2.12) (2026-12-15)
+
+
+### Fixed
+
+* **queue:** give waiting projects first access to spare host slots ([#153](https://github.com/anatolykoptev/oxred/issues/153)) ([bed38a0](https://github.com/anatolykoptev/oxred/commit/bed38a021ea8838cc28612b557de3fffa429af30))
+
 ## [0.2.11](https://github.com/anatolykoptev/oxred/compare/v0.2.10...v0.2.11) (2026-12-15)
 
 
