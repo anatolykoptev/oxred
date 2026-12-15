@@ -670,6 +670,35 @@ func TestBuildDetailFirstLinesAndRunPaths(t *testing.T) {
 	}
 }
 
+// Mutation: restoring the plain strings.ReplaceAll(s, run+sep, "") loop in
+// relRunPaths fails the longer-path case below by assertion — the run dir is
+// cut out of the middle of "/var"+run.
+func TestRelRunPathsStripsOnlyAtPathStarts(t *testing.T) {
+	run := filepath.Join(string(os.PathSeparator), "tmp", "oxred-run-fixture")
+	sep := string(os.PathSeparator)
+
+	// Happy path: the run dir at the start of the text, and after a boundary
+	// byte (": " and an opening paren), is stripped.
+	in := run + sep + "wt/a.go:1:1: error\n# fx/dep (" + run + sep + "wt/b.go:2:1: error)\nnote: " + run + sep + "wt/c.go:3:1: error"
+	got := relRunPaths(in, run)
+	want := "wt/a.go:1:1: error\n# fx/dep (wt/b.go:2:1: error)\nnote: wt/c.go:3:1: error"
+	if got != want {
+		t.Errorf("boundary-stripped text mismatch:\n got: %q\nwant: %q", got, want)
+	}
+
+	// The nit: a longer path that merely ends with the run dir is untouched.
+	longer := "/var" + run + sep + "x.go:1:1: error"
+	if got := relRunPaths(longer, run); got != longer {
+		t.Errorf("longer path ending in the run dir was mangled: %q -> %q", longer, got)
+	}
+
+	// The run dir twice — at the start and after a space — strips both.
+	twice := run + sep + "a.go and " + run + sep + "b.go"
+	if got := relRunPaths(twice, run); got != "a.go and b.go" {
+		t.Errorf("double occurrence not stripped twice: %q", got)
+	}
+}
+
 func TestWriteHumanShowsHeadErrorDetail(t *testing.T) {
 	var buf bytes.Buffer
 	writeHuman(&buf, &report{
