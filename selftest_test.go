@@ -469,6 +469,7 @@ func TestGoMixedDiffStubsNotRunKeepNotRed(t *testing.T) {
 // Mutation: classify mutantPass's runs with the line pass's lineMutKind
 // instead of resultKind and this fails by assertion (both tests come out RED).
 func TestGoMutantTimeoutNotKill(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,
 		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
@@ -493,6 +494,7 @@ func TestGoMutantTimeoutNotKill(t *testing.T) {
 // Mutation: record the go timeout as a package-wide UnitErr in
 // parseGoEvents again and this fails by assertion (TestCValue gets no retry).
 func TestGoMutantTimeoutRetriesRest(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,
 		"m.go":   "package fx\n\nfunc Old() int { return 1 }\n",
@@ -849,6 +851,7 @@ func pyPython(t *testing.T) string {
 }
 
 func TestPythonTrickBank(t *testing.T) {
+	t.Parallel()
 	py := pyPython(t)
 	for _, c := range pyCases {
 		t.Run(c.id, func(t *testing.T) {

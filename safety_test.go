@@ -69,6 +69,10 @@ func TestGoCgoFlagsFromGoEnv(t *testing.T) {
 	if err := os.WriteFile(goenv, []byte("CGO_ENABLED=1\nCGO_CFLAGS=-DFX_ANSWER=2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Nested runs inherit resolved Go flags. Let this fixture's GOENV
+	// supply them just as it does in a clean shell.
+	t.Setenv("CGO_CFLAGS", "")
+	t.Setenv("CGO_ENABLED", "")
 	t.Setenv("GOENV", goenv)
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,

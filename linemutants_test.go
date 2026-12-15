@@ -1121,6 +1121,7 @@ func TestLineMutantsAllUnreadableNote(t *testing.T) {
 // Mutation: drop runResult.Deadline in parseGoEvents or its case in
 // classifyLineMutant and this fails by assertion.
 func TestLineMutantsDeadlineInconclusive(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t, map[string]string{
 		"go.mod": goMod,
 		"m.go":   sumBase,
