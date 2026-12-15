@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/build"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,6 +61,13 @@ type runCtx struct {
 	// passDeadline: the absolute end of the line mutant pass (start +
 	// --timeout); zero outside it. No test command of the pass outlives it.
 	passDeadline time.Time
+	// tsFallback is the root of the pinned TypeScript install passed to
+	// tsparse.cjs when the clone's own typescript has no JS compiler API;
+	// empty means none. It is provisioned on first need, never at setup.
+	tsFallback string
+	// tsFallbackTried: the provider was consulted once. A failed install is
+	// not retried for every spec of the same run.
+	tsFallbackTried bool
 }
 
 func (rc *runCtx) jsRoot() string { return filepath.Join(rc.wt, rc.opt.jsRoot) }
@@ -322,6 +330,10 @@ type runner struct {
 	// headRun: the measured wall time of the head runs, the scale of the line
 	// mutant pass's per-mutant-run timeout (docs/limits.md).
 	headRun time.Duration
+	// buildCtxCache: module root -> the build context `go list` reports for
+	// this run (see buildContext); a nil context means the query failed and
+	// the tag filter is skipped for that module.
+	buildCtxCache map[string]*build.Context
 	// unsupportedTests: changed test files in languages without an adapter.
 	unsupportedTests []string
 	// unident: every test or assertion oxred cannot address, from the diff, the
