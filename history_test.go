@@ -109,7 +109,7 @@ func TestNoHistoryWritesNothing(t *testing.T) {
 func TestLockFailureRecordsHistory(t *testing.T) {
 	lock := lockTestEnv(t)
 	t.Setenv("OXRED_SLOTS", "1")
-	unlock, err := lockHost(io.Discard)
+	unlock, _, err := lockHost(io.Discard)
 	if err != nil {
 		t.Fatalf("hold the only slot: %v", err)
 	}
