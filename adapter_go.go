@@ -21,6 +21,20 @@ import (
 
 type goAdapter struct{}
 
+// goBuildFlags is the one definition of the build flags the Go runs:
+// -tags <value> when --go-tags is set, else none. The go test runs and
+// the go list build-context query (buildContext in linemutants.go) all
+// take their flags from here, so GOFLAGS in the environment (carried by
+// rc.exec's test env) is honoured by all of them the same way go honours
+// it, and the --go-tags value is passed to go verbatim for go to split
+// its own way.
+func goBuildFlags(rc *runCtx) []string {
+	if rc.opt != nil && rc.opt.goTags != "" {
+		return []string{"-tags", rc.opt.goTags}
+	}
+	return nil
+}
+
 func (goAdapter) name() string         { return "go" }
 func (goAdapter) owns(p string) bool   { return strings.HasSuffix(p, "_test.go") }
 func (goAdapter) unit(p string) string { return filepath.Dir(p) }
@@ -41,7 +55,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (
 	// ext is the rows of a node, through the one line table.
 	ext := func(n ast.Node) (int, int) { return src.extent(off(n.Pos()), off(n.End())) }
 	out := parsed{Helpers: map[string]string{}}
-	if rows, ok := src.mask(goCommentRanges(fset, f, blob), opensSlashComment); ok {
+	if rows, ok := src.mask(append(goCommentRanges(fset, f, blob), goStringRanges(fset, f)...), opensGoMasked); ok {
 		out.Code = rows
 	}
 	text := func(n ast.Node) string { return src.text(off(n.Pos()), off(n.End())) }
@@ -109,6 +123,19 @@ func goCommentRanges(fset *token.FileSet, f *ast.File, src []byte) [][2]int {
 			out = append(out, [2]int{off, end})
 		}
 	}
+	return out
+}
+
+// goStringRanges is the byte range of every string literal, interpreted
+// and raw alike, quotes included.
+func goStringRanges(fset *token.FileSet, f *ast.File) [][2]int {
+	var out [][2]int
+	ast.Inspect(f, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			out = append(out, [2]int{fset.Position(lit.Pos()).Offset, fset.Position(lit.End()).Offset})
+		}
+		return true
+	})
 	return out
 }
 
@@ -238,9 +265,7 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 	for root, us := range byMod {
 		sort.Strings(us)
 		args := []string{"test", "-json", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String()}
-		if rc.opt.goTags != "" {
-			args = append(args, "-tags", rc.opt.goTags)
-		}
+		args = append(args, goBuildFlags(rc)...)
 		if only != nil {
 			names := map[string]bool{}
 			for _, u := range us {
@@ -348,9 +373,7 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 		sort.Strings(ips)
 		args := []string{"test", "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String(),
 			"-coverpkg=" + strings.Join(ips, ",")}
-		if rc.opt.goTags != "" {
-			args = append(args, "-tags", rc.opt.goTags)
-		}
+		args = append(args, goBuildFlags(rc)...)
 		names := map[string]bool{}
 		for _, u := range us {
 			for _, n := range wanted[u] {
@@ -414,9 +437,36 @@ func relRunPaths(s, run string) string {
 	}
 	run = strings.TrimRight(filepath.Clean(run), `/\`)
 	for _, sep := range []string{`\`, "/"} {
-		s = strings.ReplaceAll(s, run+sep, "")
+		needle := run + sep
+		var out strings.Builder
+		for {
+			i := strings.Index(s, needle)
+			if i < 0 {
+				out.WriteString(s)
+				break
+			}
+			if i == 0 || !isPathByte(s[i-1]) {
+				out.WriteString(s[:i])
+				s = s[i+len(needle):]
+			} else {
+				out.WriteString(s[:i+len(needle)])
+				s = s[i+len(needle):]
+			}
+		}
+		s = out.String()
 	}
 	return s
+}
+
+// isPathByte reports whether b can be part of a filesystem path. Anything
+// else (space, tab, newline, ':', '(', '"', ”', '=', '[') marks the
+// boundary where a new path may start.
+func isPathByte(b byte) bool {
+	switch {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
+		return true
+	}
+	return strings.IndexByte(`/\._-~+`, b) >= 0
 }
 
 // goTimeoutOut is the text of go's testing alarm (the panic when a test

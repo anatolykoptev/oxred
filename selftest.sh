@@ -10,7 +10,9 @@ cache="${TMPDIR:-/tmp}/oxred-selftest"
 PYTEST_VERSION=9.2.0
 PYTEST_COV_VERSION=7.1.0
 VITEST_VERSION=5.1.2
-# typescript 7 (native) has no stable JS compiler API yet; 6.0.3 is the latest with it
+# typescript 7 (native) has no stable JS compiler API yet; 6.0.3 is the latest
+# with it. TestSelftestTypescriptVersionMatchesFallback keeps this equal to the
+# fallback version oxred pins in typescript_fallback.go.
 TYPESCRIPT_VERSION=6.0.3
 
 mkdir -p "$cache"

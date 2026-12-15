@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -145,7 +146,16 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		fs.Usage()
 		return exitCodes["USAGE"]
 	}
-	if o.pr > 0 && o.prTitle != "" {
+	// Whether --title was given, not whether its value is non-empty: --pr N
+	// --title= (an explicitly empty title) is the same usage error as --pr N
+	// --title=foo. An empty --title on a --base/--head run stays "no title".
+	titleSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "title" {
+			titleSet = true
+		}
+	})
+	if o.pr > 0 && titleSet {
 		fmt.Fprintln(stderr, "oxred: --title is for --base/--head runs: --pr resolves the title from GitHub")
 		return exitCodes["USAGE"]
 	}
@@ -162,12 +172,19 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr) {
 		return exitCodes["USAGE"]
 	}
-	unlock, err := lockHost(stderr)
+	unlock, slot, err := lockHost(stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred: lock:", err)
+		if !fv.noHistory {
+			rep := &report{Tool: "oxred", Verdict: "ERROR", ExitCode: exitCodes["ERROR"], ReasonClass: classEnvSetup, brief: briefLock}
+			recordRun(stderr, fv.historyFile, o, rep)
+		}
 		return exitCodes["ERROR"]
 	}
 	defer unlock()
+	if refuseHeldSlot(slot, fv.historyFile, fv.noHistory, stderr) {
+		return exitCodes["USAGE"]
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	rep, err := run(ctx, o)
@@ -181,12 +198,14 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		}
 		rep.Error = err.Error()
 	}
+	b, merr := finalReport(ctx, rep)
 	writeHuman(stderr, rep)
-	b, merr := marshalReport(rep)
+	if merr != nil {
+		fmt.Fprintln(stderr, "oxred:", merr)
+	}
 	code := rep.ExitCode
 	switch {
-	case merr != nil:
-		fmt.Fprintln(stderr, "oxred:", merr)
+	case b == nil:
 		code = exitCodes["ERROR"]
 	case o.jsonOut != "":
 		if err := os.WriteFile(o.jsonOut, append(b, '\n'), 0o644); err != nil {
@@ -229,10 +248,44 @@ func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.W
 		}
 		for _, f := range files {
 			if samePath(hp, f) {
-				fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
+				refuseHistoryAtLock(stderr, hp)
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// refuseHistoryAtLock prints the USAGE message for a history path that is a
+// host lock file; both alias checks use it so the wording lives in one place.
+func refuseHistoryAtLock(stderr io.Writer, hp string) {
+	fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
+}
+
+// refuseHeldSlot prints the same USAGE message as refuseAliasedPaths and
+// returns true when the history path is the slot file this run now holds.
+// refuseAliasedPaths runs before any slot file may exist, so on a
+// case-insensitive volume it cannot see a history path such as LOCK.0 naming
+// lock.0; now that the held slot exists, os.SameFile can.
+func refuseHeldSlot(slot *os.File, historyFlag string, noHistory bool, stderr io.Writer) bool {
+	if noHistory || slot == nil {
+		return false
+	}
+	hp, err := historyPath(historyFlag)
+	if err != nil {
+		return false
+	}
+	hpInfo, err := os.Stat(hp)
+	if err != nil {
+		return false
+	}
+	slotInfo, err := slot.Stat()
+	if err != nil {
+		return false
+	}
+	if os.SameFile(slotInfo, hpInfo) {
+		refuseHistoryAtLock(stderr, hp)
+		return true
 	}
 	return false
 }
@@ -296,62 +349,65 @@ var errMutexTimeout = errors.New("queue mutex busy")
 // an flock on its own ticket, so a ticket nobody holds belongs to a dead run
 // (whatever its pid has become) and is reaped; the kernel releases a dead
 // holder's slot flock, so neither wedges the queue. The wait deadline starts
-// on entry, before the mutex is taken.
-func lockHost(stderr io.Writer) (func(), error) {
+// on entry, before the mutex is taken. The held slot file is returned
+// alongside unlock (it stays open until unlock is called); it is nil on
+// every error path.
+func lockHost(stderr io.Writer) (unlock func(), slot *os.File, err error) {
 	wait := lockWait()
 	deadline := time.Now().Add(wait)
 	p, err := lockPath()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	qd := queueDir(p)
 	if err := os.MkdirAll(qd, 0o700); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	busy := func() error {
 		return fmt.Errorf("all %d oxred run slots are busy (%s); gave up after %s: wait for a run to finish or raise OXRED_LOCK_WAIT", lockSlots(), p, wait)
 	}
 	mu, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := lockMutex(mu, deadline); err != nil {
 		mu.Close()
 		if errors.Is(err, errMutexTimeout) {
-			return nil, busy()
+			return nil, nil, busy()
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	ticket, tf, err := takeTicket(qd)
 	_ = syscall.Flock(int(mu.Fd()), syscall.LOCK_UN)
 	if err != nil {
 		mu.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	drop := func() { _ = os.Remove(filepath.Join(qd, ticket)); tf.Close(); mu.Close() }
 	said := false
 	for {
-		slot, err := tryHeadSlot(p, qd, mu, ticket, deadline)
-		if errors.Is(err, errMutexTimeout) {
+		held, herr := tryHeadSlot(p, qd, mu, ticket, deadline)
+		if errors.Is(herr, errMutexTimeout) {
 			drop()
-			return nil, busy()
+			return nil, nil, busy()
 		}
-		if err != nil {
+		if herr != nil {
 			drop()
-			return nil, err
+			return nil, nil, herr
 		}
-		if slot != nil {
+		if held != nil {
 			_ = os.Remove(filepath.Join(qd, ticket))
 			tf.Close()
-			return func() { _ = syscall.Flock(int(slot.Fd()), syscall.LOCK_UN); slot.Close(); mu.Close() }, nil
+			slot = held
+			return func() { _ = syscall.Flock(int(slot.Fd()), syscall.LOCK_UN); slot.Close(); mu.Close() }, slot, nil
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			drop()
-			return nil, busy()
+			return nil, nil, busy()
 		}
 		if !said {
 			fmt.Fprintf(stderr, "oxred: waiting for an oxred run slot (lock %s, up to %s)\n", p, wait)
@@ -368,12 +424,120 @@ func lockHost(stderr io.Writer) (func(), error) {
 // bytes are made terminal-safe here, at the writer, as writeHuman does for the
 // human report; in-memory data stays raw (classification, the repeated-error
 // key and the history read the raw text).
+//
+// sanitiseJSON is many-to-one on object keys too, so after sanitising the
+// document is checked for two keys of one object collapsing to the same
+// string: a collision is an error, never a silent overwrite.
 func marshalReport(v any) ([]byte, error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return nil, err
 	}
-	return sanitiseJSON(b)
+	b, err = sanitiseJSON(b)
+	if err != nil {
+		return nil, err
+	}
+	if err := rejectDuplicateKeys(b); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// finalReport marshals the run report. When it cannot be written as built
+// (object keys collide after sanitising), the run ends as ERROR and the report
+// is replaced, in place, by one made of the run's identity and the error only:
+// no field holding keys derived from the input (per-run unit errors, holdout
+// tests) survives, so the printed verdict, the --json file, the history row and
+// the exit code agree. The error is returned beside the reduced report; the
+// bytes are nil only when even that cannot be written.
+func finalReport(ctx context.Context, rep *report) ([]byte, error) {
+	b, err := marshalReport(rep)
+	if err == nil {
+		return b, nil
+	}
+	class, brief := classifyError(ctx, err)
+	*rep = report{
+		Tool:        rep.Tool,
+		Repo:        rep.Repo,
+		BaseRef:     rep.BaseRef,
+		Head:        rep.Head,
+		MergeBase:   rep.MergeBase,
+		Verdict:     "ERROR",
+		ExitCode:    exitCodes["ERROR"],
+		ReasonClass: class,
+		Error:       err.Error(),
+		DurationS:   rep.DurationS,
+		Sandbox:     rep.Sandbox,
+		Gates:       rep.Gates,
+		RunDir:      rep.RunDir,
+		stage:       rep.stage,
+		brief:       brief,
+	}
+	reduced, rerr := marshalReport(rep)
+	if rerr != nil {
+		return nil, rerr
+	}
+	return reduced, err
+}
+
+// rejectDuplicateKeys refuses a sanitised JSON document whose any object
+// (at any depth, inside arrays included) holds the same key twice: after
+// sanitiseJSON those keys are indistinguishable to a consumer decoding the
+// document. It walks the token stream with a per-object seen-set.
+func rejectDuplicateKeys(b []byte) error {
+	type frame struct {
+		isObject  bool
+		expectKey bool
+		seen      map[string]bool
+	}
+	var stack []frame
+	top := func() *frame {
+		if len(stack) == 0 {
+			return nil
+		}
+		return &stack[len(stack)-1]
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("sanitise report: %w", err)
+		}
+		if d, ok := tok.(json.Delim); ok {
+			switch d {
+			case '{':
+				stack = append(stack, frame{isObject: true, expectKey: true, seen: map[string]bool{}})
+			case '[':
+				stack = append(stack, frame{})
+			case '}', ']':
+				stack = stack[:len(stack)-1]
+				if f := top(); f != nil && f.isObject {
+					f.expectKey = true // the nested value just ended
+				}
+			}
+			continue
+		}
+		f := top()
+		if f == nil || !f.isObject {
+			continue
+		}
+		if !f.expectKey {
+			f.expectKey = true // a value string, number, bool or null just ended
+			continue
+		}
+		s, ok := tok.(string)
+		if !ok {
+			continue // a key that is not a string cannot come from json.MarshalIndent
+		}
+		if f.seen[s] {
+			return fmt.Errorf("sanitise report: object key %q: keys collided after sanitising", s)
+		}
+		f.seen[s] = true
+		f.expectKey = false
+	}
 }
 
 // sanitiseJSON applies terminalSafe to every string literal of a JSON

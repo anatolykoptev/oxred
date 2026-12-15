@@ -101,6 +101,60 @@ func TestNoHistoryWritesNothing(t *testing.T) {
 	}
 }
 
+// A run that cannot take the host lock is an ERROR about the caller's
+// environment, and the history records it like any other ERROR: one row with
+// class env_setup and fixed text naming the wait, not the lock path or the
+// run that holds a slot. A --no-history run stays empty.
+// Mutation: skip recordRun in runMain's lock error branch and this fails.
+func TestLockFailureRecordsHistory(t *testing.T) {
+	lock := lockTestEnv(t)
+	t.Setenv("OXRED_SLOTS", "1")
+	unlock, _, err := lockHost(io.Discard)
+	if err != nil {
+		t.Fatalf("hold the only slot: %v", err)
+	}
+	defer unlock()
+	t.Setenv("OXRED_LOCK_WAIT", "50ms")
+
+	repo := t.TempDir()
+	args := func(h string, extra ...string) []string {
+		base := []string{"--repo", repo, "--base", "base", "--head", "head", "--history", h}
+		return append(base, extra...)
+	}
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	var stderr bytes.Buffer
+	if code := realMain(args(h), &bytes.Buffer{}, &stderr); code != exitCodes["ERROR"] {
+		t.Fatalf("exit %d, want ERROR (%d); stderr:\n%s", code, exitCodes["ERROR"], stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "oxred: lock:") {
+		t.Errorf("stderr does not name the lock failure:\n%s", stderr.String())
+	}
+	recs, bad, err := readHistory(h)
+	if err != nil || bad != 0 || len(recs) != 1 {
+		t.Fatalf("records=%d bad=%d err=%v", len(recs), bad, err)
+	}
+	r := recs[0]
+	if r.Verdict != "ERROR" || r.ExitCode != exitCodes["ERROR"] || r.ReasonClass != classEnvSetup {
+		t.Errorf("record = %+v, want ERROR/env_setup", r)
+	}
+	if r.Reason != briefLock {
+		t.Errorf("reason = %q, want the fixed %q", r.Reason, briefLock)
+	}
+	if strings.Contains(string(r.Reason), lock) || strings.Contains(string(r.Reason), filepath.Dir(lock)) {
+		t.Errorf("reason names the lock path: %q", r.Reason)
+	}
+
+	// --no-history keeps the run unchanged: the same ERROR, and no file.
+	h2 := filepath.Join(t.TempDir(), "h2.jsonl")
+	var stderr2 bytes.Buffer
+	if code := realMain(args(h2, "--no-history"), &bytes.Buffer{}, &stderr2); code != exitCodes["ERROR"] {
+		t.Errorf("--no-history exit %d, want ERROR (%d)", code, exitCodes["ERROR"])
+	}
+	if _, err := os.Stat(h2); !os.IsNotExist(err) {
+		t.Errorf("--no-history wrote %s (%v)", h2, err)
+	}
+}
+
 // A history that cannot be written warns once and leaves the verdict and the
 // exit code exactly as a run without history gives them.
 func TestHistoryFailureKeepsVerdictAndExit(t *testing.T) {
@@ -199,6 +253,26 @@ func TestImportDedups(t *testing.T) {
 	}
 	if got.PR != 12 || got.Source != "import" || got.TS != "2026-12-01T09:00:00Z" || got.Findings["weakened_assert"] != 1 || got.TestsByVerdict["NOT_RED"] != 1 {
 		t.Errorf("imported record: %+v", got)
+	}
+}
+
+func TestStatsImportRequiresImportOwner(t *testing.T) {
+	var out, errb bytes.Buffer
+	h := filepath.Join(t.TempDir(), "h.jsonl")
+	code := statsMain([]string{"--history", h, "--import", t.TempDir()}, &out, &errb)
+	if code != exitCodes["USAGE"] {
+		t.Errorf("code = %d, want %d (USAGE)", code, exitCodes["USAGE"])
+	}
+	if !strings.Contains(errb.String(), "--import-owner") {
+		t.Errorf("stderr = %q, want --import-owner", errb.String())
+	}
+	if _, err := os.Stat(h); err == nil {
+		t.Error("history file was created")
+	}
+	out.Reset()
+	errb.Reset()
+	if code := statsMain([]string{"--history", h, "--import", t.TempDir(), "--import-owner", "acme"}, &out, &errb); code != 0 {
+		t.Errorf("with --import-owner: code = %d, want 0 (stderr %q)", code, errb.String())
 	}
 }
 
@@ -384,6 +458,70 @@ func TestHistoryAtHostLockIsUsageError(t *testing.T) {
 	}
 }
 
+// Once a slot is held, a history path that is a hard link to it is the same
+// file by inode, whatever name refuseAliasedPaths could see before the run.
+// Mutation: drop the os.SameFile check in refuseHeldSlot and this test fails.
+func TestHeldSlotAliasIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OXRED_LOCK", filepath.Join(dir, "lock"))
+	t.Setenv("OXRED_SLOTS", "1")
+	unlock, slot, err := lockHost(io.Discard)
+	if err != nil {
+		t.Fatalf("lockHost: %v", err)
+	}
+	defer unlock()
+	alias := filepath.Join(dir, "alias.jsonl")
+	if err := os.Link(filepath.Join(dir, "lock.0"), alias); err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if !refuseHeldSlot(slot, alias, false, &buf) {
+		t.Errorf("refuseHeldSlot(alias) = false, want true (stderr %q)", buf.String())
+	}
+	if !strings.Contains(buf.String(), "same file") {
+		t.Errorf("stderr %q, want it to contain %q", buf.String(), "same file")
+	}
+	other := filepath.Join(dir, "other.jsonl")
+	if err := os.WriteFile(other, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if refuseHeldSlot(slot, other, false, &buf) {
+		t.Errorf("refuseHeldSlot(other) = true, want false")
+	}
+	if refuseHeldSlot(slot, filepath.Join(dir, "missing.jsonl"), false, &buf) {
+		t.Errorf("refuseHeldSlot(missing) = true, want false")
+	}
+	if refuseHeldSlot(slot, alias, true, &buf) {
+		t.Errorf("refuseHeldSlot(alias, noHistory) = true, want false")
+	}
+}
+
+// With no slot file yet, refuseAliasedPaths cannot see that LOCK.0 names
+// lock.0 on a case-insensitive volume (both stats fail before the run), so
+// the held slot must be refused after lockHost. --prod names a file the diff
+// does not change, so that a run without the check stops at its own USAGE
+// error (a different stderr message) instead of deadlocking in the history
+// append. Mutation: drop the refuseHeldSlot call in runMain and this test
+// fails by assertion on a case-insensitive volume.
+func TestHeldSlotCaseInsensitiveHistoryIsUsageError(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "x"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "X")); err != nil {
+		t.Skip("temp dir is case-sensitive")
+	}
+	f := newFixture(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n", "a.go": "package x\n"}, map[string]string{"a.go": "package x\n\nfunc F() int { return 1 }\n"})
+	t.Setenv("OXRED_LOCK", filepath.Join(dir, "lock"))
+	t.Setenv("OXRED_SLOTS", "1")
+	t.Setenv("OXRED_LOCK_WAIT", "5s")
+	var stderr bytes.Buffer
+	code := realMain([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--history", filepath.Join(dir, "LOCK.0"), "--prod", "no-such-file.go"}, &bytes.Buffer{}, &stderr)
+	if code != exitCodes["USAGE"] || !strings.Contains(stderr.String(), "same file") {
+		t.Errorf("--history LOCK.0 at the held slot: exit %d, stderr %q", code, stderr.String())
+	}
+}
+
 // Creating the history directory must not rescue a --json path in it: the
 // exit code is the one --no-history gives.
 func TestHistoryDoesNotChangeSummaryWriteOutcome(t *testing.T) {
@@ -460,14 +598,18 @@ func TestReadHistoryCountsBadTimestamp(t *testing.T) {
 	}
 }
 
-// A GitHub observation of a head is not a run: a real summary for that head is
-// still imported.
-func TestImportIgnoresObservationsWhenDeduping(t *testing.T) {
+// Observations and dispatches leave room for the first run at the same head.
+func TestHistoryImportDedupesOnlyRuns(t *testing.T) {
 	dir, h := t.TempDir(), filepath.Join(t.TempDir(), "h.jsonl")
 	writeSummary(t, dir, "my-repo-12.json", "NOT_RED", "aaa", time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
 	obs := rec("my-repo", 12, "aaa", "NOT_RED", "2026-12-01T08:00:00Z")
 	obs.Source, obs.PRState = sourceObserved, prOpen
 	if err := appendHistory(h, obs); err != nil {
+		t.Fatal(err)
+	}
+	attempt := rec("my-repo", 12, "aaa", "", "2026-12-01T08:30:00Z")
+	attempt.Source, attempt.Trigger = sourceAttempt, triggerRecheck
+	if err := appendHistory(h, attempt); err != nil {
 		t.Fatal(err)
 	}
 	if added, _, dup, err := importSummaries(dir, h, ""); err != nil || added != 1 || dup != 0 {
@@ -493,7 +635,9 @@ func TestPRRepoFromURL(t *testing.T) {
 // checkout's origin names); the history records the PR under that repo.
 func TestPRRunIsRecordedUnderTheRepoGhResolved(t *testing.T) {
 	bin := t.TempDir()
-	script := "#!/bin/sh\necho '{\"baseRefOid\":\"b1\",\"headRefOid\":\"h1\",\"url\":\"https://github.com/upstream/widget/pull/7\"}'\n"
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = api ]; then echo '{\"ref\":\"refs/heads/main\",\"object\":{\"sha\":\"b1\"}}'; exit 0; fi\n" +
+		"echo '{\"baseRefName\":\"main\",\"baseRefOid\":\"b1\",\"headRefOid\":\"h1\",\"url\":\"https://github.com/upstream/widget/pull/7\"}'\n"
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
