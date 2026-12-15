@@ -186,6 +186,23 @@ jobs:
           test "${{ steps.directory_collision.outcome }}" = failure
           test "${{ steps.directory_collision.outputs.exit-code }}" = 2
           jq -e '.v and (.tests | type == "number")' out.json/report.json
+      - name: Link a JSON path to the missing text report
+        run: ln -s alias.txt alias.json
+      - name: Run with a dangling report link
+        id: dangling
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ env.OXRED_VERSION }}
+          args: --no-history
+          json-path: alias.json
+      - name: Assert the link was never followed
+        run: |
+          test "${{ steps.dangling.outcome }}" = failure
+          test "${{ steps.dangling.outputs.exit-code }}" = 2
+          test ! -e alias.txt
       - name: Write the NOT_RED fixture head
         run: |
           set -euo pipefail

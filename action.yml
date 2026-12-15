@@ -162,7 +162,7 @@ runs:
         esac
         filename="${json##*/}"
         report="${json%/*}/${filename%.*}.txt"
-        if [[ "$report" == "$json" || "$report" -ef "$json" || -d "$json" || -d "$report" ]]; then
+        if [[ "$report" == "$json" || "$report" -ef "$json" ]]; then
           echo "::error::oxred: JSON and text reports need distinct file paths"
           exit_with 2
         fi
@@ -223,6 +223,14 @@ runs:
         # second --json in args would redirect the report, and the run then
         # fails below for want of a readable verdict.
         if [ -s "$run_json" ]; then
+          # History creation may have changed the filesystem. Only write
+          # ordinary files, and never follow a dangling destination link.
+          for dest in "$json" "$report"; do
+            if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then
+              echo "::error::oxred: report destinations must be regular files, not links"
+              exit_with 2
+            fi
+          done
           # Older CLIs cannot identify the history path. Only create new
           # files in that case, never overwrite a pre-existing destination.
           # Redirect to each exact name. A directory created during
@@ -231,6 +239,7 @@ runs:
             if (( ${#publish_args[@]} == 0 )); then set -C; fi
             cat "$run_json" > "$json" && cat "$run_report" > "$report"
           ) || exit_with 2
+          cmp -s "$run_json" "$json" || exit_with 2
         fi
         cat "$run_report"
         {
