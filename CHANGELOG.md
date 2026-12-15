@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.11](https://github.com/anatolykoptev/oxred/compare/v0.2.10...v0.2.11) (2026-12-15)
+
+
+### Added
+
+* run test commands through a repository wrapper pinned to the base commit ([#145](https://github.com/anatolykoptev/oxred/issues/145)) ([e1c9124](https://github.com/anatolykoptev/oxred/commit/e1c9124c31c37e16a55494f64394194bc4e0491b))
+
 ## [0.2.10](https://github.com/anatolykoptev/oxred/compare/v0.2.9...v0.2.10) (2026-12-15)
 
 
