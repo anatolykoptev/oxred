@@ -231,7 +231,7 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 	hist := fs.String("history", "", "history file (default: $OXRED_HISTORY, else the OS state directory)")
 	since := fs.String("since", "", "only runs on or after this date (YYYY-MM-DD or RFC 3339)")
 	repo := fs.String("repo", "", "only this repo (owner/name; a bare name takes the --import-owner owner)")
-	owner := fs.String("import-owner", "", "owner for bare repo names (imports, older records, --repo); default: the owner of this directory's origin remote")
+	owner := fs.String("import-owner", "", "owner for bare repo names (required with --import; without --import, --repo and older records default to this directory's origin owner)")
 	agent := fs.String("agent", "", "only PRs written by this agent (the --agent of the runs; \"unspecified\" for runs without one)")
 	prFlag := fs.String("pr", "", "print the timeline of one PR, owner/name#N, instead of the totals")
 	asJSON := fs.Bool("json", false, "print JSON")
@@ -244,6 +244,10 @@ func statsMain(args []string, stdout, stderr io.Writer) int {
 	}
 	if fs.NArg() > 0 {
 		fmt.Fprintln(stderr, "oxred stats: unexpected argument", fs.Arg(0))
+		return exitCodes["USAGE"]
+	}
+	if *imp != "" && *owner == "" {
+		fmt.Fprintln(stderr, "oxred stats: --import needs --import-owner OWNER (the owner of the repos named in the summaries)")
 		return exitCodes["USAGE"]
 	}
 	var sinceT time.Time
