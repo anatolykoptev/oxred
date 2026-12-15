@@ -40,6 +40,10 @@ jobs:
           git config user.name "oxred action selftest"
           git config user.email "selftest@oxred.invalid"
           git switch -c action-selftest
+          mkdir -p .oxred
+          printf '%s\n' '[[rules]]' 'id = "event-title"' 'kind = "title"' 'pattern = ".+"' > .oxred/policy.toml
+          git add .oxred/policy.toml
+          git commit -m "fixture: exercise the event title rule"
           echo "BASE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Write the RED fixture head
         run: |
@@ -91,6 +95,9 @@ jobs:
       - name: Assert the RED verdict
         run: |
           set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            jq -e 'any(.policy[]; .id == "event-title" and .ok and (.message // "") == "")' oxred-red.json
+          fi
           verdict="$(jq -r .verdict oxred-red.json)"
           if [ "$verdict" != "RED" ]; then
             echo "want verdict RED, got $verdict"

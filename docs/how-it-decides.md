@@ -8,8 +8,9 @@
 
 Tests come from the diff, never from the author: test functions added
 or changed between merge-base and head (Go: `go/ast` over `func TestX(t
-*testing.T)`; Python: `ast`; TypeScript: the repository's TypeScript compiler API over
-`it`/`test` inside `describe`), plus tests in the same scope that use a test
+*testing.T)`; Python: `ast`; TypeScript: the repository's TypeScript compiler API
+(or oxred's pinned TypeScript 6 when the repository's has no stable JS compiler
+API) over `it`/`test` inside `describe`), plus tests in the same scope that use a test
 helper the diff changed. A test moved unchanged to another file is not a
 target. A deleted test whose body survives (by identifier overlap) in a new
 test of the same unit is a rename; other deletions are `deleted_test`. The

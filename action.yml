@@ -126,6 +126,7 @@ runs:
         OXRED_HEAD: ${{ inputs.head }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
       run: |
         set -uo pipefail
         # A refusal before oxred runs still exposes its exit code to the caller.
@@ -160,7 +161,12 @@ runs:
             exit_with 2
             ;;
         esac
-        report="${json%.*}.txt"
+        filename="${json##*/}"
+        report="${json%/*}/${filename%.*}.txt"
+        if [[ "$report" == "$json" || "$report" -ef "$json" || -d "$json" || -d "$report" ]]; then
+          echo "::error::oxred: JSON and text reports need distinct file paths"
+          exit_with 2
+        fi
         artifact="$OXRED_ARTIFACT_NAME"
         if [ -n "$artifact" ]; then
           case "$artifact" in
@@ -193,23 +199,39 @@ runs:
         # shellcheck disable=SC2206
         extra_args=($OXRED_ARGS)
         set +f
-        # oxred resolves the history itself (--history in any spelling, its
-        # default, and --no-history) and refuses a run whose --publish path is
-        # that file. Both files this action publishes to are checked before
-        # anything is copied. An older oxred that does not know --publish
-        # refuses the flag and writes no JSON, so the copy below never happens.
-        publish_args=(--publish "$json" --publish "$report")
+        # Let the CLI check both destinations against its parsed history.
+        help=$(oxred --help 2>&1)
+        publish_args=()
+        if grep -Eq '^[[:space:]]+-publish[[:space:]]' <<< "$help"; then
+          publish_args=(--publish "$json" --publish "$report")
+        fi
         echo "oxred --repo $GITHUB_WORKSPACE --base $base --head $head --json $json${OXRED_ARGS:+ $OXRED_ARGS}"
         # Bash steps run with -e: capture the exit code instead of letting a
         # nonzero verdict end the step before fail-on has been applied.
+        # The policy stage's title rules and exempt markers match the PR title:
+        # the action runs pinned to --base/--head, so pass the event's title
+        # with --title when there is one (a push event has none, and the title
+        # rules then report as skipped). args cannot carry it: a title holds
+        # whitespace, which the args input word-splits.
+        title_args=()
+        # A pinned older CLI may predate the policy stage.
+        if [ -n "${PR_TITLE:-}" ] && grep -Eq '^[[:space:]]+-title[[:space:]]' <<< "$help"; then
+          title_args=(--title "$PR_TITLE")
+        fi
         code=0
-        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$run_json" "${publish_args[@]}" ${extra_args[@]+"${extra_args[@]}"} 2> "$run_report" || code=$?
+        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$run_json" ${publish_args[@]+"${publish_args[@]}"} ${title_args[@]+"${title_args[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2> "$run_report" || code=$?
         # The wrapper owns --repo, --base, --head, --json and --publish: a
         # second --json in args would redirect the report, and the run then
         # fails below for want of a readable verdict.
         if [ -s "$run_json" ]; then
-          cp "$run_json" "$json"
-          cp "$run_report" "$report"
+          # Older CLIs cannot identify the history path. Only create new
+          # files in that case, never overwrite a pre-existing destination.
+          if (( ${#publish_args[@]} == 0 )); then
+            (set -C; cat "$run_json" > "$json" && cat "$run_report" > "$report") || exit_with 2
+          else
+            cp "$run_json" "$json"
+            cp "$run_report" "$report"
+          fi
         fi
         cat "$run_report"
         {

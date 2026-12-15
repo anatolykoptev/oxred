@@ -47,15 +47,20 @@ func (s *source) text(start, end int) string { return string(s.blob[start:end]) 
 // mask is the file with every byte of every range replaced by a space, line
 // feeds kept, split into rows. A range is taken on trust from a parser only
 // after the file itself agrees: it lies inside the file and opens with what
-// opens a comment there. One that does not makes the whole answer unusable
-// (ok false), and the caller reads the raw diff lines instead, which is loud.
+// opens a comment (or, where the language reports them too, a literal) there.
+// One that does not makes the whole answer unusable (ok false), and the caller
+// reads the raw diff lines instead, which is loud.
 func (s *source) mask(ranges [][2]int, opens func(rest []byte) bool) (rows []string, ok bool) {
 	masked := bytes.Clone(s.blob)
 	for _, r := range ranges {
 		if !s.inside(r[0], r[1]) || !opens(s.blob[r[0]:r[1]]) {
 			return nil, false
 		}
-		for k := r[0]; k < r[1]; k++ {
+		lo, hi := r[0], r[1]
+		if c := s.blob[lo]; (c == '"' || c == '`') && hi-lo >= 2 {
+			lo, hi = lo+1, hi-1 // a string literal keeps its quotes, so the line still reads as code
+		}
+		for k := lo; k < hi; k++ {
 			if masked[k] != '\n' {
 				masked[k] = ' '
 			}
@@ -69,5 +74,33 @@ func opensSlashComment(rest []byte) bool {
 	return bytes.HasPrefix(rest, []byte("//")) || bytes.HasPrefix(rest, []byte("/*"))
 }
 
+// opensGoMasked: a range that starts a comment or a Go string literal, an
+// interpreted string ("...") or a raw string (`...`).
+func opensGoMasked(rest []byte) bool {
+	return opensSlashComment(rest) || (len(rest) > 0 && (rest[0] == '"' || rest[0] == '`'))
+}
+
 // opensHashComment: a range that starts a # comment (Python).
 func opensHashComment(rest []byte) bool { return len(rest) > 0 && rest[0] == '#' }
+
+// opensTSMasked: a range that starts a TypeScript comment, string, regular
+// expression or template literal part. A template middle or tail part starts
+// with the "}" that closes a substitution and ends with "${" or the closing
+// backtick; the substitution's own tokens are separate ranges and stay code.
+func opensTSMasked(rest []byte) bool {
+	if opensSlashComment(rest) {
+		return true
+	}
+	if len(rest) == 0 {
+		return false
+	}
+	switch rest[0] {
+	case '\'', '"', '`':
+		return true
+	case '/':
+		return true // a regular expression literal; // and /* are comments above
+	case '}':
+		return bytes.HasSuffix(rest, []byte("${")) || bytes.HasSuffix(rest, []byte("`"))
+	}
+	return false
+}
