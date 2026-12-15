@@ -12,13 +12,18 @@ on:
     branches: [main]
   pull_request:
 
+# Supersede work only for the same pull request. Keep every main push.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   actions: read
 
 jobs:
   selftest:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     env:
       # The oxred the action installs for all three runs: this commit on a
