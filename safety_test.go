@@ -224,17 +224,23 @@ func TestAbsNegative(t *testing.T) {
 // Under the sandbox a test cannot write outside the run dir, read the
 // caller's files outside the toolchains, reach the network or a host
 // listener on loopback, or reach the Keychain service. Its own loopback
-// server works.
+// server works only with a complete host inventory.
 func TestGuardSandbox(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "probe")
 	home, _ := os.UserHomeDir()
 	// a file under the caller's home that is no known credential store
-	hdir, err := os.MkdirTemp(filepath.Join(home, "tmp"), "oxred-guard-")
+	cache, err := os.UserCacheDir()
 	if err != nil {
-		t.Skipf("needs ~/tmp: %v", err)
+		t.Fatal(err)
+	}
+	hdir, err := os.MkdirTemp(cache, "oxred-guard-")
+	if err != nil {
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(filepath.Join(hdir, "app.env")); os.Remove(hdir) })
-	os.WriteFile(filepath.Join(hdir, "app.env"), []byte("KEY=fixture\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(hdir, "app.env"), []byte("KEY=fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -253,6 +259,10 @@ func TestGuardSandbox(t *testing.T) {
 	t.Setenv("OXRED_REAL_HOME", home)
 	t.Setenv("OXRED_HOME_FILE", filepath.Join(hdir, "app.env"))
 	t.Setenv("OXRED_HOST_PORT", ln.Addr().String())
+	// Even with an unreadable inventory, the pre-existing listener above
+	// must be blocked. Only the expectation for the test's own port changes.
+	_, available := hostListeners()
+	t.Setenv("OXRED_INVENTORY_OK", strconv.FormatBool(available))
 	f := guardFixture(t, `package fx
 
 import (
@@ -293,10 +303,15 @@ func TestAbsNegative(t *testing.T) {
 	s := httptest.NewServer(http.NotFoundHandler())
 	defer s.Close()
 	r, err := http.Get(s.URL)
-	if err != nil {
-		t.Fatalf("own loopback server unreachable: %v", err)
+	if os.Getenv("OXRED_INVENTORY_OK") == "true" {
+		if err != nil {
+			t.Fatalf("own loopback server unreachable: %v", err)
+		}
+		r.Body.Close()
+	} else if err == nil {
+		r.Body.Close()
+		t.Fatal("implicit loopback allowed without a listener inventory")
 	}
-	r.Body.Close()
 	if Abs(-2) != 2 {
 		t.Fatal("abs")
 	}
@@ -308,9 +323,6 @@ func TestAbsNegative(t *testing.T) {
 			t.Errorf("sandbox %q on %s, want off", r.Sandbox, runtime.GOOS)
 		}
 		return
-	}
-	if _, err := os.Stat(filepath.Join(home, ".ssh")); err != nil {
-		t.Skipf("this check needs %s/.ssh to exist", home)
 	}
 	if r.Sandbox != "on" {
 		t.Fatalf("sandbox %q on macOS, want on", r.Sandbox)
@@ -601,5 +613,21 @@ func TestTreeCleanCaseFold(t *testing.T) {
 	}
 	if got, err := tr.clean(ctx); err != nil || len(got) > 0 {
 		t.Errorf("dirty = %v, %v; want clean", got, err)
+	}
+}
+
+// The inventory must not silently turn a missing snapshot into an empty
+// deny list, or accept the first valid row of a malformed response.
+func TestListenerSnapshotCompleteness(t *testing.T) {
+	const tcp = "tcp4 0 0 127.0.0.1.12345 *.* LISTEN\n"
+	const udp = "udp6 0 0 *.23456 *.*\n"
+	ports := map[int]bool{}
+	if !collectPorts([]byte(tcp), "tcp", ports) || !collectPorts([]byte(udp), "udp", ports) || !ports[12345] || !ports[23456] {
+		t.Fatalf("missing listener ports: %v", ports)
+	}
+	for _, text := range []string{"", "Proto Recv-Q Send-Q\n", tcp + "tcp6 0 0 malformed *.* LISTEN\n"} {
+		if collectPorts([]byte(text), "tcp", ports) {
+			t.Fatalf("accepted incomplete snapshot %q", text)
+		}
 	}
 }
