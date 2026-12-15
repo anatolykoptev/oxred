@@ -1,6 +1,6 @@
 # How oxred decides
 
-**Terms.** FAIL_TO_PASS is the behaviour gate on the change's own tests: pass at head and fail when the production change is reverted. PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
+**Terms.** FAIL_TO_PASS checks the change's own tests against the [RED criteria](verdicts.md#verdicts-and-exit-codes). PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
 
 **Scope.** For Go, PASS_TO_PASS covers every package with a changed test or production file. For Python and TypeScript, it covers the changed test files only: a pre-existing test in an untouched file is not run. For Rust, it covers the Cargo package of a changed Rust file; because Rust unit tests often sit in an inline `#[cfg(test)]` module, production `.rs` files are scanned for tests as well as files classified as tests by name.
 
@@ -116,10 +116,10 @@ git in the clone (see [Safety and isolation](safety.md)).
 
 ## Line mutants
 
-After the coverage step, oxred mutates the changed lines themselves. It is a
-review-only pass beside the ladder, never a rung of it: its findings never
-change the verdict or the exit code, except through an explicit
-`--fail-on surviving_mutant`, which turns a RED into FLAGGED.
+After the coverage step, oxred mutates the changed lines themselves. A test
+that [kills a mutant twice](verdicts.md#line-mutant-evidence) can move
+from `INCONCLUSIVE` (`revert_build`) to `RED`. Survivor findings gate only
+through an explicit `--fail-on surviving_mutant`, which turns a RED into FLAGGED.
 
 Every mutation site is a node of a changed Go production file whose range
 starts on a changed line; four operator families are ported from go-mutants

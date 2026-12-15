@@ -1108,6 +1108,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			tg.tr.Reason = "passes with each new function stubbed to zero results: it does not check what they return"
 		case survived[tg.key]:
 			tg.tr.Verdict, tg.tr.Variant = vInconclusive, "mutants"
+			tg.tr.revertBuildGap = true
 			tg.tr.Reason = "revert does not build; needs a named call-site mutation. The only reverts that build (" +
 				strings.Join(builtUnits(r.rep.Mutants, tg.key), ", ") + ") leave the test passing and may not be on its path"
 		default:
@@ -1198,6 +1199,11 @@ func (r *runner) overall() (string, reasonText) {
 	case count[vRed] == n:
 		if gated := r.gatingFindings(); len(gated) > 0 {
 			return "FLAGGED", reasonf("every test is RED, but --fail-on findings fired: %s", strings.Join(gated, ", "))
+		}
+		for _, tg := range considered {
+			if strings.HasPrefix(tg.tr.Variant, lineMutantPrefix) {
+				return "RED", reasonf("all %d diff-derived test(s) fail on a revert or a confirmed line mutation", n)
+			}
 		}
 		return "RED", reasonf("all %d diff-derived test(s) fail on the reverted production code", n)
 	case count[vRed] > 0:

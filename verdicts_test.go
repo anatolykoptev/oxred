@@ -178,6 +178,50 @@ func TestFailOn(t *testing.T) {
 
 // ---- field classes ------------------------------------------------------------
 
+// The old method needs the removed field, and the test needs the new one.
+// Only Other reverts cleanly. The branch can still be mutated at head.
+func TestGoNewFieldLineMutant(t *testing.T) {
+	const base = "package fx\n\ntype Config struct{ Old bool }\nfunc (c Config) Value() int { if c.Old { return 1 }; return 0 }\nfunc Other() int { return 1 }\n"
+	const head = `package fx
+
+type Config struct{ Enabled bool }
+func (c Config) Value() int {
+	if c.Enabled {
+		return 2
+	}
+	return 0
+}
+func Other() int { return 2 }
+`
+	for _, tc := range []struct{ check, want string }{
+		{"got != 2", vRed},
+		{"got < 0", vInconclusive},
+	} {
+		f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": base}, map[string]string{
+			"m.go": head,
+			"m_test.go": `package fx
+import "testing"
+func TestValue(t *testing.T) {
+	got := (Config{Enabled: true}).Value()
+	if ` + tc.check + ` { t.Fatal(got) }
+}
+`,
+		})
+		r := f.run()
+		expect(t, r, tc.want, map[string]string{"TestValue": tc.want})
+		if tc.want == vRed {
+			if !strings.Contains(r.Reason, "line mutation") || len(r.NotGuarding) != 0 {
+				t.Errorf("unexpected RED summary: %s %v", r.Reason, r.NotGuarding)
+			}
+			if len(r.Tests) != 1 || !strings.HasPrefix(r.Tests[0].Variant, "line_mutant m.go:5:5 condition-negation/negate-condition") {
+				t.Errorf("missing deciding branch mutant: %+v", r.Tests)
+			}
+		} else if r.ReasonClass != classRevertBuild || r.LineMutants == nil || r.LineMutants.Survived == 0 {
+			t.Errorf("want revert_build with survivors, got %s %+v", r.ReasonClass, r.LineMutants)
+		}
+	}
+}
+
 // Neither the file nor the fine revert builds (the field Max was renamed);
 // the only unit that builds alone (Other) is not on the test's path. That is
 // no evidence of a weak test: INCONCLUSIVE, never NOT_RED.
@@ -189,7 +233,8 @@ func TestGoInconclusive(t *testing.T) {
 		"m.go":      "package fx\n\ntype Cfg struct{ Limit int }\n\nfunc (c Cfg) Cap() int { return c.Limit + 0 }\n\nfunc Other() int { return 2 }\n",
 		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestCap(t *testing.T) {\n\tif (Cfg{Limit: 3}).Cap() != 3 {\n\t\tt.Fatal(\"cap\")\n\t}\n}\n",
 	})
-	r := f.run()
+	expect(t, f.run(), "RED", map[string]string{"TestCap": vRed})
+	r := f.run("--no-line-mutants")
 	expect(t, r, "INCONCLUSIVE", map[string]string{"TestCap": vInconclusive})
 	if r.ExitCode != 19 {
 		t.Errorf("exit %d, want 19", r.ExitCode)
