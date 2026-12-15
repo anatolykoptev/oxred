@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.13](https://github.com/anatolykoptev/oxred/compare/v0.2.12...v0.2.13) (2026-12-15)
+
+
+### Added
+
+* confirm adapted Go tests against merge-base dependencies ([#152](https://github.com/anatolykoptev/oxred/issues/152)) ([5c4eaa0](https://github.com/anatolykoptev/oxred/commit/5c4eaa0614849b53a62d2125ffac6d4f52731523))
+
 ## [0.2.12](https://github.com/anatolykoptev/oxred/compare/v0.2.11...v0.2.12) (2026-12-15)
 
 
