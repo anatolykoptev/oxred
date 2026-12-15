@@ -178,6 +178,50 @@ func TestFailOn(t *testing.T) {
 
 // ---- field classes ------------------------------------------------------------
 
+// The old method needs the removed field, and the test needs the new one.
+// Only Other reverts cleanly. The branch can still be mutated at head.
+func TestGoNewFieldLineMutant(t *testing.T) {
+	const base = "package fx\n\ntype Config struct{ Old bool }\nfunc (c Config) Value() int { if c.Old { return 1 }; return 0 }\nfunc Other() int { return 1 }\n"
+	const head = `package fx
+
+type Config struct{ Enabled bool }
+func (c Config) Value() int {
+	if c.Enabled {
+		return 2
+	}
+	return 0
+}
+func Other() int { return 2 }
+`
+	for _, tc := range []struct{ check, want string }{
+		{"got != 2", vRed},
+		{"got < 0", vInconclusive},
+	} {
+		f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": base}, map[string]string{
+			"m.go": head,
+			"m_test.go": `package fx
+import "testing"
+func TestValue(t *testing.T) {
+	got := (Config{Enabled: true}).Value()
+	if ` + tc.check + ` { t.Fatal(got) }
+}
+`,
+		})
+		r := f.run()
+		expect(t, r, tc.want, map[string]string{"TestValue": tc.want})
+		if tc.want == vRed {
+			if !strings.Contains(r.Reason, "line mutation") || len(r.NotGuarding) != 0 {
+				t.Errorf("unexpected RED summary: %s %v", r.Reason, r.NotGuarding)
+			}
+			if len(r.Tests) != 1 || !strings.HasPrefix(r.Tests[0].Variant, "line_mutant m.go:5:5 condition-negation/negate-condition") {
+				t.Errorf("missing deciding branch mutant: %+v", r.Tests)
+			}
+		} else if r.ReasonClass != classRevertBuild || r.LineMutants == nil || r.LineMutants.Survived == 0 {
+			t.Errorf("want revert_build with survivors, got %s %+v", r.ReasonClass, r.LineMutants)
+		}
+	}
+}
+
 // Neither the file nor the fine revert builds (the field Max was renamed);
 // the only unit that builds alone (Other) is not on the test's path. That is
 // no evidence of a weak test: INCONCLUSIVE, never NOT_RED.
@@ -189,7 +233,8 @@ func TestGoInconclusive(t *testing.T) {
 		"m.go":      "package fx\n\ntype Cfg struct{ Limit int }\n\nfunc (c Cfg) Cap() int { return c.Limit + 0 }\n\nfunc Other() int { return 2 }\n",
 		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestCap(t *testing.T) {\n\tif (Cfg{Limit: 3}).Cap() != 3 {\n\t\tt.Fatal(\"cap\")\n\t}\n}\n",
 	})
-	r := f.run()
+	expect(t, f.run(), "RED", map[string]string{"TestCap": vRed})
+	r := f.run("--no-line-mutants")
 	expect(t, r, "INCONCLUSIVE", map[string]string{"TestCap": vInconclusive})
 	if r.ExitCode != 19 {
 		t.Errorf("exit %d, want 19", r.ExitCode)
@@ -283,6 +328,9 @@ func TestRustTestOnlyNoProdChange(t *testing.T) {
 	f := newFixture(t, map[string]string{
 		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
 		"src/foo.rs": "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
+		// The crate needs a target for cargo to build it at all (#96's adapter
+		// runs it); the test file is a module of the lib, so its tests collect.
+		"src/lib.rs": "#[cfg(test)]\nmod foo_tests;\n",
 	}, map[string]string{
 		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
 	})
@@ -290,24 +338,6 @@ func TestRustTestOnlyNoProdChange(t *testing.T) {
 	expect(t, r, "NO_PROD_CHANGE", nil)
 	if r.ExitCode != 20 {
 		t.Errorf("exit %d, want 20", r.ExitCode)
-	}
-}
-
-// A diff that also changes a production file keeps UNSUPPORTED: oxred has no
-// Rust adapter, so a mixed diff cannot be guarded. Mutation: the same
-// fixture returning NO_PROD_CHANGE proves the branch swallows mixed diffs.
-func TestRustMixedDiffUnsupported(t *testing.T) {
-	f := newFixture(t, map[string]string{
-		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
-		"src/foo.rs": "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
-	}, map[string]string{
-		"src/foo.rs":       "pub fn abs(x: i32) -> i32 {\n    if x < 0 { -x } else { x }\n}\n",
-		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
-	})
-	r := f.run()
-	expect(t, r, "UNSUPPORTED", nil)
-	if r.ExitCode != 15 {
-		t.Errorf("exit %d, want 15", r.ExitCode)
 	}
 }
 

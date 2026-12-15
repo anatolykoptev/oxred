@@ -2,15 +2,15 @@
 
 package main
 
-// Line mutants: a review-only mutation pass at head. Every changed Go
+// Line mutants: a mutation pass at head. Every changed Go
 // production line is mutated with one of four operator families and each
 // mutant is applied alone to the diff-derived tests that passed at head; a
 // mutant they do not kill is rechecked once against the package's whole test
 // set: a mutant no test kills is a surviving_mutant finding, one only a
 // pre-existing test kills is counted as killed_by_existing and, when that
-// holds for every survivor of a line, a possibly_duplicate_test note. The
-// pass never changes
-// the verdict or the exit code: its findings gate only through an explicit
+// holds for every survivor of a line, a possibly_duplicate_test note. Only
+// a confirmed kill by the test itself can resolve a revert-build gap.
+// Survivor findings gate only through an explicit
 // --fail-on surviving_mutant. It sits beside, not inside, the single-unit
 // mutants rung of the revert ladder (the `mutants` JSON array).
 //
@@ -46,7 +46,7 @@ import (
 // range, Content the whole edited file (imports fixed, verified to parse).
 type lineMutant struct {
 	File         string
-	Line         int
+	Line, Column int
 	Op, From, To string
 	Content      []byte
 }
@@ -283,7 +283,7 @@ func goLineMutants(filename string, src []byte, changed map[int]bool) ([]lineMut
 		if err != nil {
 			continue // the edited text does not parse: no mutant
 		}
-		out = append(out, lineMutant{File: filename, Line: ed.line, Op: ed.op,
+		out = append(out, lineMutant{File: filename, Line: ed.line, Column: ed.col, Op: ed.op,
 			From: string(src[ed.start:ed.end]), To: ed.repl, Content: content})
 	}
 	return out, nil
@@ -532,7 +532,7 @@ type lineMutKill struct {
 	tests []string
 }
 
-// lineMutants runs the review-only pass. --max-mutants caps it separately from
+// lineMutants runs the line mutation pass. --max-mutants caps it separately from
 // the single-unit rung and one --timeout bounds it: the pass stops starting
 // mutants once that long has passed and keeps what it measured. A budget stop
 // or a cancelled context returns the partial counts and nil — the verdict
@@ -675,21 +675,21 @@ func (r *runner) lineMutantsNote(res string) {
 	r.rep.Tried = append(r.rep.Tried, tried{Variant: "line_mutants", Result: res})
 }
 
-// lineMutantDynamicNote: TypeScript/Python production files in the diff have
-// no ported line operators. A second entry names the count.
+// lineMutantDynamicNote: TypeScript/Python/Rust production files in the diff
+// have no ported line operators. A second entry names the count.
 func (r *runner) lineMutantDynamicNote() {
 	n := 0
 	for _, p := range r.prod {
 		if r.status[p] != 'A' && r.status[p] != 'M' {
 			continue
 		}
-		if l := codeLang(p); l == "ts" || l == "py" {
+		if l := codeLang(p); l == "ts" || l == "py" || l == "rust" {
 			n++
 		}
 	}
 	if n > 0 {
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "line_mutants_dynamic",
-			Result: fmt.Sprintf("not run for %d TypeScript/Python production files: no line operators exist for them", n)})
+			Result: fmt.Sprintf("not run for %d TypeScript/Python/Rust production files: no line operators exist for them", n)})
 	}
 }
 
@@ -1079,7 +1079,20 @@ func (r *runner) classifyLineMutant(ctx context.Context, t *tree, id string, m l
 	if err != nil && ctx.Err() == nil {
 		return lineMutInconclusive, 0, err
 	}
-	return r.judgeLineMutant(ts, res, cand, again, err != nil)
+	kind, unconfirmed, err := r.judgeLineMutant(ts, res, cand, again, err != nil)
+	if kind == lineMutKilled {
+		for _, tg := range cand {
+			tr := tg.tr
+			// A package timeout counts in the tally, but only the test's
+			// own failure in both runs can decide its verdict.
+			if tr.Verdict == vInconclusive && tr.revertBuildGap && !tr.env &&
+				r.resultKind(tg, res) == oFail && r.resultKind(tg, again) == oFail {
+				tr.Verdict, tr.Variant = vRed, id
+				tr.Reason = "fails twice on " + id
+			}
+		}
+	}
+	return kind, unconfirmed, err
 }
 
 // judgeLineMutant is classifyLineMutant's decision over a mutant run res, its
@@ -1122,10 +1135,12 @@ func (r *runner) judgeLineMutant(ts []*target, res runResult, cand []*target, ag
 	return lineMutSurvived, len(cand), nil
 }
 
+const lineMutantPrefix = "line_mutant "
+
 // lineMutVariant names the variant of one mutant run (the #confirm run of
 // runVariant gets the same name with a #confirm suffix).
 func lineMutVariant(m lineMutant) string {
-	return fmt.Sprintf("line_mutant %s:%d %s: %s to %s", m.File, m.Line, m.Op, m.From, m.To)
+	return fmt.Sprintf(lineMutantPrefix+"%s:%d:%d %s: %s to %s", m.File, m.Line, m.Column, m.Op, m.From, m.To)
 }
 
 // buildContext asks go itself for the build context of unit's module

@@ -33,7 +33,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error, and so is the advisory-only `possibly_duplicate_test` |
 | `--no-p2p` | skip the merge-base PASS_TO_PASS run (PASS_TO_PASS means pre-existing tests passing at the merge-base and at head). This turns off two gates, REGRESSION and the runner-side unidentified-test check (an assertion the diff itself shows no named test owns still ends the run as `UNSUPPORTED`); the JSON says `"gates": "off: ..."` and the text report prints it |
 | `--no-coverage` | skip the coverage run of the changed lines; the JSON reports `"coverage": {"supported": false, "reason": "off: --no-coverage"}` and nothing is measured |
-| `--no-line-mutants` | skip the review-only line mutant pass of the changed Go production lines |
+| `--no-line-mutants` | skip mutations of changed Go production lines, including [revert-build decisions](verdicts.md#line-mutant-evidence) |
 | `--loopback-port N` | under the sandbox, let test code reach this loopback port even though something on the host listens there (repeatable, comma list). By default loopback ports without a host listener are open so tests can use their own servers |
 | `--no-sandbox` | run test code without `sandbox-exec` on macOS (the JSON records `sandbox: off`) |
 | `--history PATH` | append a one-line record of this run to PATH (see [Run history](history.md)); default `OXRED_HISTORY`, else the OS state directory |
@@ -117,7 +117,7 @@ Any further array elements are literal arguments. Oxred appends the resolved tes
 
 The wrapper runs once per test command, including base, head, retries, reverts, mutants and coverage for Go, pytest and Vitest. Parsers and toolchain probes run directly. Setup counts toward the command timeout. A fresh database per invocation keeps writes from influencing repeat runs. A command wrapper can tear down its database as soon as its child exits, so oxred cannot reuse that child's environment for later variants.
 
-The wrapper and tests share the same sandbox. On macOS they can use a Unix socket inside the run directory or start a server on an unused loopback port. The host Docker socket stays blocked. For container-backed tests, provision a disposable database outside oxred and pass `--loopback-port N` for only its published loopback port. All test code can reach that port. Give each invocation a fresh database or schema on that server.
+The wrapper and tests share the same sandbox. On macOS they can use a Unix socket inside the run directory or start a server on an unused loopback port when the host listener inventory is complete. Otherwise only explicit `--loopback-port` entries are available. The host Docker socket stays blocked. For container-backed tests, provision a disposable database outside oxred and pass `--loopback-port N` for only its published loopback port. All test code can reach that port. Give each invocation a fresh database or schema on that server.
 
 ## `oxred stats`
 

@@ -170,7 +170,7 @@ type coverResult struct {
 
 // coverLang maps an adapter to the code language of the production files it
 // can cover.
-var coverLang = map[string]string{"go": "go", "vitest": "ts", "pytest": "py"}
+var coverLang = map[string]string{"go": "go", "vitest": "ts", "pytest": "py", "rust": "rust"}
 
 // headPassing: the targets whose two head runs both passed. Their tests are
 // the diff-derived tests re-run with coverage at head.

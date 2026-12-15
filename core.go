@@ -55,6 +55,8 @@ type runCtx struct {
 	wtReal         string
 	head, base, mb string
 	bl             *blobs
+	changes        []change
+	rust           bool // the Rust adapter is among the selected adapters
 	iso            *isolation
 	// mutTimeout: the go test -timeout of the line mutant pass's mutant runs,
 	// scaled from the measured head run (runLineMutants); 0 = the --timeout
@@ -132,7 +134,7 @@ func (rc *runCtx) procTimeout() time.Duration {
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
 
-var allAdapters = []adapter{goAdapter{}, vitestAdapter{}, pytestAdapter{}}
+var allAdapters = []adapter{goAdapter{}, vitestAdapter{}, pytestAdapter{}, rustAdapter{}}
 
 func adapterByName(n string) adapter {
 	for _, a := range allAdapters {
@@ -170,6 +172,7 @@ type testReport struct {
 	env bool
 	// envBrief is the history's fixed text for an env gap (reasonText).
 	envBrief       reasonText
+	revertBuildGap bool // only a failed revert build permits line evidence
 	body, baseBody string
 	file           string
 }
@@ -206,7 +209,7 @@ type mutantReport struct {
 	Survived []string `json:"survived,omitempty"`
 }
 
-// lineMutantReport counts the review-only line mutation pass: Generated is
+// lineMutantReport counts the line mutation pass: Generated is
 // before the cap, Tried the mutants actually run (killed +
 // killed_by_existing + survived + not_built + inconclusive). Separate from
 // the single-unit `mutants` array; omitted when the pass did not run.
@@ -474,7 +477,8 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if r.changes, err = changedFiles(ctx, o.repo, mb, head); err != nil {
 		return rep, err
 	}
-	if err := r.classifyFiles(); err != nil {
+	r.rc.changes = r.changes
+	if err := r.classifyFiles(ctx); err != nil {
 		return rep, err
 	}
 	rep.stage = stagePolicy
@@ -501,7 +505,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 			if len(r.prod) == 0 {
 				return r.finish("NO_PROD_CHANGE", noProdReason), nil
 			}
-			return r.finish("UNSUPPORTED", "the changed tests are in a language oxred has no adapter for (Swift, Rust, ...)"), nil
+			return r.finish("UNSUPPORTED", "the changed tests are in a language oxred has no adapter for (Swift, Kotlin, ...)"), nil
 		}
 		return r.finish("NO_TESTS", "the diff changes no test file of a supported runner"), nil
 	}
@@ -550,6 +554,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 	}
 	rep.stage = stageSetup
+	r.rc.rust = containsAdapter(r.ads, "rust")
 	if err := r.rc.prepareWrapper(ctx); err != nil {
 		return rep, err
 	}
@@ -574,6 +579,9 @@ func run(ctx context.Context, o *options) (*report, error) {
 			}
 		}
 		rep.Setup = append(rep.Setup, goModDownload(ctx, r.rc.iso, t.dir, baseMods)...)
+	}
+	if r.rc.rust {
+		rep.Setup = append(rep.Setup, cargoFetch(ctx, r.rc.iso, t.dir)...)
 	}
 	rep.stage = stageIdentify
 	if err := r.identify(ctx); err != nil {
@@ -617,10 +625,8 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.coverage(ctx, t); err != nil {
 		return rep, err
 	}
-	// The line mutants run after the coverage pass and before overall(): they
-	// never change the verdict already decided, their surviving_mutant findings
-	// gate only through an explicit --fail-on, and a runner error here is an
-	// ERROR like any other.
+	// A confirmed line mutant kill can resolve a revert-build gap before
+	// overall() aggregates the test verdicts and applies --fail-on.
 	rep.stage = stageMutants
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
@@ -651,7 +657,7 @@ func (r *runner) policyVerdict(verdict string, reason reasonText) (string, reaso
 	return "POLICY_FAIL", reasonf("%d of %d rule(s) in %s failed: %s", len(ids), len(r.rep.Policy), policyConfigPath, strings.Join(ids, ", "))
 }
 
-func (r *runner) classifyFiles() error {
+func (r *runner) classifyFiles(ctx context.Context) error {
 	narrow := r.rc.opt.prod
 	used := map[string]bool{}
 	adSet := map[string]bool{}
@@ -668,6 +674,14 @@ func (r *runner) classifyFiles() error {
 		case roleKept:
 			r.rep.KeptFiles = append(r.rep.KeptFiles, c.Path)
 		default:
+			if strings.HasSuffix(c.Path, ".rs") && c.Status != 'D' {
+				for _, sha := range []string{r.rc.head, r.rc.mb} {
+					if src, ok := r.rc.bl.get(ctx, sha, c.Path); ok && len(rustScan(src).tests) > 0 {
+						adSet["rust"] = true
+						break
+					}
+				}
+			}
 			if len(narrow) > 0 {
 				ok := false
 				for _, n := range narrow {
