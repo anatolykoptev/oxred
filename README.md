@@ -51,7 +51,7 @@ The JSON summary goes to stdout (or to `--json`), and a short human report goes 
 
 `oxred recheck` re-runs the PRs that were flagged after a fix push and records what became of the rest; `oxred stats` then reports how each flagged PR ended and on which attempt each came clean, and breaks the runs that gave no verdict on the change down by reason (see the [CLI reference](docs/cli.md#oxred-recheck) and [run history](docs/history.md)).
 
-An exit code of 0 is the `RED` verdict: every non-exempt diff-derived test failed on the reverted production code, twice, by a real test failure. Every other verdict is nonzero; read the [verdict reference](docs/verdicts.md) before automating around it.
+Only [`RED`](docs/verdicts.md#verdicts-and-exit-codes) exits with code 0.
 
 On GitHub, the [composite action](docs/github-action.md) runs this check from a pull request workflow. Runs that share a lock path queue in arrival order and are admitted `OXRED_SLOTS` at a time (default 2); see the [CLI reference](docs/cli.md).
 

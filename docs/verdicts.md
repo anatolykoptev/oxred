@@ -21,7 +21,7 @@
 | 2 | `USAGE` | bad arguments |
 | 3 | `ERROR` | git/tool failure, or a test wrote into the tree (the JSON carries `error`) |
 
-FAIL_TO_PASS is the behaviour gate on the change's own tests: pass at head and fail when the production change is reverted. PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
+FAIL_TO_PASS checks the change's own tests against the [RED criteria](verdicts.md#verdicts-and-exit-codes). PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
 
 `overall()` applies this precedence exactly:
 
@@ -54,7 +54,7 @@ When a Go test would be `INCONCLUSIVE` with `reason_class: revert_build`,
 oxred can decide it `RED` using a mutation on a changed production line.
 The same diff-derived test must fail on that mutant twice, in the initial
 run and its confirmation. The first such kill supplies `decided_by`, for
-example `line_mutant m.go:5 condition-negation/negate-condition: c.Enabled to !(c.Enabled)`.
+example `line_mutant m.go:5:5 condition-negation/negate-condition: c.Enabled to !(c.Enabled)`.
 
 A kill by another test, including a pre-existing test in the `#full`
 recheck, gives this test no credit. Neither does a package timeout without
@@ -90,7 +90,7 @@ findings still gate only through `--fail-on surviving_mutant`.
     "renamed_from": "TestOld",
     "verdict": "RED",
     "reason": "...",
-    "decided_by": "file_revert|fine_revert|mutants|line_mutant file:line operator: from to replacement",
+    "decided_by": "file_revert|fine_revert|mutants|line_mutant file:line:column operator: from to replacement",
     "head": [{"outcome": "pass", "msg": "..."}],
     "base": [{"variant": "file_revert", "outcome": "fail", "msg": "..."}],
     "reads_prod_source": true,

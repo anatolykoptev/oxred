@@ -213,7 +213,7 @@ func TestValue(t *testing.T) {
 			if !strings.Contains(r.Reason, "line mutation") || len(r.NotGuarding) != 0 {
 				t.Errorf("unexpected RED summary: %s %v", r.Reason, r.NotGuarding)
 			}
-			if len(r.Tests) != 1 || !strings.HasPrefix(r.Tests[0].Variant, "line_mutant m.go:5 condition-negation/negate-condition") {
+			if len(r.Tests) != 1 || !strings.HasPrefix(r.Tests[0].Variant, "line_mutant m.go:5:5 condition-negation/negate-condition") {
 				t.Errorf("missing deciding branch mutant: %+v", r.Tests)
 			}
 		} else if r.ReasonClass != classRevertBuild || r.LineMutants == nil || r.LineMutants.Survived == 0 {
@@ -233,6 +233,7 @@ func TestGoInconclusive(t *testing.T) {
 		"m.go":      "package fx\n\ntype Cfg struct{ Limit int }\n\nfunc (c Cfg) Cap() int { return c.Limit + 0 }\n\nfunc Other() int { return 2 }\n",
 		"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestCap(t *testing.T) {\n\tif (Cfg{Limit: 3}).Cap() != 3 {\n\t\tt.Fatal(\"cap\")\n\t}\n}\n",
 	})
+	expect(t, f.run(), "RED", map[string]string{"TestCap": vRed})
 	r := f.run("--no-line-mutants")
 	expect(t, r, "INCONCLUSIVE", map[string]string{"TestCap": vInconclusive})
 	if r.ExitCode != 19 {

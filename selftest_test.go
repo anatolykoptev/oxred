@@ -396,7 +396,7 @@ func TestGoMixedDiffTwoStubsDifferentTreesInconclusive(t *testing.T) {
 			"func TestTwoStubs(t *testing.T) {\n\tb, err := os.ReadFile(\"m.go\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
 			"\tif strings.Contains(string(b), \"return 2\") {\n\t\tif B() != 1 {\n\t\t\tt.Fatal(\"b\")\n\t\t}\n\t\treturn\n\t}\n\tif A() != 1 {\n\t\tt.Fatal(\"a\")\n\t}\n}\n",
 	})
-	r := f.run("--no-line-mutants")
+	r := f.run()
 	expect(t, r, "INCONCLUSIVE", map[string]string{"TestTwoStubs": vInconclusive})
 	// every stub record names its tree, so the two runs of one stub are told apart
 	// Mutation: drop Tree from the mutant record and this fails by assertion.

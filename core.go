@@ -171,6 +171,7 @@ type testReport struct {
 	env bool
 	// envBrief is the history's fixed text for an env gap (reasonText).
 	envBrief       reasonText
+	revertBuildGap bool // only a failed revert build permits line evidence
 	body, baseBody string
 	file           string
 }

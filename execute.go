@@ -1108,6 +1108,7 @@ func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*t
 			tg.tr.Reason = "passes with each new function stubbed to zero results: it does not check what they return"
 		case survived[tg.key]:
 			tg.tr.Verdict, tg.tr.Variant = vInconclusive, "mutants"
+			tg.tr.revertBuildGap = true
 			tg.tr.Reason = "revert does not build; needs a named call-site mutation. The only reverts that build (" +
 				strings.Join(builtUnits(r.rep.Mutants, tg.key), ", ") + ") leave the test passing and may not be on its path"
 		default:

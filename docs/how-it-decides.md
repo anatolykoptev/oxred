@@ -1,6 +1,6 @@
 # How oxred decides
 
-**Terms.** FAIL_TO_PASS is the behaviour gate on the change's own tests: pass at head and fail when the production change is reverted. PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
+**Terms.** FAIL_TO_PASS checks the change's own tests against the [RED criteria](verdicts.md#verdicts-and-exit-codes). PASS_TO_PASS is the regression gate on pre-existing tests: pass at the merge-base and still pass at head.
 
 **Scope.** For Go, PASS_TO_PASS covers every package with a changed test or production file. For Python and TypeScript, it covers the changed test files only: a pre-existing test in an untouched file is not run. For Rust, it covers the Cargo package of a changed Rust file; because Rust unit tests often sit in an inline `#[cfg(test)]` module, production `.rs` files are scanned for tests as well as files classified as tests by name.
 

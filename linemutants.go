@@ -46,7 +46,7 @@ import (
 // range, Content the whole edited file (imports fixed, verified to parse).
 type lineMutant struct {
 	File         string
-	Line         int
+	Line, Column int
 	Op, From, To string
 	Content      []byte
 }
@@ -283,7 +283,7 @@ func goLineMutants(filename string, src []byte, changed map[int]bool) ([]lineMut
 		if err != nil {
 			continue // the edited text does not parse: no mutant
 		}
-		out = append(out, lineMutant{File: filename, Line: ed.line, Op: ed.op,
+		out = append(out, lineMutant{File: filename, Line: ed.line, Column: ed.col, Op: ed.op,
 			From: string(src[ed.start:ed.end]), To: ed.repl, Content: content})
 	}
 	return out, nil
@@ -1085,7 +1085,7 @@ func (r *runner) classifyLineMutant(ctx context.Context, t *tree, id string, m l
 			tr := tg.tr
 			// A package timeout counts in the tally, but only the test's
 			// own failure in both runs can decide its verdict.
-			if tr.Verdict == vInconclusive && !tr.env &&
+			if tr.Verdict == vInconclusive && tr.revertBuildGap && !tr.env &&
 				r.resultKind(tg, res) == oFail && r.resultKind(tg, again) == oFail {
 				tr.Verdict, tr.Variant = vRed, id
 				tr.Reason = "fails twice on " + id
@@ -1140,7 +1140,7 @@ const lineMutantPrefix = "line_mutant "
 // lineMutVariant names the variant of one mutant run (the #confirm run of
 // runVariant gets the same name with a #confirm suffix).
 func lineMutVariant(m lineMutant) string {
-	return fmt.Sprintf(lineMutantPrefix+"%s:%d %s: %s to %s", m.File, m.Line, m.Op, m.From, m.To)
+	return fmt.Sprintf(lineMutantPrefix+"%s:%d:%d %s: %s to %s", m.File, m.Line, m.Column, m.Op, m.From, m.To)
 }
 
 // buildContext asks go itself for the build context of unit's module
