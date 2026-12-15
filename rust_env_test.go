@@ -122,6 +122,13 @@ func TestRustCallerCargoHomeDeniedOutsideUserDataRoots(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(run, "out"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	home := t.TempDir()
+	tc := newRustToolchain("", filepath.Join(home, "bin", "cargo"), "", "")
+	for _, grant := range tc.dirs {
+		if grant == home || grant == filepath.Dir(home) {
+			t.Fatalf("standalone cargo grants its ancestor %s", grant)
+		}
+	}
 	iso := &isolation{
 		run:             run,
 		callerCargoHome: callerHome,
@@ -132,6 +139,9 @@ func TestRustCallerCargoHomeDeniedOutsideUserDataRoots(t *testing.T) {
 	}
 	if err := iso.writeProfile(iso.rustReads(), nil); err != nil {
 		t.Fatal(err)
+	}
+	if strings.LastIndex(iso.profileBase, "(deny file-read*") < strings.LastIndex(iso.profileBase, "(allow file-read*") {
+		t.Fatal("later grants can reopen the caller cargo home")
 	}
 	prof := string(iso.profileBase)
 	if !strings.Contains(prof, "(deny file-read* (subpath "+strconv.Quote(callerHome)+"))") {
@@ -187,7 +197,7 @@ func TestRustToolchainFileWinsOverMissingDefault(t *testing.T) {
 	run := t.TempDir()
 	iso := &isolation{run: run, cargoHome: filepath.Join(run, "cargo-home"), rustupHome: t.TempDir(),
 		bins: map[string]string{"cargo": cargo}, rustTools: map[string]rustToolchain{}}
-	rc := &runCtx{wt: wt, changes: []change{{Path: "src/lib.rs", Status: 'M'}}}
+	rc := &runCtx{wt: wt, rust: true, changes: []change{{Path: "src/lib.rs", Status: 'M'}}}
 	if err := iso.resolveRustToolchains(context.Background(), rc); err != nil {
 		t.Fatalf("resolveRustToolchains = %v, want the file's toolchain", err)
 	}

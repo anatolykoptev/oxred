@@ -896,6 +896,14 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 	muts, stubbed := units1, false
 	if len(muts) == 0 {
 		muts, stubbed = stubs, true // pure-addition change: stub new functions to zero results
+	} else {
+		// Added Rust files have no hunk to revert. Include their stubs in
+		// the same budget even if an unrelated hunk builds and survives.
+		for _, m := range stubs {
+			if m.newFile && strings.HasSuffix(m.file, ".rs") {
+				muts = append(muts, m)
+			}
+		}
 	}
 	if len(muts) == 0 {
 		for _, tg := range pending {
@@ -904,45 +912,7 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 		return nil
 	}
 	_, err = r.mutantPass(ctx, t, muts, pending, stubbed, nil, "")
-	if err != nil {
-		return err
-	}
-	// An added-file Rust function's only call-site mutation is its new-file
-	// stub, but the hunk mutants of the same diff take the pass above and a
-	// hunk revert of the `pub mod` line does not build. When that leaves a
-	// test BUILD_ONLY, try the new-file stubs on the head tree: a kill is a
-	// real call-site kill of code the change adds, a survival keeps the
-	// BUILD_ONLY. Mutation: dropping this block makes
-	// TestRustAddedFileFunctionStubRed end BUILD_ONLY.
-	if len(units1) > 0 {
-		var newStubs []mutant
-		for _, m := range stubs {
-			if m.newFile {
-				newStubs = append(newStubs, m)
-			}
-		}
-		type pass struct{ verdict, variant, reason string }
-		saved := map[*target]pass{}
-		var open []*target
-		for _, tg := range pending {
-			if tg.ad.name() == "rust" && tg.tr.Verdict == vBuildOnly {
-				saved[tg] = pass{tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason}
-				open = append(open, tg)
-			}
-		}
-		if len(newStubs) > 0 && len(open) > 0 {
-			if _, err := r.mutantPass(ctx, t, newStubs, open, true, nil, "head"); err != nil {
-				return err
-			}
-			for _, tg := range open {
-				if tg.tr.Verdict != vRed {
-					p := saved[tg]
-					tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason = p.verdict, p.variant, p.reason
-				}
-			}
-		}
-	}
-	return nil
+	return err
 }
 
 func allImports(ls []string, p langPatterns) bool {

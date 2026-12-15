@@ -552,6 +552,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 	}
 	rep.stage = stageSetup
+	r.rc.rust = containsAdapter(r.ads, "rust")
 	if r.rc.iso, err = newIsolation(ctx, r.rc, run, o.noSandbox); err != nil {
 		return rep, err
 	}
@@ -571,7 +572,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 		rep.Setup = append(rep.Setup, goModDownload(ctx, r.rc.iso, t.dir, baseMods)...)
 	}
-	if containsAdapter(r.ads, "rust") {
+	if r.rc.rust {
 		rep.Setup = append(rep.Setup, cargoFetch(ctx, r.rc.iso, t.dir)...)
 	}
 	rep.stage = stageIdentify

@@ -1803,8 +1803,6 @@ func parseRustCover(ctx context.Context, data []byte, filter coverFilter) (map[s
 	return out, nil
 }
 
-// ---- toolchain resolution and the pre-sandbox fetch -------------------------------
-
 // ---- toolchain resolution ---------------------------------------------------------
 
 // rustToolchain is the toolchain one crate root runs on. Every cargo call of
@@ -1851,17 +1849,10 @@ func callerCargoHome() string {
 }
 
 // resolveRustToolchains resolves one record per crate root before the test
-// env and the sandbox profile are built. It runs only when the diff touches a
-// Rust file, so a Go-only run never probes rustup.
+// env and the sandbox profile are built. Only runs selecting the Rust
+// adapter probe rustup.
 func (iso *isolation) resolveRustToolchains(ctx context.Context, rc *runCtx) error {
-	hasRust := false
-	for _, c := range rc.changes {
-		if strings.HasSuffix(c.Path, ".rs") {
-			hasRust = true
-			break
-		}
-	}
-	if !hasRust {
+	if !rc.rust {
 		return nil
 	}
 	roots := rustPackageRoots(rc.wt)
@@ -1989,7 +1980,7 @@ func parseRustToolchain(path string, src []byte) (string, error) {
 }
 
 // rustupManagesCargo reports whether the cargo on PATH is rustup's proxy: on
-// Unix rustup installs cargo as a hardlink to the rustup binary. A standalone
+// Unix an image may preserve the hard link or copy the binary. A standalone
 // cargo (Homebrew, a test stand-in) is used directly instead.
 func rustupManagesCargo(cargo, rustup string) bool {
 	if cargo == "" || rustup == "" {
@@ -1997,7 +1988,18 @@ func rustupManagesCargo(cargo, rustup string) bool {
 	}
 	a, err1 := os.Stat(cargo)
 	b, err2 := os.Stat(rustup)
-	return err1 == nil && err2 == nil && os.SameFile(a, b)
+	if err1 != nil || err2 != nil || !a.Mode().IsRegular() || !b.Mode().IsRegular() || a.Size() != b.Size() {
+		return false
+	}
+	if os.SameFile(a, b) {
+		return true
+	}
+	proxy, err := os.ReadFile(cargo)
+	if err != nil {
+		return false
+	}
+	manager, err := os.ReadFile(rustup)
+	return err == nil && bytes.Equal(proxy, manager)
 }
 
 func (iso *isolation) resolveRustToolchain(ctx context.Context, rc *runCtx, name, rustup string, managed bool) (rustToolchain, error) {
@@ -2087,35 +2089,20 @@ func (iso *isolation) directRustToolchain(ctx context.Context) (rustToolchain, e
 
 func newRustToolchain(name, cargo, rustc, rustdoc string) rustToolchain {
 	t := rustToolchain{name: name, cargo: cargo, rustc: rustc, rustdoc: rustdoc, binDir: filepath.Dir(cargo)}
-	seen := map[string]bool{}
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		one := func(q string) {
-			q = filepath.Clean(q)
-			if !seen[q] {
-				seen[q] = true
-				t.dirs = append(t.dirs, q)
-			}
-		}
-		one(p)
-		real, err := filepath.EvalSymlinks(p)
-		if err != nil {
-			return
-		}
-		real = filepath.Clean(real)
-		one(real)
-		dir := filepath.Dir(real)
-		one(dir)
-		if filepath.Base(dir) == "bin" {
-			one(filepath.Dir(dir))
+	// A standalone tool in ~/bin never grants access to its parent.
+	// rustup returns absolute paths inside the selected toolchain. Only
+	// accept a toolchain root with the compiler's standard library layout.
+	for _, bin := range []string{cargo, rustc, rustdoc} {
+		if bin != "" {
+			t.dirs = append(t.dirs, bin)
 		}
 	}
-	add(t.binDir)
-	add(cargo)
-	add(rustc)
-	add(rustdoc)
+	if name != "" && rustc != "" {
+		root := filepath.Dir(filepath.Dir(canonPath(rustc)))
+		if info, err := os.Stat(filepath.Join(root, "lib", "rustlib")); err == nil && info.IsDir() {
+			t.dirs = append(t.dirs, root)
+		}
+	}
 	return t
 }
 
@@ -2135,7 +2122,7 @@ func (iso *isolation) checkRustCargo(ctx context.Context, t rustToolchain) error
 }
 
 func rustupEnv(iso *isolation) []string {
-	env := envDrop(cleanEnv(), "RUSTUP_TOOLCHAIN", "RUSTC", "RUSTDOC", "CARGO")
+	env := envDrop(testEnv(), "RUSTUP_TOOLCHAIN", "RUSTC", "RUSTDOC", "CARGO")
 	if iso.rustupHome != "" {
 		env = envOverlay(env, "RUSTUP_HOME="+iso.rustupHome)
 	}
@@ -2150,38 +2137,21 @@ func rustupEnv(iso *isolation) []string {
 // caller config, credentials or cache are in reach.
 func cargoFetch(ctx context.Context, iso *isolation, wt string) []string {
 	var notes []string
-	_ = filepath.WalkDir(wt, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if d.IsDir() {
-			switch d.Name() {
-			case ".git", "target", "node_modules", "vendor", "testdata":
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Name() != "Cargo.toml" {
-			return nil
-		}
-		b, err := os.ReadFile(p)
-		if err != nil || !hasCargoPackage(string(b)) {
-			return nil
-		}
+	for _, root := range rustPackageRoots(wt) {
+		p := filepath.Join(root, "Cargo.toml")
 		bin := "cargo"
 		if b := iso.bins["cargo"]; b != "" {
 			bin = b
 		}
 		env := iso.fetchEnv
-		if t, ok := iso.rustToolchainForDir(filepath.Dir(p)); ok {
+		if t, ok := iso.rustToolchainForDir(root); ok {
 			bin = t.cargo
-			env = iso.fetchEnvFor(filepath.Dir(p))
+			env = iso.fetchEnvFor(root)
 		}
 		pr, err := runProc(ctx, iso.run, env, 10*time.Minute, bin, "fetch", "--manifest-path", p)
 		if err != nil || pr.Exit != 0 {
 			notes = append(notes, fmt.Sprintf("cargo fetch in %s: %v %s", strings.TrimPrefix(filepath.Dir(p), wt), err, tail(string(pr.Stderr), 3)))
 		}
-		return nil
-	})
+	}
 	return notes
 }

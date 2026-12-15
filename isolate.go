@@ -236,11 +236,6 @@ func newIsolation(ctx context.Context, rc *runCtx, run string, noSandbox bool) (
 	extra = append(extra, iso.rustEnv()...)
 	extra = append(extra, "CARGO_TARGET_DIR="+filepath.Join(iso.cache, "cargo-target"))
 	var binDirs []string
-	for _, t := range iso.rustTools {
-		if t.binDir != "" {
-			binDirs = append(binDirs, t.binDir)
-		}
-	}
 	for _, b := range iso.bins {
 		binDirs = append(binDirs, filepath.Dir(b))
 	}
@@ -364,11 +359,22 @@ func envDrop(base []string, keys ...string) []string {
 	return out
 }
 
+func (t rustToolchain) withEnv(base []string) []string {
+	extra := t.env()
+	for _, entry := range base {
+		if path, ok := strings.CutPrefix(entry, "PATH="); ok && t.binDir != "" {
+			extra = append(extra, "PATH="+t.binDir+string(os.PathListSeparator)+path)
+			break
+		}
+	}
+	return envOverlay(base, extra...)
+}
+
 // execEnv is the test env with the toolchain of the crate in dir pinned:
 // absolute cargo/rustc/rustdoc and the explicit toolchain name.
 func (iso *isolation) execEnv(dir string) []string {
 	if t, ok := iso.rustToolchainForDir(dir); ok {
-		return envOverlay(iso.env, t.env()...)
+		return t.withEnv(iso.env)
 	}
 	return iso.env
 }
@@ -376,7 +382,7 @@ func (iso *isolation) execEnv(dir string) []string {
 // fetchEnvFor is the fetch env with the toolchain of the crate in dir pinned.
 func (iso *isolation) fetchEnvFor(dir string) []string {
 	if t, ok := iso.rustToolchainForDir(dir); ok {
-		return envOverlay(iso.fetchEnv, t.env()...)
+		return t.withEnv(iso.fetchEnv)
 	}
 	return iso.fetchEnv
 }

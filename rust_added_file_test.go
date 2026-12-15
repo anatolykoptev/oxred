@@ -15,7 +15,7 @@ func TestRustAddedFileFunctionStubRed(t *testing.T) {
 		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
 		"src/lib.rs": "pub fn unchanged(x: i32) -> i32 {\n    x\n}\n",
 	}, map[string]string{
-		"src/lib.rs":  "pub mod util;\n\npub fn unchanged(x: i32) -> i32 {\n    x\n}\n",
+		"src/lib.rs":  "pub mod util;\n\npub fn unchanged(x: i32) -> i32 {\n    x + 1\n}\n",
 		"src/util.rs": "pub fn double(x: i32) -> i32 {\n    x * 2\n}\n",
 		"tests/it.rs": "use fx::util::double;\n\n#[test]\nfn added_file_guards() {\n    assert_eq!(double(2), 4);\n}\n",
 	})
