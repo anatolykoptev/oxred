@@ -75,7 +75,7 @@ func (rustAdapter) unitAt(ctx context.Context, rc *runCtx, path string) string {
 func (rustAdapter) parse(ctx context.Context, rc *runCtx, path string, blob []byte) (parsed, error) {
 	src := newSource(blob)
 	s := rustScan(blob)
-	out := parsed{Helpers: map[string]string{}}
+	out := parsed{Helpers: map[string]string{}, RowStart: src.f.Lines()}
 	if rows, ok := src.mask(s.comments, opensSlashComment); ok {
 		out.Code = rows
 	}
@@ -96,7 +96,7 @@ func (rustAdapter) parse(ctx context.Context, rc *runCtx, path string, blob []by
 	}
 	for _, it := range s.items {
 		start, end := src.extent(it.start, it.end)
-		out.Spans = append(out.Spans, declSpan{it.name, start, end})
+		out.Spans = append(out.Spans, declSpan{Name: it.name, Start: start, End: end, StartOff: it.start, EndOff: it.end})
 		if it.hash {
 			out.Helpers[it.key] = hashText(src.text(it.start, it.end))
 		}

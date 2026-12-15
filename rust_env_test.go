@@ -22,7 +22,7 @@ import (
 // requireCargo gates the end-to-end Rust fixture runs: a missing cargo is
 // fatal in CI (as before) and a skip elsewhere; a cargo that is on PATH but
 // cannot run (a rustup shim with no default toolchain, as under a nested
-// runner with a replaced HOME) is a skip naming the reason, probed with the
+// runner with a replaced HOME) fails CI and skips locally, probed with the
 // toolchain location the adapter itself passes.
 func requireCargo(t *testing.T) {
 	t.Helper()
