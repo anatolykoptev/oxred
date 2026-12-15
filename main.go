@@ -8,6 +8,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -174,7 +175,7 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr, fv.publish...) {
 		return exitCodes["USAGE"]
 	}
-	unlock, slot, err := lockHost(stderr)
+	unlock, slot, err := lockHost(stderr, o.repo)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred: lock:", err)
 		if !fv.noHistory {
@@ -272,12 +273,12 @@ func refuseHistoryAtLock(stderr io.Writer, hp string) {
 }
 
 // refuseHeldSlot prints the same USAGE message as refuseAliasedPaths and
-// returns true when the history path is the slot file this run now holds.
+// returns true when the history path names a held slot or ticket.
 // refuseAliasedPaths runs before any slot file may exist, so on a
 // case-insensitive volume it cannot see a history path such as LOCK.0 naming
 // lock.0; now that the held slot exists, os.SameFile can.
-func refuseHeldSlot(slot *os.File, historyFlag string, noHistory bool, stderr io.Writer) bool {
-	if noHistory || slot == nil {
+func refuseHeldSlot(held []*os.File, historyFlag string, noHistory bool, stderr io.Writer) bool {
+	if noHistory || len(held) == 0 {
 		return false
 	}
 	hp, err := historyPath(historyFlag)
@@ -288,13 +289,11 @@ func refuseHeldSlot(slot *os.File, historyFlag string, noHistory bool, stderr io
 	if err != nil {
 		return false
 	}
-	slotInfo, err := slot.Stat()
-	if err != nil {
-		return false
-	}
-	if os.SameFile(slotInfo, hpInfo) {
-		refuseHistoryAtLock(stderr, hp)
-		return true
+	for _, f := range held {
+		if info, err := f.Stat(); err == nil && os.SameFile(info, hpInfo) {
+			refuseHistoryAtLock(stderr, hp)
+			return true
+		}
 	}
 	return false
 }
@@ -339,7 +338,7 @@ func lockSlots() int {
 // tests can shrink it.
 var lockPollInterval = 2 * time.Second
 
-// queueDir is the FIFO ticket directory beside the lock file.
+// queueDir is the ticket directory beside the lock file.
 func queueDir(lock string) string { return lock + ".queue" }
 
 // mutexTick is how often a run retries the queue mutex, which is only ever
@@ -349,19 +348,31 @@ const mutexTick = 20 * time.Millisecond
 // errMutexTimeout means the queue mutex stayed held past the wait deadline.
 var errMutexTimeout = errors.New("queue mutex busy")
 
-// lockHost admits one run through a FIFO queue to one of lockSlots() slot
-// files (lock.0..lock.N-1) beside the lock file. The lock file itself is
-// only the mutex over the queue: it is held for the ticket steps, never
-// while a run waits for a slot, so a waiter cannot lose the lock to a
-// later arrival: the head ticket takes the first free slot. Tickets are
-// <seq>-<pid> files; the sequence is the arrival order. A queued run holds
-// an flock on its own ticket, so a ticket nobody holds belongs to a dead run
-// (whatever its pid has become) and is reaped; the kernel releases a dead
-// holder's slot flock, so neither wedges the queue. The wait deadline starts
-// on entry, before the mutex is taken. The held slot file is returned
-// alongside unlock (it stays open until unlock is called); it is nil on
-// every error path.
-func lockHost(stderr io.Writer) (unlock func(), slot *os.File, err error) {
+// Worktrees share the Git common directory. Only a digest is stored in
+// tickets. Unknown repositories and legacy tickets retain FIFO priority.
+func queueProject(repo string) string {
+	if repo == "" || lockSlots() == 1 {
+		return ""
+	}
+	// Even a nonblocking slot attempt needs a project identity.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	common, err := gitOut(ctx, repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil || common == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(canonPath(common)))
+	return string(sum[:])
+}
+
+// The host mutex serializes ticket creation and admission. Keep a project's
+// ticket locked through the run so the same crash recovery covers active
+// and waiting runs. The separate slot flock remains the hard capacity limit.
+func lockHost(stderr io.Writer, repo ...string) (unlock func(), files []*os.File, err error) {
+	project := ""
+	if len(repo) > 0 {
+		project = queueProject(repo[0])
+	}
 	wait := lockWait()
 	deadline := time.Now().Add(wait)
 	p, err := lockPath()
@@ -390,6 +401,12 @@ func lockHost(stderr io.Writer) (unlock func(), slot *os.File, err error) {
 		return nil, nil, err
 	}
 	ticket, tf, err := takeTicket(qd)
+	if err == nil && project != "" {
+		if _, err = tf.WriteString("W" + project); err != nil {
+			_ = os.Remove(tf.Name())
+			tf.Close()
+		}
+	}
 	_ = syscall.Flock(int(mu.Fd()), syscall.LOCK_UN)
 	if err != nil {
 		mu.Close()
@@ -398,7 +415,7 @@ func lockHost(stderr io.Writer) (unlock func(), slot *os.File, err error) {
 	drop := func() { _ = os.Remove(filepath.Join(qd, ticket)); tf.Close(); mu.Close() }
 	said := false
 	for {
-		held, herr := tryHeadSlot(p, qd, mu, ticket, deadline)
+		held, herr := tryHeadSlot(p, qd, mu, tf, ticket, project, deadline)
 		if errors.Is(herr, errMutexTimeout) {
 			drop()
 			return nil, nil, busy()
@@ -408,10 +425,17 @@ func lockHost(stderr io.Writer) (unlock func(), slot *os.File, err error) {
 			return nil, nil, herr
 		}
 		if held != nil {
-			_ = os.Remove(filepath.Join(qd, ticket))
-			tf.Close()
-			slot = held
-			return func() { _ = syscall.Flock(int(slot.Fd()), syscall.LOCK_UN); slot.Close(); mu.Close() }, slot, nil
+			if project == "" {
+				_ = os.Remove(tf.Name())
+			}
+			return func() {
+				if project != "" {
+					_ = os.Remove(tf.Name())
+				}
+				held.Close()
+				tf.Close()
+				mu.Close()
+			}, []*os.File{held, tf}, nil
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -602,21 +626,31 @@ func lockMutex(mu *os.File, deadline time.Time) error {
 	}
 }
 
-// tryHeadSlot runs one queue step under the mutex: when no earlier ticket
-// belongs to a live waiter this run is the head, and it takes the first free
-// slot. (nil, nil) means the run must keep waiting.
-func tryHeadSlot(p, qd string, mu *os.File, ticket string, deadline time.Time) (*os.File, error) {
+// Choose and mark the winner under the same mutex, including when
+// multiple slots become available between polls.
+func tryHeadSlot(p, qd string, mu, tf *os.File, ticket, project string, deadline time.Time) (*os.File, error) {
 	if err := lockMutex(mu, deadline); err != nil {
 		return nil, err
 	}
 	defer func() { _ = syscall.Flock(int(mu.Fd()), syscall.LOCK_UN) }()
-	mySeq, _, _ := parseTicket(ticket)
-	if earlierLiveWaiter(qd, mySeq) {
-		return nil, nil
-	}
+	// Reserve capacity before scanning. A concurrent release must not
+	// let a stale priority decision claim the newly freed slot.
 	slot, err := takeSlot(p)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !queueTurn(qd, ticket, project) {
+		slot.Close()
+		return nil, nil
+	}
+	if project != "" {
+		if _, err = tf.WriteAt([]byte("A"), 0); err != nil {
+			slot.Close()
+			return nil, err
+		}
 	}
 	return slot, err
 }
@@ -700,37 +734,60 @@ func takeTicket(qd string) (string, *os.File, error) {
 	return name, f, nil
 }
 
-// earlierLiveWaiter reports whether a ticket older than mySeq belongs to a
-// run that is still queued; when it does not, this run is the head. It is the
-// one place that judges a ticket, and it runs under the queue mutex. A ticket
-// it cannot open is skipped: an entry it cannot judge never blocks the queue.
-// One whose flock it can take belongs to a dead run, whatever its pid has
-// become, and is removed. One held by another descriptor is a live waiter.
-// A directory it cannot read leaves the run waiting.
-func earlierLiveWaiter(qd string, mySeq int) bool {
+// queueTurn prefers the oldest waiter whose project has no active slot.
+// When all waiting projects are running, the oldest waiter gets spare
+// capacity. Never count an unlocked ticket, even if its PID was reused.
+func queueTurn(qd, mine, project string) bool {
 	tickets, err := readTickets(qd)
 	if err != nil {
-		return true
+		return false
 	}
+	active := map[string]bool{}
+	type waiter struct{ name, project string }
+	var waiting []waiter
+	// Preserve our position even if the ticket was unlinked while waiting.
+	seq, _, _ := parseTicket(mine)
+	inserted := false
 	for _, t := range tickets {
-		if t.seq >= mySeq {
-			break
+		if !inserted && t.seq >= seq {
+			waiting = append(waiting, waiter{mine, project})
+			inserted = true
+		}
+		if t.name == mine {
+			continue
 		}
 		path := filepath.Join(qd, t.name)
-		f, err := os.OpenFile(path, os.O_RDONLY, 0)
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			continue
 		}
 		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		f.Close()
-		switch {
-		case err == nil:
+		if err == nil {
 			_ = os.Remove(path)
-		case errors.Is(err, syscall.EWOULDBLOCK):
-			return true
+		}
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			var record [1 + sha256.Size]byte
+			key := ""
+			if _, err := io.ReadFull(f, record[:]); err == nil {
+				key = string(record[1:])
+			}
+			if key != "" && record[0] == 'A' {
+				active[key] = true
+			} else {
+				waiting = append(waiting, waiter{t.name, key})
+			}
+		}
+		f.Close()
+	}
+	if !inserted {
+		waiting = append(waiting, waiter{mine, project})
+	}
+	for _, w := range waiting {
+		if !active[w.project] {
+			return w.name == mine
 		}
 	}
-	return false
+	return waiting[0].name == mine
 }
 
 // parseTicket splits a ticket name into its sequence number and pid.

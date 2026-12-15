@@ -53,7 +53,7 @@ The JSON summary goes to stdout (or to `--json`), and a short human report goes 
 
 Only [`RED`](docs/verdicts.md#verdicts-and-exit-codes) exits with code 0.
 
-On GitHub, the [composite action](docs/github-action.md) runs this check from a pull request workflow. Runs that share a lock path queue in arrival order and are admitted `OXRED_SLOTS` at a time (default 2); see the [CLI reference](docs/cli.md).
+On GitHub, the [composite action](docs/github-action.md) runs this check from a pull request workflow. Runs sharing a lock path give priority to waiting projects without an active slot. Oxred admits `OXRED_SLOTS` at a time (default 2); see the [CLI reference](docs/cli.md).
 
 ## Documentation
 
