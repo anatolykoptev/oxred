@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -198,10 +199,14 @@ func linkTargets(wt string, links []string) []string {
 
 // An empty or unrecognised netstat response is not evidence that all
 // loopback ports are free. Only open implicit loopback with both snapshots.
-func hostListeners() ([]int, bool) {
+func netstatSnapshot(proto string) ([]byte, error) {
+	return exec.Command("/usr/sbin/netstat", "-an", "-p", proto).Output()
+}
+
+func hostListeners(read func(string) ([]byte, error)) ([]int, bool) {
 	seen := map[int]bool{}
 	for _, proto := range []string{"tcp", "udp"} {
-		out, err := exec.Command("/usr/sbin/netstat", "-an", "-p", proto).Output()
+		out, err := read(proto)
 		if err != nil || !collectPorts(out, proto, seen) {
 			return nil, false
 		}
@@ -222,10 +227,10 @@ func collectPorts(out []byte, proto string, seen map[int]bool) bool {
 		if len(f) == 0 || !strings.HasPrefix(f[0], proto) {
 			continue
 		}
-		if len(f) < 5 {
+		if len(f) < 5 || (proto == "tcp" && len(f) < 6) {
 			return false
 		}
-		if proto == "tcp" && !strings.Contains(sc.Text(), "LISTEN") {
+		if proto == "tcp" && f[5] != "LISTEN" {
 			continue
 		}
 		local := f[3]
@@ -351,13 +356,23 @@ func (iso *isolation) allowRead(p string) error {
 // the ephemeral range as an allow list costs 1-3 s of profile compile per
 // command). --loopback-port ports are allowed back.
 func (iso *isolation) profileNow() (string, error) {
+	return iso.profileWithSnapshot(netstatSnapshot)
+}
+
+func (iso *isolation) profileWithSnapshot(read func(string) ([]byte, error)) (string, error) {
 	var b strings.Builder
 	b.WriteString(iso.profileBase)
-	ports, ok := hostListeners()
+	ports, ok := hostListeners(read)
 	if ok {
 		b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
-	} else if iso.seq == 0 {
-		iso.notes = append(iso.notes, "host listener inventory unavailable: loopback restricted to --loopback-port")
+	} else {
+		const note = "host listener inventory unavailable: loopback restricted to --loopback-port"
+		if !slices.Contains(iso.notes, note) {
+			iso.notes = append(iso.notes, note)
+			if iso.seq > 0 {
+				fmt.Fprintln(os.Stderr, "oxred:", note)
+			}
+		}
 	}
 	for _, p := range ports {
 		fmt.Fprintf(&b, "(deny network-outbound (remote ip \"localhost:%d\"))\n", p)

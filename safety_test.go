@@ -261,7 +261,7 @@ func TestGuardSandbox(t *testing.T) {
 	t.Setenv("OXRED_HOST_PORT", ln.Addr().String())
 	// Even with an unreadable inventory, the pre-existing listener above
 	// must be blocked. Only the expectation for the test's own port changes.
-	_, available := hostListeners()
+	_, available := hostListeners(netstatSnapshot)
 	t.Setenv("OXRED_INVENTORY_OK", strconv.FormatBool(available))
 	f := guardFixture(t, `package fx
 
@@ -625,9 +625,33 @@ func TestListenerSnapshotCompleteness(t *testing.T) {
 	if !collectPorts([]byte(tcp), "tcp", ports) || !collectPorts([]byte(udp), "udp", ports) || !ports[12345] || !ports[23456] {
 		t.Fatalf("missing listener ports: %v", ports)
 	}
-	for _, text := range []string{"", "Proto Recv-Q Send-Q\n", tcp + "tcp6 0 0 malformed *.* LISTEN\n"} {
+	for _, text := range []string{"", "Proto Recv-Q Send-Q\n", tcp + "tcp6 0 0 *.34567 *.*\n", tcp + "tcp6 0 0 malformed *.* LISTEN\n"} {
 		if collectPorts([]byte(text), "tcp", ports) {
 			t.Fatalf("accepted incomplete snapshot %q", text)
+		}
+	}
+	iso := &isolation{profile: filepath.Join(t.TempDir(), "test.sb"), loopback: []int{34567}}
+	for i, input := range []string{tcp, "", ""} {
+		path, err := iso.profileWithSnapshot(func(proto string) ([]byte, error) {
+			if proto == "tcp" {
+				return []byte(input), nil
+			}
+			return []byte(udp), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rule := range []string{`(allow network-outbound (remote ip "localhost:*"))`, `(deny network-outbound (remote ip "localhost:12345"))`, `(deny network-outbound (remote ip "localhost:23456"))`} {
+			if strings.Contains(string(data), rule) != (i == 0) {
+				t.Fatalf("unexpected rules for snapshot %q: %s", input, data)
+			}
+		}
+		if !strings.Contains(string(data), `(allow network-outbound (remote ip "localhost:34567"))`) || len(iso.notes) != min(i, 1) {
+			t.Fatalf("unexpected profile or warnings: %s %v", data, iso.notes)
 		}
 	}
 }
