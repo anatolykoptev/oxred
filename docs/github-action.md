@@ -49,9 +49,9 @@ Python: set up Python and the project's venv (or pass `--python PATH`), then `ar
 | `base` | the PR's base commit from the event | The base revision to check: any commit. oxred compares `merge-base(base, head)` with `head`. The self-test workflow passes its scripted fixture commits. |
 | `head` | the PR's head commit from the event | The head revision to check: any commit. |
 | `version` | the ref the workflow pinned the action to, else the latest release | The oxred version to install: any ref `go install github.com/anatolykoptev/oxred@REF` accepts — a release tag (`v0.3.0`), a commit SHA, or `latest`. |
-| `args` | (empty) | Extra oxred flags, word-split on whitespace and passed through verbatim (e.g. `--link node_modules --agent human`). A flag value containing whitespace is not supported. The action owns `--repo`, `--base`, `--head` and `--json`: do not pass them here. |
+| `args` | (empty) | Extra oxred flags, word-split on whitespace and passed through verbatim (e.g. `--link node_modules --agent human`). A flag value containing whitespace is not supported. The action owns `--repo`, `--base`, `--head`, `--json` and `--publish`: do not pass them here. |
 | `fail-on` | every verdict that flags a problem (the exact list is the default in [action.yml](../action.yml)) | Comma-separated [verdicts](verdicts.md) that fail the job. `NO_TESTS`, `UNSUPPORTED`, `INCONCLUSIVE` and `NO_PROD_CHANGE` (nothing oxred can judge, as on a docs-only pull request) do not fail it; add them to make them. `none` fails on no verdict. `ERROR`, `USAGE` and a run that wrote no readable verdict always fail the job whatever this list says: oxred could not judge, and a tool failure is not a passing check. |
-| `json-path` | `oxred-report.json` | Where oxred writes its JSON summary, relative to the workspace. |
+| `json-path` | `oxred-report.json` | Where oxred writes its JSON summary, relative to the workspace: a plain file path with no glob characters, never the `--history` file. |
 | `artifact-name` | the JSON file's name without its extension | The name of the uploaded JSON-report artifact (no leading or trailing whitespace); the effective name, this input or the default, must be unique within a workflow run. A caller that feeds `oxred stats --import` from the artifact sets `oxred-${{ github.event.pull_request.number }}` and drops its own upload step, which would otherwise fail with HTTP 409 on the duplicate name. |
 
 ## Outputs
@@ -59,16 +59,20 @@ Python: set up Python and the project's venv (or pass `--python PATH`), then `ar
 | Output | Meaning |
 |---|---|
 | `verdict` | The run's verdict ([verdicts](verdicts.md)); empty when oxred wrote none. |
+| `path-error` | Diagnostic when the action rejects a glob in `json-path`. |
 | `exit-code` | oxred's exit code ([verdicts](verdicts.md)); 0 is `RED`. |
 
 ## What the action runs
 
 ```
-oxred --repo $GITHUB_WORKSPACE --base <base> --head <head> --json <private-report> <args>
+oxred --repo $GITHUB_WORKSPACE --base <base> --head <head> --json <private-report> \
+  --publish <json-path> --publish <text-path> <args>
 ```
 
 - `base` and `head` default to `github.event.pull_request.base.sha` and `github.event.pull_request.head.sha`, so the action needs a `pull_request` event and a checkout with `fetch-depth: 0` so both commits exist in the workspace; with neither the inputs nor the event providing them, it fails with a usage error.
-- The text report (oxred's stderr) is appended to the job summary, fenced.
+- oxred resolves the history file itself (the `--history` flag in any spelling, `OXRED_HISTORY`, or the OS default) and refuses the run when either `--publish` path names it. The action therefore never copies a report over the history; `--no-history` turns the history off and the check with it. With an older CLI lacking `--publish`, the action can only create new report files. Use fresh destinations or upgrade the CLI.
+- Report destinations must be distinct regular files. Symbolic links are refused. The text report (oxred's stderr) is appended to the job summary, fenced, and written beside the JSON report as `<json-path without its extension>.txt`.
+- The action passes `--title` from `github.event.pull_request.title` when the event has one and the installed CLI supports the flag, so the policy stage's title rules and exempt markers ([cli.md#policy-rules-oxredpolicytoml](cli.md#policy-rules-oxredpolicytoml)) read the PR title; a push event has no title, and the title rules then report as skipped.
 - The JSON summary is uploaded as an artifact named after the JSON file's basename without `.json` (`oxred-report` by default), or under `artifact-name` when that input is set. A workflow that runs the action more than once gives each run a different effective artifact name: a different `artifact-name`, or `json-path` values whose basenames differ once a trailing `.json` is removed (`first/report` and `second/report.json` both give `report`, and so does the same file name in two directories). Artifact names must be unique in a workflow run.
 - The job fails when the verdict is in `fail-on`, and always on `ERROR`/`USAGE`. The verdict is read from the run's JSON with `jq` (preinstalled on GitHub-hosted runners); oxred writes its report to a private temporary file that is copied to `json-path` after the run, so a report left at `json-path` by an earlier run is never read, and a run that writes no readable verdict fails the job.
 - oxred never modifies the checkout: it runs in a throwaway shared clone ([safety](safety.md)). Its macOS sandbox (`sandbox-exec`) does not apply on GitHub-hosted Linux runners; the JSON records `sandbox: off` there.

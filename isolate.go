@@ -53,6 +53,7 @@ type isolation struct {
 	fetchEnv              []string                 // env for go mod download
 	profileBase           string                   // profile without the per-command loopback rules
 	loopback              []int                    // --loopback-port
+	reads                 []string                 // roots the profile lets test runs read
 	seq                   int
 	mu                    sync.Mutex
 }

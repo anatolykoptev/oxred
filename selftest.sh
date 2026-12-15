@@ -10,7 +10,9 @@ cache="${TMPDIR:-/tmp}/oxred-selftest"
 PYTEST_VERSION=9.2.0
 PYTEST_COV_VERSION=7.1.0
 VITEST_VERSION=5.1.2
-# typescript 7 (native) has no stable JS compiler API yet; 6.0.3 is the latest with it
+# typescript 7 (native) has no stable JS compiler API yet; 6.0.3 is the latest
+# with it. TestSelftestTypescriptVersionMatchesFallback keeps this equal to the
+# fallback version oxred pins in typescript_fallback.go.
 TYPESCRIPT_VERSION=6.0.3
 
 mkdir -p "$cache"
@@ -34,4 +36,17 @@ if [[ -z "${OXRED_NODE_MODULES:-}" ]]; then
   export OXRED_NODE_MODULES="$js/node_modules"
 fi
 cd "$here"
+if [[ ${1:-} == --prepare-ci ]]; then
+  printf 'OXRED_PYTHON=%s\nOXRED_NODE_MODULES=%s\n' "$OXRED_PYTHON" "$OXRED_NODE_MODULES" >> "${GITHUB_ENV:?}"
+  exit 0
+fi
+if [[ ${1:-} == --shard ]]; then
+  # Partition the actual top-level names, including fuzz seeds and examples.
+  # Each process has its own TestMain, environment and host lock.
+  index=$2 total=$3
+  [[ $index =~ ^[0-9]+$ && $total =~ ^[1-9][0-9]*$ ]] && (( index < total )) || exit 2
+  names=$(go test -list . . | awk -v i="$index" -v n="$total" '/^(Test|Example|Fuzz)/ && k++ % n == i' | paste -sd '|' -)
+  [[ -n $names ]] || { echo "empty test shard $index/$total" >&2; exit 1; }
+  set -- -run "^($names)$"
+fi
 exec nice -n 10 go test -count=1 -timeout 30m "$@" .

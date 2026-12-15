@@ -238,8 +238,8 @@ func (r *runner) markSourceReaders() {
 // file, outside every test the parse found and every helper, belongs to a
 // test oxred cannot address (TestCase class without a Test name, it.each,
 // a testify suite method): unidentified_test, and UNSUPPORTED. A line is
-// judged on its code: the parse's comment-masked text (parsed.Code), so an
-// assertion a comment quotes is not one. The raw diff line stands in, counted
+// judged on its code: the parse's masked text (parsed.Code), so an assertion a
+// comment or a literal quotes is not one. The raw diff line stands in, counted
 // as code, only when the parse gave no text for that line.
 func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp parsed) {
 	p, ok := patternsFor(path)
@@ -250,18 +250,13 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 	if err != nil {
 		return
 	}
-	inside := func(ps parsed, no int) bool {
+	inside := func(ps parsed, no, col int) bool {
 		for _, t := range ps.Tests {
 			if no >= t.Start && no <= t.End {
 				return true
 			}
 		}
-		for _, s := range ps.Spans {
-			if no >= s.Start && no <= s.End {
-				return true
-			}
-		}
-		return false
+		return ps.ownsAt(no, col)
 	}
 	shapeAt := func(ps parsed, no int) string {
 		for _, o := range ps.Opaque {
@@ -286,15 +281,21 @@ func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp pa
 	}
 	for _, h := range hs {
 		for i, l := range h.New {
-			if no := h.NewStart + i; p.assert.MatchString(code(hp, no, l)) && !inside(hp, no) {
-				report(no, l, shapeAt(hp, no))
-				return
+			no := h.NewStart + i
+			for _, loc := range p.assert.FindAllStringIndex(code(hp, no, l), -1) {
+				if !inside(hp, no, loc[0]) {
+					report(no, l, shapeAt(hp, no))
+					return
+				}
 			}
 		}
 		for i, l := range h.Old {
-			if no := h.OldStart + i; p.assert.MatchString(code(bp, no, l)) && !inside(bp, no) {
-				report(no, "- "+l, shapeAt(bp, no))
-				return
+			no := h.OldStart + i
+			for _, loc := range p.assert.FindAllStringIndex(code(bp, no, l), -1) {
+				if !inside(bp, no, loc[0]) {
+					report(no, "- "+l, shapeAt(bp, no))
+					return
+				}
 			}
 		}
 	}

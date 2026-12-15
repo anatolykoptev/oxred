@@ -310,6 +310,7 @@ func writeTS(t *testing.T, nm, index string) {
 // marker check fails.
 func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
 	nm := nodeModules(t)
+	noTypescriptFallback(t)
 	marker := filepath.Join(t.TempDir(), "caller-typescript-loaded")
 	f := tsFixture(t, marker)
 	r := f.run()
@@ -334,6 +335,7 @@ func TestVitestParseUnlinkedTypescriptInconclusive(t *testing.T) {
 // Mutation: derive the link name from --js-root again and the first check
 // fails by assertion.
 func TestVitestParseTypescriptReasonWording(t *testing.T) {
+	noTypescriptFallback(t)
 	f := tsFixture(t, filepath.Join(t.TempDir(), "m"))
 	r := f.run("--js-root", "web")
 	if r.Verdict != "INCONCLUSIVE" || !strings.Contains(r.Reason, "workspace root") || strings.Contains(r.Reason, "web/node_modules") {
@@ -345,11 +347,39 @@ func TestVitestParseTypescriptReasonWording(t *testing.T) {
 	}
 }
 
+// With --js-root web, a --link of a sibling workspace's node_modules is never
+// seen by resolution from web, so the hint does not blame it: it falls back to
+// the generic --link fix. A link of web/node_modules itself is the install
+// resolution sees, and it is named.
+// Mutation: drop the location check in tsGap (adapter_script.go) and the first
+// case fails by assertion (the reason names the sibling link).
+func TestVitestParseTypescriptHintIsLocationAware(t *testing.T) {
+	noTypescriptFallback(t)
+	f := tsFixture(t, filepath.Join(t.TempDir(), "m"))
+	r := f.run("--js-root", "web", "--link", "other/node_modules="+t.TempDir())
+	if r.Verdict != "INCONCLUSIVE" {
+		t.Fatalf("verdict %s reason %q, want INCONCLUSIVE", r.Verdict, r.Reason)
+	}
+	for _, unwanted := range []string{"replace it", "other/node_modules"} {
+		if strings.Contains(r.Reason, unwanted) {
+			t.Errorf("reason %q contains %q: a sibling workspace's node_modules is not resolution's business", r.Reason, unwanted)
+		}
+	}
+	if !strings.Contains(r.Reason, "--link node_modules[=SRC]") {
+		t.Errorf("reason %q lacks the generic --link fix", r.Reason)
+	}
+	r = f.run("--js-root", "web", "--link", "web/node_modules="+t.TempDir())
+	if r.Verdict != "INCONCLUSIVE" || !strings.Contains(r.Reason, "lacks typescript: replace it") {
+		t.Fatalf("verdict %s reason %q, want INCONCLUSIVE naming the js root's own link", r.Verdict, r.Reason)
+	}
+}
+
 // typescript resolves in the clone but throws on load: not a link gap, so an
 // ERROR, never INCONCLUSIVE.
 // Mutation: make tsparse exit with the unresolved status on a load failure
 // and this fails by assertion.
 func TestVitestParseTypescriptLoadFailureErrors(t *testing.T) {
+	noTypescriptFallback(t)
 	f, _ := wsFixture(t, "", strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1))
 	bad := t.TempDir()
 	writeTS(t, bad, "throw new Error('boom')\n")

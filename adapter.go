@@ -91,20 +91,40 @@ type parsed struct {
 	// the shape's name, so an unidentified finding can say what it is.
 	Opaque []opaqueSpan
 	// Code is the file's text, one entry per row (split on "\n", git's rule),
-	// with every byte of every comment replaced by a space: what is left is the
-	// code the language's own lexer sees, so a pattern that looks for an
-	// assertion never matches text a comment quotes. Each parse fills it from
-	// the comment ranges of the language's own tokenizer (go/parser, the
+	// with every byte of every comment (and, for TypeScript, every string,
+	// regular expression and template literal part) replaced by a space: what
+	// is left is the code the language's own lexer sees, so a pattern that looks
+	// for an assertion never matches text a comment or a literal quotes. Each
+	// parse fills it from the ranges of the language's own parser (go/parser, the
 	// TypeScript scanner, Python's tokenize); nil when they could not be
 	// trusted (see source.mask).
 	Code []string
+	// RowStart is the byte offset where each git row starts.
+	RowStart []int
 }
 
 // declSpan is one declaration's extent: its name and 1-based rows (git's, from
 // source.extent: every row in this file is computed there).
 type declSpan struct {
-	Name       string
-	Start, End int
+	Name             string
+	Start, End       int
+	StartOff, EndOff int // byte range of the helper; both 0 = unknown
+}
+
+// ownsAt reports whether a helper owns the byte at (no, col) on its git row.
+func (ps parsed) ownsAt(no, col int) bool {
+	for _, s := range ps.Spans {
+		if no < s.Start || no > s.End {
+			continue
+		}
+		if s.EndOff == 0 || no < 1 || no > len(ps.RowStart) {
+			return true
+		}
+		if off := ps.RowStart[no-1] + col; off >= s.StartOff && off < s.EndOff {
+			return true
+		}
+	}
+	return false
 }
 
 // opaqueSpan is one such declaration: name, rows and a short shape name.

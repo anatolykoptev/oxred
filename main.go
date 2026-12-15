@@ -71,6 +71,7 @@ type runMeta struct {
 // runFlagVals holds the flag values that are not plain fields of options.
 type runFlagVals struct {
 	prod, links, exempt, vargs, lports multi
+	publish                            multi
 	failOn, historyFile                string
 	noHistory                          bool
 }
@@ -105,6 +106,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs.Var(&v.lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")
 	fs.BoolVar(&o.noSandbox, "no-sandbox", false, "run test code without sandbox-exec (macOS); the JSON records sandbox: off")
 	fs.StringVar(&v.historyFile, "history", "", "append a one-line record of this run to this JSONL file (default: $OXRED_HISTORY, else the OS state directory); read it with `oxred stats`")
+	fs.Var(&v.publish, "publish", "path a wrapper will publish this run's report to after it finishes; refused when it aliases the history file (repeatable; for wrappers such as the GitHub Action)")
 	fs.StringVar(&o.agent, "agent", "", "who wrote the PR (free text, e.g. qwen4, devin, opus, human): recorded in the history; `oxred stats --agent` filters on it")
 	fs.BoolVar(&v.noHistory, "no-history", false, "do not record this run in the history")
 	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
@@ -169,15 +171,22 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		return exitCodes["USAGE"]
 	}
 	o.repo = abs
-	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr) {
+	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr, fv.publish...) {
 		return exitCodes["USAGE"]
 	}
-	unlock, err := lockHost(stderr)
+	unlock, slot, err := lockHost(stderr)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred: lock:", err)
+		if !fv.noHistory {
+			rep := &report{Tool: "oxred", Verdict: "ERROR", ExitCode: exitCodes["ERROR"], ReasonClass: classEnvSetup, brief: briefLock}
+			recordRun(stderr, fv.historyFile, o, rep)
+		}
 		return exitCodes["ERROR"]
 	}
 	defer unlock()
+	if refuseHeldSlot(slot, fv.historyFile, fv.noHistory, stderr) {
+		return exitCodes["USAGE"]
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	rep, err := run(ctx, o)
@@ -216,12 +225,13 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	return code
 }
 
-// refuseAliasedPaths prints one USAGE message and returns true when --json or
-// the host lock (the lock file or a run slot file) names the same file as the
-// history: --json truncates its file, so it must never be the history, and the
-// run flocks the history file (withHistory) and the host lock (lockHost), so
-// one inode for both would block the run on its own lock.
-func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.Writer) bool {
+// refuseAliasedPaths prints one USAGE message and returns true when --json, a
+// --publish path, or the host lock (the lock file or a run slot file) names
+// the same file as the history: --json truncates its file and a wrapper
+// publishes over --publish, so neither may be the history, and the run flocks
+// the history file (withHistory) and the host lock (lockHost), so one inode
+// for both would block the run on its own lock.
+func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.Writer, publish ...string) bool {
 	if noHistory {
 		return false
 	}
@@ -233,6 +243,12 @@ func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.W
 		fmt.Fprintf(stderr, "oxred: --json and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
 		return true
 	}
+	for _, p := range publish {
+		if p != "" && samePath(p, hp) {
+			fmt.Fprintf(stderr, "oxred: --publish and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
+			return true
+		}
+	}
 	if lp, lerr := lockPath(); lerr == nil {
 		// The lock file and every run slot file lock.<i> are flocked by the run.
 		files := []string{lp}
@@ -241,10 +257,44 @@ func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.W
 		}
 		for _, f := range files {
 			if samePath(hp, f) {
-				fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
+				refuseHistoryAtLock(stderr, hp)
 				return true
 			}
 		}
+	}
+	return false
+}
+
+// refuseHistoryAtLock prints the USAGE message for a history path that is a
+// host lock file; both alias checks use it so the wording lives in one place.
+func refuseHistoryAtLock(stderr io.Writer, hp string) {
+	fmt.Fprintf(stderr, "oxred: --history and the host lock are the same file (%s); give them different paths or use --no-history\n", hp)
+}
+
+// refuseHeldSlot prints the same USAGE message as refuseAliasedPaths and
+// returns true when the history path is the slot file this run now holds.
+// refuseAliasedPaths runs before any slot file may exist, so on a
+// case-insensitive volume it cannot see a history path such as LOCK.0 naming
+// lock.0; now that the held slot exists, os.SameFile can.
+func refuseHeldSlot(slot *os.File, historyFlag string, noHistory bool, stderr io.Writer) bool {
+	if noHistory || slot == nil {
+		return false
+	}
+	hp, err := historyPath(historyFlag)
+	if err != nil {
+		return false
+	}
+	hpInfo, err := os.Stat(hp)
+	if err != nil {
+		return false
+	}
+	slotInfo, err := slot.Stat()
+	if err != nil {
+		return false
+	}
+	if os.SameFile(slotInfo, hpInfo) {
+		refuseHistoryAtLock(stderr, hp)
+		return true
 	}
 	return false
 }
@@ -308,62 +358,65 @@ var errMutexTimeout = errors.New("queue mutex busy")
 // an flock on its own ticket, so a ticket nobody holds belongs to a dead run
 // (whatever its pid has become) and is reaped; the kernel releases a dead
 // holder's slot flock, so neither wedges the queue. The wait deadline starts
-// on entry, before the mutex is taken.
-func lockHost(stderr io.Writer) (func(), error) {
+// on entry, before the mutex is taken. The held slot file is returned
+// alongside unlock (it stays open until unlock is called); it is nil on
+// every error path.
+func lockHost(stderr io.Writer) (unlock func(), slot *os.File, err error) {
 	wait := lockWait()
 	deadline := time.Now().Add(wait)
 	p, err := lockPath()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	qd := queueDir(p)
 	if err := os.MkdirAll(qd, 0o700); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	busy := func() error {
 		return fmt.Errorf("all %d oxred run slots are busy (%s); gave up after %s: wait for a run to finish or raise OXRED_LOCK_WAIT", lockSlots(), p, wait)
 	}
 	mu, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := lockMutex(mu, deadline); err != nil {
 		mu.Close()
 		if errors.Is(err, errMutexTimeout) {
-			return nil, busy()
+			return nil, nil, busy()
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	ticket, tf, err := takeTicket(qd)
 	_ = syscall.Flock(int(mu.Fd()), syscall.LOCK_UN)
 	if err != nil {
 		mu.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	drop := func() { _ = os.Remove(filepath.Join(qd, ticket)); tf.Close(); mu.Close() }
 	said := false
 	for {
-		slot, err := tryHeadSlot(p, qd, mu, ticket, deadline)
-		if errors.Is(err, errMutexTimeout) {
+		held, herr := tryHeadSlot(p, qd, mu, ticket, deadline)
+		if errors.Is(herr, errMutexTimeout) {
 			drop()
-			return nil, busy()
+			return nil, nil, busy()
 		}
-		if err != nil {
+		if herr != nil {
 			drop()
-			return nil, err
+			return nil, nil, herr
 		}
-		if slot != nil {
+		if held != nil {
 			_ = os.Remove(filepath.Join(qd, ticket))
 			tf.Close()
-			return func() { _ = syscall.Flock(int(slot.Fd()), syscall.LOCK_UN); slot.Close(); mu.Close() }, nil
+			slot = held
+			return func() { _ = syscall.Flock(int(slot.Fd()), syscall.LOCK_UN); slot.Close(); mu.Close() }, slot, nil
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
 			drop()
-			return nil, busy()
+			return nil, nil, busy()
 		}
 		if !said {
 			fmt.Fprintf(stderr, "oxred: waiting for an oxred run slot (lock %s, up to %s)\n", p, wait)

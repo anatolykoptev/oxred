@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   selftest:
@@ -25,6 +26,7 @@ jobs:
       # merge-commit github.sha and a fork's head commit are not resolvable
       # by the Go module proxy, so a fork's run installs the latest release
       # with this branch's action.yml).
+      NAMED_ARTIFACT: oxred-selftest-named
       OXRED_VERSION: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,6 +42,10 @@ jobs:
           git config user.name "oxred action selftest"
           git config user.email "selftest@oxred.invalid"
           git switch -c action-selftest
+          mkdir -p .oxred
+          printf '%s\n' '[[rules]]' 'id = "event-title"' 'kind = "title"' 'pattern = ".+"' > .oxred/policy.toml
+          git add .oxred/policy.toml
+          git commit -m "fixture: exercise the event title rule"
           echo "BASE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
       - name: Write the RED fixture head
         run: |
@@ -91,6 +97,9 @@ jobs:
       - name: Assert the RED verdict
         run: |
           set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            jq -e 'any(.policy[]; .id == "event-title" and .ok and (.message // "") == "")' oxred-red.json
+          fi
           verdict="$(jq -r .verdict oxred-red.json)"
           if [ "$verdict" != "RED" ]; then
             echo "want verdict RED, got $verdict"
@@ -98,6 +107,102 @@ jobs:
             exit 1
           fi
           echo "RED case: verdict RED and the job passed (RED is not in fail-on)"
+      - name: Run the action with a glob json-path
+        # json-path is an artifact path, and upload-artifact would read glob
+        # characters as a pattern: the action must refuse one before oxred runs.
+        # The valid artifact-name keeps the derived name from failing later, so
+        # only the glob guard can make this step fail.
+        id: glob_json_path
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ env.OXRED_VERSION }}
+          args: --no-history
+          json-path: oxred-glob-*.json
+          artifact-name: oxred-glob-refused
+      - name: Assert the glob json-path refusal
+        env:
+          EXIT_CODE: ${{ steps.glob_json_path.outputs.exit-code }}
+          REASON: ${{ steps.glob_json_path.outputs.path-error }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.glob_json_path.outcome }}" != "failure" ]; then
+            echo "the action accepted a glob json-path"
+            exit 1
+          fi
+          if [ "$EXIT_CODE" != "2" ]; then
+            echo "want the glob json-path refusal to exit 2, got '$EXIT_CODE'"
+            exit 1
+          fi
+          [[ "$REASON" == *"not a glob pattern"* ]]
+          echo "glob json-path: refused before oxred ran with exit 2"
+      - name: Run the action with json-path as the history
+        # The action publishes to json-path after the run, so oxred must
+        # refuse the run when that path is the history file. The refusal comes
+        # from oxred's own parse, not a second parser in the action.
+        id: history_collision
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ env.OXRED_VERSION }}
+          args: --history oxred-history-collision.json
+          json-path: oxred-history-collision.json
+          artifact-name: oxred-history-collision
+      - name: Assert the history collision refusal
+        env:
+          EXIT_CODE: ${{ steps.history_collision.outputs.exit-code }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.history_collision.outcome }}" != "failure" ]; then
+            echo "the action accepted json-path as the history file"
+            exit 1
+          fi
+          if [ "$EXIT_CODE" != "2" ]; then
+            echo "want the history collision to exit 2, got '$EXIT_CODE'"
+            exit 1
+          fi
+          test ! -e oxred-history-collision.txt
+          # An older CLI can append history before the wrapper refuses
+          # to overwrite it. A history row has a version and test count.
+          if [ -e oxred-history-collision.json ]; then
+            jq -e '.v and (.tests | type == "number")' oxred-history-collision.json
+          fi
+      - name: Run with history inside a newly created directory at json-path
+        id: directory_collision
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ env.OXRED_VERSION }}
+          args: --history out.json/report.json
+          json-path: out.json
+      - name: Assert that publishing did not replace the history in the directory
+        run: |
+          test "${{ steps.directory_collision.outcome }}" = failure
+          test "${{ steps.directory_collision.outputs.exit-code }}" = 2
+          jq -e '.v and (.tests | type == "number")' out.json/report.json
+      - name: Link a JSON path to the missing text report
+        run: ln -s alias.txt alias.json
+      - name: Run with a dangling report link
+        id: dangling
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ env.OXRED_VERSION }}
+          args: --no-history
+          json-path: alias.json
+      - name: Assert the link was never followed
+        run: |
+          test "${{ steps.dangling.outcome }}" = failure
+          test "${{ steps.dangling.outputs.exit-code }}" = 2
+          test ! -e alias.txt
       - name: Write the NOT_RED fixture head
         run: |
           set -euo pipefail
@@ -171,7 +276,7 @@ jobs:
           args: --no-history
           fail-on: none
           json-path: oxred-notred-none.json
-          artifact-name: oxred-selftest-named
+          artifact-name: ${{ env.NAMED_ARTIFACT }}
       - name: Assert the fail-on none outputs
         env:
           VERDICT: ${{ steps.not_red_none.outputs.verdict }}
@@ -185,10 +290,19 @@ jobs:
           test -s oxred-notred-none.json
           echo "fail-on none: the job passed on NOT_RED with verdict and exit-code set, the JSON written"
       - name: Download the artifact by its explicit name
-        # Fails when the action ignored artifact-name and uploaded under the JSON file's name.
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: oxred-selftest-named
-          path: named-artifact
-      - name: Assert the named artifact holds the report
-        run: test -s named-artifact/oxred-notred-none.json
+        # Upload can complete before the artifact is readable (#117).
+        # Use a fresh directory on every attempt, then compare the bytes.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for delay in 0 2 5 10; do
+            sleep "$delay"
+            dest=$(mktemp -d)
+            if gh run download "$GITHUB_RUN_ID" --name "$NAMED_ARTIFACT" --dir "$dest"; then
+              cmp oxred-notred-none.json "$dest/oxred-notred-none.json"
+              exit 0
+            fi
+          done
+          echo "::error::could not download $NAMED_ARTIFACT"
+          exit 1

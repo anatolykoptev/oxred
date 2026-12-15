@@ -6,7 +6,7 @@
 oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 ```
 
-`--base` and `--head` may be any commits. The check runs from `merge-base(BASE, HEAD)` to `HEAD`. `--pr N` asks `gh` for the pull request's base and head commits. The JSON summary goes to stdout, or to the file named by `--json`; the short human report goes to stderr.
+`--base` and `--head` may be any commits. The check runs from `merge-base(BASE, HEAD)` to `HEAD`. `--pr N` asks `gh` for the pull request's head commit and the current tip of its base branch (not `baseRefOid`, which lags a base branch that has moved and would apply an old `.oxred/policy.toml`). The JSON summary goes to stdout, or to the file named by `--json`; the short human report goes to stderr.
 
 ## Flags
 
@@ -29,6 +29,7 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 | `--title TEXT` | the pull request title, for the [policy stage](#policy-rules-oxredpolicytoml): title rules and exempt markers read it. `--pr` resolves it from GitHub (and rejects `--title`); a `--base`/`--head` run passes it here, and `recheck` passes the current GitHub title on every re-run, never a stored one |
 | `--agent NAME` | who wrote the PR, free text (`qwen4`, `devin`, `sonnet`, `opus`, `human`): recorded in the [history](history.md) as `agent`; `stats --agent` filters on it, and `recheck` re-runs with it because it is part of the stored arguments |
 | `--json FILE` | write the JSON summary there instead of stdout |
+| `--publish FILE` | a path a wrapper will publish this run's report to after it finishes (repeatable); the run is refused when one names the history file. The GitHub Action passes its final JSON and text paths here |
 | `--fail-on DET[,DET]` | findings that turn a `RED` into `FLAGGED` (exit 18). Default `runner_config_changed`; `none` disables; an unknown name is a usage error, and so is the advisory-only `possibly_duplicate_test` |
 | `--no-p2p` | skip the merge-base PASS_TO_PASS run (PASS_TO_PASS means pre-existing tests passing at the merge-base and at head). This turns off two gates, REGRESSION and the runner-side unidentified-test check (an assertion the diff itself shows no named test owns still ends the run as `UNSUPPORTED`); the JSON says `"gates": "off: ..."` and the text report prints it |
 | `--no-coverage` | skip the coverage run of the changed lines; the JSON reports `"coverage": {"supported": false, "reason": "off: --no-coverage"}` and nothing is measured |
@@ -49,9 +50,10 @@ oxred [--repo DIR] (--pr N | --base REF --head REF) [flags]
 Resolving a pull request by hand:
 
 ```
-gh pr view N --json baseRefOid,headRefOid          # BASE = baseRefOid, HEAD = headRefOid
-git fetch origin <baseRefOid> <headRefOid>         # oxred also fetches a missing commit itself
-git merge-base <baseRefOid> <headRefOid>           # what oxred reverts to
+gh pr view N --json baseRefName,headRefOid         # HEAD = headRefOid; BASE = the tip of baseRefName:
+gh api repos/OWNER/NAME/git/ref/heads/<baseRefName>  # .object.sha; percent-escape each path segment of the name
+git fetch origin <BASE> <headRefOid>                     # oxred also fetches a missing commit itself
+git merge-base <BASE> <headRefOid>                         # what oxred reverts to
 ```
 
 ## Policy rules (`.oxred/policy.toml`)
@@ -105,7 +107,7 @@ Title rules and exempt markers need the PR title: `--pr` resolves it from GitHub
 oxred stats [--history PATH] [--since DATE] [--repo R] [--agent NAME] [--pr OWNER/NAME#N] [--json] [--import DIR] [--import-owner OWNER]
 ```
 
-Reads the [run history](history.md) and answers how often oxred is useful: how many runs flagged a problem, and what became of each flagged PR. `--since` takes `YYYY-MM-DD` or RFC 3339; `--repo` takes `owner/name` (a bare name takes `--import-owner`); `--agent` keeps the PRs whose runs carry that `--agent` (`unspecified` for runs without one); `--json` prints the same numbers as JSON. The three filters apply to every number below. `--import DIR` first backfills the history from the summary files in DIR (what `--json FILE` wrote), skipping runs already recorded; `--import-owner OWNER` is the owner given to bare repo names (default: the owner of the current directory's `origin`). See [Run history](history.md#repo-identity).
+Reads the [run history](history.md) and answers how often oxred is useful: how many runs flagged a problem, and what became of each flagged PR. `--since` takes `YYYY-MM-DD` or RFC 3339; `--repo` takes `owner/name` (a bare name takes `--import-owner`); `--agent` keeps the PRs whose runs carry that `--agent` (`unspecified` for runs without one); `--json` prints the same numbers as JSON. The three filters apply to every number below. `--import DIR` first backfills the history from the summary files in DIR (what `--json FILE` wrote), skipping runs already recorded; `--import` requires `--import-owner OWNER`; without `--import` a bare name in `--repo` and older records still default to the `origin` owner. See [Run history](history.md#repo-identity).
 
 The output has, in order: the totals, a one-line trend (runs/flagged/fixed per ISO week for the last 8 calendar ISO weeks, zero-filled, ending in the current week; `trend` in the JSON), then these blocks.
 
