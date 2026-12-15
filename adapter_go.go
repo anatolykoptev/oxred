@@ -54,7 +54,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (
 	off := func(p token.Pos) int { return fset.Position(p).Offset }
 	// ext is the rows of a node, through the one line table.
 	ext := func(n ast.Node) (int, int) { return src.extent(off(n.Pos()), off(n.End())) }
-	out := parsed{Helpers: map[string]string{}}
+	out := parsed{Helpers: map[string]string{}, RowStart: src.f.Lines()}
 	if rows, ok := src.mask(append(goCommentRanges(fset, f, blob), goStringRanges(fset, f)...), opensGoMasked); ok {
 		out.Code = rows
 	}
@@ -80,7 +80,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (
 				out.Opaque = append(out.Opaque, opaqueSpan{d.Name.Name, start, end, goOpaqueShape(d)})
 				continue
 			}
-			out.Spans = append(out.Spans, declSpan{d.Name.Name, start, end})
+			out.Spans = append(out.Spans, declSpan{Name: d.Name.Name, Start: start, End: end})
 		case *ast.GenDecl:
 			if d.Tok == token.IMPORT {
 				continue
@@ -95,7 +95,7 @@ func (goAdapter) parse(_ context.Context, _ *runCtx, path string, blob []byte) (
 					name = names[0]
 				}
 				start, end := ext(s)
-				out.Spans = append(out.Spans, declSpan{name, start, end})
+				out.Spans = append(out.Spans, declSpan{Name: name, Start: start, End: end})
 			}
 		}
 	}
