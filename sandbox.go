@@ -76,9 +76,6 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 		r = append(r, rc.tsFallback)
 	}
 	for name, b := range iso.bins {
-		if name == "cargo" {
-			continue
-		} // Only the resolved toolchain runs.
 		r = append(r, b)
 		if name == "node" { // .../bin/node -> the install prefix (lib/node_modules, include)
 			r = append(r, filepath.Dir(filepath.Dir(canonPath(b))))
@@ -322,8 +319,12 @@ func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	out := filepath.Join(run, "out")
 	// Reject a toolchain root that would reopen an entire user-data tree.
 	roots := userDataRoots()
+	protectedRoots := roots
+	if iso.callerCargoHome != "" {
+		protectedRoots = append(protectedRoots, iso.callerCargoHome)
+	}
 	for _, grant := range iso.rustReads() {
-		for _, protected := range roots {
+		for _, protected := range protectedRoots {
 			if rel, err := filepath.Rel(canonPath(grant), canonPath(protected)); err == nil && filepath.IsLocal(rel) {
 				return &envError{msg: "Rust toolchain read grant covers user data: " + grant, brief: "unsafe Rust toolchain root"}
 			}

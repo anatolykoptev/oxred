@@ -215,7 +215,7 @@ func TestOrderRustMutantsPrefersNamedStubs(t *testing.T) {
 		{id: "stub start_servers", file: "src/session.rs"},
 		{id: "stub parse", file: "src/session.rs"},
 	}
-	got := r.orderRustMutants(append([]mutant(nil), in...))
+	got := r.orderRustMutantsFor(append([]mutant(nil), in...), r.targets)
 	var order []string
 	for _, m := range got {
 		order = append(order, m.id)

@@ -1859,8 +1859,18 @@ func (iso *isolation) resolveRustToolchains(ctx context.Context, rc *runCtx) err
 	if len(roots) == 0 {
 		roots = []string{rc.wt}
 	}
-	rustup, _ := exec.LookPath("rustup")
-	managed := rustupManagesCargo(iso.bins["cargo"], rustup)
+	cargo := iso.bins["cargo"]
+	rustup := ""
+	if cargo != "" {
+		sibling := filepath.Join(filepath.Dir(cargo), "rustup")
+		if fileExists(sibling) {
+			rustup = sibling
+		}
+	}
+	managed := rustup != ""
+	if !managed {
+		rustup, _ = exec.LookPath("rustup")
+	}
 	for _, root := range roots {
 		name, err := rustToolchainName(ctx, rc, root, rc.wt)
 		if err != nil {
@@ -1979,29 +1989,6 @@ func parseRustToolchain(path string, src []byte) (string, error) {
 	return "", nil
 }
 
-// rustupManagesCargo reports whether the cargo on PATH is rustup's proxy: on
-// Unix an image may preserve the hard link or copy the binary. A standalone
-// cargo (Homebrew, a test stand-in) is used directly instead.
-func rustupManagesCargo(cargo, rustup string) bool {
-	if cargo == "" || rustup == "" {
-		return false
-	}
-	a, err1 := os.Stat(cargo)
-	b, err2 := os.Stat(rustup)
-	if err1 != nil || err2 != nil || !a.Mode().IsRegular() || !b.Mode().IsRegular() || a.Size() != b.Size() {
-		return false
-	}
-	if os.SameFile(a, b) {
-		return true
-	}
-	proxy, err := os.ReadFile(cargo)
-	if err != nil {
-		return false
-	}
-	manager, err := os.ReadFile(rustup)
-	return err == nil && bytes.Equal(proxy, manager)
-}
-
 func (iso *isolation) resolveRustToolchain(ctx context.Context, rc *runCtx, name, rustup string, managed bool) (rustToolchain, error) {
 	if name == "" && (!managed || rustup == "") {
 		return iso.directRustToolchain(ctx)
@@ -2071,6 +2058,11 @@ func (iso *isolation) directRustToolchain(ctx context.Context) (rustToolchain, e
 	if cargo == "" {
 		return rustToolchain{}, &envError{msg: "no Rust toolchain: cargo is not on PATH (install one with rustup, or set RUSTUP_HOME and CARGO_HOME)", brief: "Rust toolchain unusable: cargo is missing"}
 	}
+	if iso.callerCargoHome != "" {
+		if rel, err := filepath.Rel(canonPath(iso.callerCargoHome), canonPath(cargo)); err == nil && filepath.IsLocal(rel) {
+			return rustToolchain{}, &envError{msg: "cannot resolve cargo proxy without adjacent rustup: " + cargo, brief: "missing rustup beside cargo"}
+		}
+	}
 	rustc, _ := exec.LookPath("rustc")
 	rustdoc, _ := exec.LookPath("rustdoc")
 	dir := filepath.Dir(cargo)
@@ -2088,6 +2080,15 @@ func (iso *isolation) directRustToolchain(ctx context.Context) (rustToolchain, e
 }
 
 func newRustToolchain(name, cargo, rustc, rustdoc string) rustToolchain {
+	if cargo != "" {
+		cargo = canonPath(cargo)
+	}
+	if rustc != "" {
+		rustc = canonPath(rustc)
+	}
+	if rustdoc != "" {
+		rustdoc = canonPath(rustdoc)
+	}
 	t := rustToolchain{name: name, cargo: cargo, rustc: rustc, rustdoc: rustdoc, binDir: filepath.Dir(cargo)}
 	// A standalone tool in ~/bin never grants access to its parent.
 	// rustup returns absolute paths inside the selected toolchain. Only
@@ -2139,16 +2140,12 @@ func cargoFetch(ctx context.Context, iso *isolation, wt string) []string {
 	var notes []string
 	for _, root := range rustPackageRoots(wt) {
 		p := filepath.Join(root, "Cargo.toml")
-		bin := "cargo"
-		if b := iso.bins["cargo"]; b != "" {
-			bin = b
+		t, ok := iso.rustToolchainForDir(root)
+		if !ok {
+			notes = append(notes, "cargo fetch: unresolved toolchain for "+root)
+			continue
 		}
-		env := iso.fetchEnv
-		if t, ok := iso.rustToolchainForDir(root); ok {
-			bin = t.cargo
-			env = iso.fetchEnvFor(root)
-		}
-		pr, err := runProc(ctx, iso.run, env, 10*time.Minute, bin, "fetch", "--manifest-path", p)
+		pr, err := runProc(ctx, iso.run, iso.fetchEnvFor(root), 10*time.Minute, t.cargo, "fetch", "--manifest-path", p)
 		if err != nil || pr.Exit != 0 {
 			notes = append(notes, fmt.Sprintf("cargo fetch in %s: %v %s", strings.TrimPrefix(filepath.Dir(p), wt), err, tail(string(pr.Stderr), 3)))
 		}

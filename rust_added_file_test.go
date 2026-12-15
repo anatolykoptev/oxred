@@ -19,6 +19,6 @@ func TestRustAddedFileFunctionStubRed(t *testing.T) {
 		"src/util.rs": "pub fn double(x: i32) -> i32 {\n    x * 2\n}\n",
 		"tests/it.rs": "use fx::util::double;\n\n#[test]\nfn added_file_guards() {\n    assert_eq!(double(2), 4);\n}\n",
 	})
-	r := f.run()
+	r := f.run("--max-mutants", "1")
 	expect(t, r, "RED", map[string]string{"added_file_guards": vRed})
 }

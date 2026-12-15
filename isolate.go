@@ -233,6 +233,7 @@ func newIsolation(ctx context.Context, rc *runCtx, run string, noSandbox bool) (
 	if err := iso.resolveRustToolchains(ctx, rc); err != nil {
 		return nil, err
 	}
+	delete(iso.bins, "cargo")
 	extra = append(extra, iso.rustEnv()...)
 	extra = append(extra, "CARGO_TARGET_DIR="+filepath.Join(iso.cache, "cargo-target"))
 	var binDirs []string
@@ -454,7 +455,11 @@ func (rc *runCtx) execReport(ctx context.Context, dir string, report bool, name 
 	if b := rc.iso.bins[name]; b != "" {
 		bin = b
 	}
-	if t, ok := rc.iso.rustToolchainForDir(dir); ok && name == "cargo" {
+	if name == "cargo" {
+		t, ok := rc.iso.rustToolchainForDir(dir)
+		if !ok {
+			return procResult{}, &envError{msg: "unresolved Rust toolchain for " + dir, brief: "unresolved Rust toolchain"}
+		}
 		bin = t.cargo
 	}
 	env := rc.iso.execEnv(dir)

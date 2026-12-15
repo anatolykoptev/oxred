@@ -123,7 +123,14 @@ func TestRustCallerCargoHomeDeniedOutsideUserDataRoots(t *testing.T) {
 		t.Fatal(err)
 	}
 	home := t.TempDir()
-	tc := newRustToolchain("", filepath.Join(home, "bin", "cargo"), "", "")
+	alias := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(home, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "cargo"), nil, 0755); err != nil {
+		t.Fatal(err)
+	}
+	tc := newRustToolchain("", filepath.Join(alias, "cargo"), "", "")
 	for _, grant := range tc.dirs {
 		if grant == home || grant == filepath.Dir(home) {
 			t.Fatalf("standalone cargo grants its ancestor %s", grant)
@@ -134,11 +141,17 @@ func TestRustCallerCargoHomeDeniedOutsideUserDataRoots(t *testing.T) {
 		callerCargoHome: callerHome,
 		rustupHome:      filepath.Join(string(filepath.Separator), "rustup"),
 		rustTools: map[string]rustToolchain{
-			"/src/crate": {name: "nightly", dirs: []string{"/rustup/toolchains/nightly"}},
+			"/src/direct": tc,
+			"/src/crate":  {name: "nightly", dirs: []string{"/rustup/toolchains/nightly"}},
 		},
 	}
-	if err := iso.writeProfile(iso.rustReads(), nil); err != nil {
+	rc := &runCtx{wt: t.TempDir(), repo: t.TempDir(), opt: &options{}}
+	reads := iso.toolchainReads(context.Background(), rc, nil)
+	if err := iso.writeProfile(reads, nil); err != nil {
 		t.Fatal(err)
+	}
+	if strings.Contains(iso.profileBase, "(subpath "+strconv.Quote(canonPath(home))+")") {
+		t.Fatal("recursive grant on intermediate symlink")
 	}
 	if strings.LastIndex(iso.profileBase, "(deny file-read*") < strings.LastIndex(iso.profileBase, "(allow file-read*") {
 		t.Fatal("later grants can reopen the caller cargo home")
@@ -150,7 +163,7 @@ func TestRustCallerCargoHomeDeniedOutsideUserDataRoots(t *testing.T) {
 	if strings.Contains(prof, "(allow file-read* (subpath "+strconv.Quote(iso.rustupHome)+"))") {
 		t.Errorf("sandbox allows all of RUSTUP_HOME instead of the resolved toolchain:\n%s", prof)
 	}
-	if !strings.Contains(prof, "(allow file-read* (subpath "+strconv.Quote("/rustup/toolchains/nightly")+"))") {
+	if !strings.Contains(prof, "(subpath "+strconv.Quote("/rustup/toolchains/nightly")+")") {
 		t.Errorf("sandbox lacks the resolved toolchain dir:\n%s", prof)
 	}
 }
@@ -169,7 +182,7 @@ func TestRustToolchainFileWinsOverMissingDefault(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rustup := filepath.Join(dir, "rustup")
+	rustup := filepath.Join(binDir, "rustup")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\n" +
 		"case \"$1\" in\n" +
 		"  show) echo 'no default toolchain' >&2; exit 1 ;;\n" +
@@ -177,6 +190,9 @@ func TestRustToolchainFileWinsOverMissingDefault(t *testing.T) {
 		"  *) exit 1 ;;\n" +
 		"esac\n"
 	if err := os.WriteFile(rustup, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rustup"), []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -245,8 +261,8 @@ func TestRustToolchainFileDrivesRustup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.name != "nightly-2026-01-01" || got.cargo != cargo {
-		t.Errorf("toolchain = %+v, want the file's name and %q", got, cargo)
+	if got.name != "nightly-2026-01-01" || got.cargo != canonPath(cargo) {
+		t.Errorf("toolchain = %+v, want the file's name and %q", got, canonPath(cargo))
 	}
 	b, err := os.ReadFile(log)
 	if err != nil {
@@ -319,7 +335,7 @@ func TestRustFetchRunsOutsideTheCrate(t *testing.T) {
 		t.Fatal(err)
 	}
 	run := t.TempDir()
-	iso := &isolation{run: run, cargoHome: filepath.Join(run, "cargo-home"), bins: map[string]string{"cargo": fakeCargo(t, log, 0, "")}}
+	iso := &isolation{run: run, cargoHome: filepath.Join(run, "cargo-home"), rustTools: map[string]rustToolchain{filepath.Join(wt, "crate"): {cargo: fakeCargo(t, log, 0, "")}}}
 	iso.fetchEnv = cleanEnv(iso.rustEnv()...)
 	cargoFetch(context.Background(), iso, wt)
 	b, err := os.ReadFile(log)

@@ -373,7 +373,7 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 			units = append(units, mutant{id: "file " + p, file: p, content: baseSrc})
 		}
 	}
-	return v, r.orderRustMutants(units), stubs
+	return v, units, stubs
 }
 
 // orderRustMutants puts the Rust mutants most likely to decide a target
@@ -385,10 +385,6 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 // first spend of the cap. Rust diffs can add dozens of small hunks across a
 // workspace; the input order is the file order and would otherwise spend the
 // whole cap before reaching the crate under test.
-func (r *runner) orderRustMutants(muts []mutant) []mutant {
-	return r.orderRustMutantsFor(muts, r.targets)
-}
-
 func (r *runner) orderRustMutantsFor(muts []mutant, targets []*target) []mutant {
 	type scored struct {
 		m          mutant
@@ -411,7 +407,7 @@ func (r *runner) orderRustMutantsFor(muts []mutant, targets []*target) []mutant 
 	var rs []scored
 	var pos []int
 	for i, m := range muts {
-		if !strings.HasSuffix(m.file, ".rs") {
+		if codeLang(m.file) != "rust" {
 			continue
 		}
 		pos = append(pos, i)
@@ -900,7 +896,7 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 		// Added Rust files have no hunk to revert. Include their stubs in
 		// the same budget even if an unrelated hunk builds and survives.
 		for _, m := range stubs {
-			if m.newFile && strings.HasSuffix(m.file, ".rs") {
+			if m.newFile && codeLang(m.file) == "rust" {
 				muts = append(muts, m)
 			}
 		}
@@ -1036,6 +1032,7 @@ func (r *runner) mutantRuns(ctx context.Context, t *tree, v variant, ts []*targe
 // otherwise they are single-unit reverts of changed code that may not be on
 // the test's path, so a pass is INCONCLUSIVE.
 func (r *runner) mutantPass(ctx context.Context, t *tree, muts []mutant, ts []*target, stubbed bool, base map[string][]byte, tree string) (map[string][]string, error) {
+	muts = r.orderRustMutantsFor(muts, ts)
 	if max := r.rc.opt.maxMutants; len(muts) > max {
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "mutants", Result: fmt.Sprintf("capped at %d of %d units", max, len(muts))})
 		muts = muts[:max]
