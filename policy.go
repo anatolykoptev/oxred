@@ -116,7 +116,7 @@ func parsePolicyConfig(src []byte) (*policyConfig, error) {
 		}
 		return nil, fmt.Errorf("unknown key(s) %s (a rule table is [[rules]]; fields: id, kind, when, then, then_line, pattern, front_matter, exempt)", strings.Join(keys, ", "))
 	}
-	if md.IsDefined("test_wrapper") {
+	if cfg.TestWrapper != nil {
 		w := cfg.TestWrapper
 		if len(w) == 0 || !fs.ValidPath(w[0]) || w[0] == "." {
 			return nil, fmt.Errorf("test_wrapper must start with a repository-relative file path")

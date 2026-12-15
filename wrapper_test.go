@@ -63,6 +63,11 @@ func TestMissingBaseWrapper(t *testing.T) {
 }
 
 func TestInvalidWrapperPath(t *testing.T) {
+	for _, config := range []string{`TEST_WRAPPER = ["../db.sh"]`, `test_wrapper = []`, `Test_Wrapper = []`} {
+		if _, err := parsePolicyConfig([]byte(config)); err == nil {
+			t.Errorf("accepted invalid wrapper %s", config)
+		}
+	}
 	f := newFixture(t, map[string]string{".oxred/policy.toml": `test_wrapper = ["../db.sh"]`}, nil)
 	r := f.run()
 	if r.Verdict != "ERROR" || !strings.Contains(r.Error, "repository-relative") {

@@ -117,7 +117,7 @@ Any further array elements are literal arguments. Oxred appends the resolved tes
 
 The wrapper runs once per test command, including base, head, retries, reverts, mutants and coverage for Go, pytest, Vitest and Rust. Parsers and toolchain probes run directly. Setup counts toward the command timeout. A fresh database per invocation keeps writes from influencing repeat runs. A command wrapper can tear down its database as soon as its child exits, so oxred cannot reuse that child's environment for later variants.
 
-The wrapper and tests share the same sandbox. On macOS they can use a Unix socket inside the run directory or start a server on an unused loopback port when the host listener inventory is complete. Otherwise only explicit `--loopback-port` entries are available. The host Docker socket stays blocked. For container-backed tests, provision a disposable database outside oxred and pass `--loopback-port N` for only its published loopback port. All test code can reach that port. Give each invocation a fresh database or schema on that server.
+With the macOS sandbox active, the wrapper and tests share its restrictions. They can use a Unix socket inside the run directory or start a server on an unused loopback port when the host listener inventory is complete. Otherwise only explicit `--loopback-port` entries are available. The sandbox blocks the host Docker socket. These restrictions do not apply on Linux or with `--no-sandbox`. For container-backed tests, provision a disposable database outside oxred and pass `--loopback-port N` for only its published loopback port. All test code can reach that port. Give each invocation a fresh database or schema on that server.
 
 ## `oxred stats`
 
