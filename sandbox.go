@@ -196,15 +196,19 @@ func linkTargets(wt string, links []string) []string {
 	return out
 }
 
-// hostListeners lists the TCP/UDP ports anything on the host listens on now
-// (netstat sees other users' sockets too; lsof would not).
-func hostListeners() []int {
+// hostListeners lists the TCP/UDP ports anything on the host listens on now.
+// Prefer netstat because it can see other users' sockets. On some macOS
+// installations it exits successfully without returning any Internet rows.
+func hostListeners() ([]int, error) {
 	seen := map[int]bool{}
+	fallback := false
 	for _, proto := range []string{"tcp", "udp"} {
-		out, err := exec.Command("netstat", "-an", "-p", proto).Output()
+		out, err := exec.Command("/usr/sbin/netstat", "-an", "-p", proto).Output()
 		if err != nil {
+			fallback = true
 			continue
 		}
+		found := false
 		sc := bufio.NewScanner(bytes.NewReader(out))
 		for sc.Scan() {
 			f := strings.Fields(sc.Text())
@@ -216,10 +220,36 @@ func hostListeners() []int {
 			}
 			local := f[3]
 			if i := strings.LastIndex(local, "."); i >= 0 {
-				if p, err := strconv.Atoi(local[i+1:]); err == nil {
+				if p, err := strconv.Atoi(local[i+1:]); err == nil && p > 0 {
+					found = true
 					seen[p] = true
 				}
 			}
+		}
+		if !found || sc.Err() != nil {
+			fallback = true
+		}
+	}
+	if fallback {
+		out, err := exec.Command("/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-Fn").Output()
+		if err != nil {
+			return nil, fmt.Errorf("sandbox: cannot enumerate loopback listeners: %w", err)
+		}
+		found := false
+		for line := range strings.SplitSeq(string(out), "\n") {
+			if !strings.HasPrefix(line, "n") {
+				continue
+			}
+			local, _, _ := strings.Cut(line, "->")
+			if i := strings.LastIndexByte(local, ':'); i >= 0 {
+				if p, err := strconv.Atoi(local[i+1:]); err == nil && p > 0 {
+					seen[p] = true
+					found = true
+				}
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("sandbox: no usable listener data from netstat or lsof")
 		}
 	}
 	var ports []int
@@ -227,7 +257,7 @@ func hostListeners() []int {
 		ports = append(ports, p)
 	}
 	sort.Ints(ports)
-	return ports
+	return ports, nil
 }
 
 func sbString(s string) string {
@@ -338,7 +368,11 @@ func (iso *isolation) allowRead(p string) error {
 func (iso *isolation) profileNow() (string, error) {
 	var b strings.Builder
 	b.WriteString(iso.profileBase)
-	for _, p := range hostListeners() {
+	ports, err := hostListeners()
+	if err != nil {
+		return "", err
+	}
+	for _, p := range ports {
 		fmt.Fprintf(&b, "(deny network-outbound (remote ip \"localhost:%d\"))\n", p)
 	}
 	for _, p := range iso.loopback {
