@@ -39,6 +39,17 @@ func TestMain(m *testing.M) {
 		// the fallback so no test installs one over the network.
 		typescriptFallback = func(context.Context) string { return filepath.Dir(nm) }
 	}
+	// In an OxRed run the outer Go build writes a private overlay, not
+	// the disk cache each nested fixture reads. Seed that run-local disk
+	// cache once so each fixture need not rebuild the test harness.
+	if strings.Contains(os.Getenv("GOCACHEPROG"), " "+goCacheProgCmd+" ") {
+		cmd := exec.Command("go", "build", "testing", "testing/internal/testdeps")
+		cmd.Env = cleanEnv("GOCACHEPROG=")
+		cmd.Stderr = os.Stderr
+		if err := cmd.Run(); err != nil {
+			panic(err)
+		}
+	}
 	os.Exit(m.Run())
 }
 

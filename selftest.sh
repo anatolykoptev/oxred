@@ -36,4 +36,17 @@ if [[ -z "${OXRED_NODE_MODULES:-}" ]]; then
   export OXRED_NODE_MODULES="$js/node_modules"
 fi
 cd "$here"
+if [[ ${1:-} == --prepare-ci ]]; then
+  printf 'OXRED_PYTHON=%s\nOXRED_NODE_MODULES=%s\n' "$OXRED_PYTHON" "$OXRED_NODE_MODULES" >> "${GITHUB_ENV:?}"
+  exit 0
+fi
+if [[ ${1:-} == --shard ]]; then
+  # Partition the actual top-level names, including fuzz seeds and examples.
+  # Each process has its own TestMain, environment and host lock.
+  index=$2 total=$3
+  [[ $index =~ ^[0-9]+$ && $total =~ ^[1-9][0-9]*$ ]] && (( index < total )) || exit 2
+  names=$(go test -list . . | awk -v i="$index" -v n="$total" '/^(Test|Example|Fuzz)/ && k++ % n == i' | paste -sd '|' -)
+  [[ -n $names ]] || { echo "empty test shard $index/$total" >&2; exit 1; }
+  set -- -run "^($names)$"
+fi
 exec nice -n 10 go test -count=1 -timeout 30m "$@" .

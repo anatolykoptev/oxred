@@ -10,7 +10,11 @@ permissions:
 
 jobs:
   # The macOS job exists because the sandbox tests need sandbox-exec.
-  macos:
+  selftest-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -20,15 +24,21 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go vet ./...
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
-        with:
-          version: "0.13.10"
-          enable-cache: false
+        if: strategy.job-index == 0
+      - uses: ./.github/actions/selftest
       - name: selftest
         run: |
           export TMPDIR="$RUNNER_TEMP/t"
           export OXRED_LOCK="$RUNNER_TEMP/lock"
-          ./selftest.sh
+          ./selftest.sh --shard ${{ strategy.job-index }} ${{ strategy.job-total }}
+
+  # Preserve the single required check and surface any cancelled or failed shard.
+  macos:
+    needs: selftest-macos
+    if: always()
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - run: test "${{ needs.selftest-macos.result }}" = success
 
   standards:
     runs-on: ubuntu-24.04-arm
