@@ -45,7 +45,7 @@ Changed files fall in three groups:
   (`#[cfg(test)] mod tests;`) and the `tests.rs` file itself carries no
   marker to read: a production module with such a name, when it is the only
   changed file, therefore reads `NO_PROD_CHANGE` (20), not `NO_TESTS` (14);
-- *kept*, never reverted: manifests and lockfiles (`go.mod`, `package.json`,
+- *kept* at head during the file revert (subject to the runner config rules below): manifests and lockfiles (`go.mod`, `package.json`,
   `pnpm-lock.yaml`, `pyproject.toml`, ...), docs, CI config (reverting a
   manifest would fake a `BUILD_ONLY` and desync linked dependencies);
 - *production*: everything else, optionally narrowed by `--prod`.
@@ -54,7 +54,7 @@ Changed files fall in three groups:
 
 One table (`runnerCfgs` in `classify.go`) lists the files a runner reads. It makes two separate decisions for each file: which version a revert variant uses, and which changed lines are `runner_config_changed` rather than the review-only `runner_config_touched`.
 
-Every revert variant runs with the merge-base version of `pytest.ini`, `tox.ini`, `.coveragerc`, `setup.cfg`, `pyproject.toml`, `package.json`, `tsconfig*.json` and the Vitest/Jest/Vite/Playwright config or workspace file, so a change cannot steer its own gate (dependencies come from the linked install, not the manifest). `go.mod`, `go.work`, `conftest.py` and the Vitest/Jest setup files stay at head, because new dependencies and fixtures must resolve; their risky lines still gate. Deleting any file in the table is always `runner_config_changed`.
+Every revert variant runs with the merge-base version of `pytest.ini`, `tox.ini`, `.coveragerc`, `setup.cfg`, `pyproject.toml`, `package.json`, `tsconfig*.json` and the Vitest/Jest/Vite/Playwright config or workspace file, so a change cannot steer its own gate (dependencies come from the linked install, not the manifest). The file revert keeps `go.mod`, `go.work`, `conftest.py` and the Vitest/Jest setup files at head so new dependencies and fixtures resolve. Their risky lines still gate. Deleting any file in the table is always `runner_config_changed`.
 
 Files whose table entry has no `gate` pattern flag **any** changed line:
 
@@ -83,7 +83,9 @@ git in the clone (see [Safety and isolation](safety.md)).
 1. *merge-base*: the touched packages/files at merge-base: the PASS_TO_PASS baseline.
 2. *head*, twice: whole scope, then the targets (+ holdout + regression candidates).
 3. *file revert*: production files back to merge-base, tests at head. A
-   failure is confirmed by a second run before it counts.
+   failure is confirmed by a second run before it counts. When a Go requirement
+   changes version, the [dependency revert](verdicts.md#go-dependency-revert)
+   retries existing Go tests that got `NOT_RED` here with the old dependencies.
 4. *fine revert*, for targets whose test could not run in step 3:
    - Go: declaration level. Changed function bodies and values go back to
      base; new declarations and types stay; base-only helpers are re-added
