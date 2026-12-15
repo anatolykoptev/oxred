@@ -1,0 +1,7 @@
+# Checks every pull request must pass before merge.
+# macos covers all selftest-macos shards and fails if any fail or are cancelled.
+# oxred reports informational verdicts and skips drafts.
+# release-please runs only on pushes to main or manual dispatch.
+selftest
+standards
+macos
