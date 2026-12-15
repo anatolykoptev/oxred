@@ -94,11 +94,7 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 	}
 	r = append(r, objectStores(ctx, rc.repo)...)
 	r = append(r, linkTargets(rc.wt, rc.opt.links)...)
-	var chains []string
-	for _, p := range r {
-		chains = append(chains, symlinkChain(p)...)
-	}
-	return append(r, chains...)
+	return r
 }
 
 // symlinkChain lists every symlink met while resolving p, component by
@@ -315,6 +311,17 @@ func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 		sbPaths("subpath", []string{run}), sbPaths("subpath", []string{out}))
 	fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", userDataRoots()))
 	fmt.Fprintf(&b, "(allow file-read*%s)\n", sbPaths("subpath", reads))
+	// A link on the way to a tool needs traversal, not recursive access
+	// to its destination. Recompute these literals for late additions too.
+	links := map[string]bool{}
+	for _, p := range reads {
+		for _, link := range symlinkChain(p) {
+			if !links[link] {
+				fmt.Fprintf(&b, "(allow file-read* (literal %s))\n", sbString(link))
+				links[link] = true
+			}
+		}
+	}
 	var lits strings.Builder
 	for _, a := range ancestors(reads) {
 		fmt.Fprintf(&lits, " (literal %s)", sbString(a))
@@ -346,7 +353,7 @@ func (iso *isolation) allowRead(p string) error {
 	}
 	iso.mu.Lock()
 	defer iso.mu.Unlock()
-	iso.reads = append(append(iso.reads, p), symlinkChain(p)...)
+	iso.reads = append(iso.reads, p)
 	return iso.writeProfile(iso.reads, iso.loopback)
 }
 
