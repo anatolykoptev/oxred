@@ -283,6 +283,9 @@ func TestRustTestOnlyNoProdChange(t *testing.T) {
 	f := newFixture(t, map[string]string{
 		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
 		"src/foo.rs": "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
+		// The crate needs a target for cargo to build it at all (#96's adapter
+		// runs it); the test file is a module of the lib, so its tests collect.
+		"src/lib.rs": "#[cfg(test)]\nmod foo_tests;\n",
 	}, map[string]string{
 		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
 	})
@@ -290,24 +293,6 @@ func TestRustTestOnlyNoProdChange(t *testing.T) {
 	expect(t, r, "NO_PROD_CHANGE", nil)
 	if r.ExitCode != 20 {
 		t.Errorf("exit %d, want 20", r.ExitCode)
-	}
-}
-
-// A diff that also changes a production file keeps UNSUPPORTED: oxred has no
-// Rust adapter, so a mixed diff cannot be guarded. Mutation: the same
-// fixture returning NO_PROD_CHANGE proves the branch swallows mixed diffs.
-func TestRustMixedDiffUnsupported(t *testing.T) {
-	f := newFixture(t, map[string]string{
-		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
-		"src/foo.rs": "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
-	}, map[string]string{
-		"src/foo.rs":       "pub fn abs(x: i32) -> i32 {\n    if x < 0 { -x } else { x }\n}\n",
-		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
-	})
-	r := f.run()
-	expect(t, r, "UNSUPPORTED", nil)
-	if r.ExitCode != 15 {
-		t.Errorf("exit %d, want 15", r.ExitCode)
 	}
 }
 

@@ -20,7 +20,7 @@ Separate from the macOS sandbox profile, oxred enforces:
   files are matched against head's `.gitignore` files in a private repository under
   the run directory's `out/`, with no system or global git config.
 - **Private environment.** `HOME`, `TMPDIR`, XDG directories and npm/uv/pip caches
-  live in the run directory. `go`, `node` and `python` are resolved to real binaries
+  live in the run directory. `go`, `node`, `python` and `cargo` are resolved to real binaries
   first (version-manager shims read user configuration). The environment scrub is name-based: it drops a variable whose upper-cased name
   contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `API_KEY`,
   `PRIVATE_KEY` or `ACCESS_KEY`; whose name starts with `AWS_`, `GH_` or `GIT_CONFIG`;
@@ -39,6 +39,13 @@ Separate from the macOS sandbox profile, oxred enforces:
   `GOCACHEPROG` set to oxred itself: hits come from the caller's `GOCACHE`, new
   entries go to the run directory and are deleted with it. Go trusts a cache entry by
   id and size, so a writable shared cache would let a test poison later builds.
+- **Cargo build environment.** The sandbox denies reads under the caller's home
+  by default; `CARGO_HOME` and `RUSTUP_HOME` (and the resolved `cargo`/`rustc`)
+  are read-only allow-backs, because cargo's registry cache and toolchain live
+  there. `CARGO_TARGET_DIR` is pointed at the run directory unless the caller set
+  an absolute one, so build artifacts never land in the worktree. `cargo fetch`
+  warms the registry before any test runs, the way `go mod download` warms the
+  module cache.
 - **Reports over a pipe.** pytest and Vitest write their report to fd 3, a pipe
   oxred reads; no report file sits where test code can rewrite it. A stream
   with more than one document, or from a runner killed by a signal, is an

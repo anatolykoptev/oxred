@@ -81,6 +81,8 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 			r = append(r, filepath.Dir(filepath.Dir(canonPath(b))))
 		}
 	}
+	// Only grant the resolved Rust tools and selected installation.
+	r = append(r, iso.rustReads()...)
 	py := rc.python()
 	if out, err := exec.CommandContext(ctx, py, "-c", "import sys; print(sys.prefix); print(sys.base_prefix); print(sys.executable)").Output(); err == nil {
 		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -94,6 +96,17 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 	}
 	r = append(r, objectStores(ctx, rc.repo)...)
 	r = append(r, linkTargets(rc.wt, rc.opt.links)...)
+	return r
+}
+
+// rustReads: the resolved toolchain install directories a sandboxed cargo run
+// reads. Only those, not all of RUSTUP_HOME: the caller's cargo home is denied
+// separately, and the run no longer needs its shim.
+func (iso *isolation) rustReads() []string {
+	var r []string
+	for _, t := range iso.rustTools {
+		r = append(r, t.dirs...)
+	}
 	return r
 }
 
@@ -304,12 +317,25 @@ var deniedMach = []string{
 func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	run := canonPath(iso.run)
 	out := filepath.Join(run, "out")
+	// Reject a toolchain root that would reopen an entire user-data tree.
+	roots := userDataRoots()
+	protectedRoots := roots
+	if iso.callerCargoHome != "" {
+		protectedRoots = append(protectedRoots, iso.callerCargoHome)
+	}
+	for _, grant := range iso.rustReads() {
+		for _, protected := range protectedRoots {
+			if rel, err := filepath.Rel(canonPath(grant), canonPath(protected)); err == nil && filepath.IsLocal(rel) {
+				return &envError{msg: "Rust toolchain read grant covers user data: " + grant, brief: "unsafe Rust toolchain root"}
+			}
+		}
+	}
 	iso.reads = reads
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
-	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))\n(deny file-write*%s)\n",
-		sbPaths("subpath", []string{run}), sbPaths("subpath", []string{out}))
-	fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", userDataRoots()))
+	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))", sbPaths("subpath", []string{run}))
+	fmt.Fprintf(&b, "\n(deny file-write*%s)\n", sbPaths("subpath", []string{out}))
+	fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", roots))
 	fmt.Fprintf(&b, "(allow file-read*%s)\n", sbPaths("subpath", reads))
 	// A link on the way to a tool needs traversal, not recursive access
 	// to its destination. Recompute these literals for late additions too.
@@ -321,6 +347,9 @@ func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 				links[link] = true
 			}
 		}
+	}
+	if iso.callerCargoHome != "" {
+		fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", []string{iso.callerCargoHome}))
 	}
 	var lits strings.Builder
 	for _, a := range ancestors(reads) {
