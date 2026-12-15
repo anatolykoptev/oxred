@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.9](https://github.com/anatolykoptev/oxred/compare/v0.2.8...v0.2.9) (2026-12-15)
+
+
+### Added
+
+* **rust:** Rust adapter for mutation runs ([#121](https://github.com/anatolykoptev/oxred/issues/121)) ([33d7d32](https://github.com/anatolykoptev/oxred/commit/33d7d329d890f63a1b347f172c1334ee74a54292))
+
 ## [0.2.8](https://github.com/anatolykoptev/oxred/compare/v0.2.7...v0.2.8) (2026-12-15)
 
 
