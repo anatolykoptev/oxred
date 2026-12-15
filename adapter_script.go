@@ -176,14 +176,15 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 func (so scriptOut) parsed(path string, blob []byte, script string) (parsed, error) {
 	src := newSource(blob)
 	p := parsed{Helpers: map[string]string{}, RowStart: src.f.Lines()}
+	ts := script == "scripts/tsparse.cjs"
 	opens := opensHashComment
-	if script == "scripts/tsparse.cjs" {
+	if ts {
 		opens = opensTSMasked
 	}
 	// TypeScript masks comments and literal text together: an assertion-shaped
 	// word inside either is not code. Both lists are needed, so a script that
 	// could place only one leaves Code empty and the caller reads raw rows.
-	if so.Comments != nil && (script != "scripts/tsparse.cjs" || so.Literals != nil) {
+	if so.Comments != nil && (!ts || so.Literals != nil) {
 		ranges := append([][2]int{}, (*so.Comments)...)
 		if so.Literals != nil {
 			ranges = append(ranges, (*so.Literals)...)
