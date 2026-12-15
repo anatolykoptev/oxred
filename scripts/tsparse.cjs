@@ -2,7 +2,7 @@
 
 // oxred: list vitest tests in one spec file with their extents,
 // using the repo's own `typescript` package. Usage: node tsparse.cjs ROOT FILE UNRESOLVED_EXIT
-// Prints {"tests":[{name,start,end,refs}],"helpers":{name:[start,end]},"comments":[[start,end]]|null}
+// Prints {"tests":[{name,start,end,refs}],"helpers":{name:[start,end]},"comments":[[start,end]]|null,"literals":[[start,end]]|null}
 // Every position is a UTF-8 byte offset into the file's exact bytes (end exclusive).
 // No line number leaves this script: TypeScript counts U+2028 and U+2029 as line
 // breaks and git does not, so the caller turns offsets into rows, once.
@@ -116,7 +116,10 @@ visit(sf, [])
 // canHaveTrailingTrivia), MIT License; see NOTICE. It finds every comment the way the
 // TypeScript parser does: the leading and trailing comment ranges of each token of the
 // syntax tree, so a `//` or a `/*` inside a string, a template or a regular expression is
-// never taken for a comment (a raw scanner loop mis-lexes regex literals).
+// never taken for a comment (a raw scanner loop mis-lexes regex literals). The same token
+// walk yields every literal: a string, a regular expression and each part of a template
+// literal. Their text is not code, so the caller blanks it too; a template substitution
+// is a separate expression node, not one of these tokens, so `${expect(x)}` keeps its call.
 const K = ts.SyntaxKind
 const isJsxElementOrFragment = (n) => n.kind === K.JsxElement || n.kind === K.JsxFragment
 const isJsDoc = (n) => n.kind >= K.FirstJSDocNode && n.kind <= K.LastJSDocNode
@@ -158,23 +161,30 @@ function canHaveTrailingTrivia(token) {
   }
   return true
 }
-function commentRanges() {
-  const out = []
-  const add = (pos, end) => out.push([u8[pos], u8[end]])
+const LITERAL = new Set([K.StringLiteral, K.RegularExpressionLiteral, K.NoSubstitutionTemplateLiteral, K.TemplateHead, K.TemplateMiddle, K.TemplateTail])
+function maskRanges() {
+  const comments = []
+  const literals = []
+  const add = (pos, end) => comments.push([u8[pos], u8[end]])
   const notJsx = sf.languageVariant !== ts.LanguageVariant.JSX
   for (const token of iterateTokens(sf)) {
+    if (LITERAL.has(token.kind)) literals.push([u8[token.getStart(sf)], u8[token.end]])
     if (token.pos === token.end) continue
     if (token.kind !== K.JsxText) {
       ts.forEachLeadingCommentRange(src, token.pos === 0 ? (ts.getShebang(src) || '').length : token.pos, add)
     }
     if (notJsx || canHaveTrailingTrivia(token)) ts.forEachTrailingCommentRange(src, token.end, add)
   }
-  return out
+  return { comments, literals }
 }
 let comments = null
+let literals = null
 try {
-  comments = commentRanges()
+  const ranges = maskRanges()
+  comments = ranges.comments
+  literals = ranges.literals
 } catch (e) {
   comments = null
+  literals = null
 }
-process.stdout.write(JSON.stringify({ tests, helpers, comments }))
+process.stdout.write(JSON.stringify({ tests, helpers, comments, literals }))

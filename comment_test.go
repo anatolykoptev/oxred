@@ -168,7 +168,7 @@ func TestUnidentifiedGoFuzzAssertionFailsFast(t *testing.T) {
 
 // A vitest docblock that quotes an assertion, edited outside every test, is a
 // comment: the TypeScript scanner places it, so the run goes on and ends RED.
-// A regex literal or a string holding "//" stays code.
+// A regex literal or a string holding "//" is not a comment.
 // Mutation: stop blanking comments in tsparse.cjs (return the source as is)
 // and this fails by assertion (UNSUPPORTED).
 func TestTSDocblockQuotingAssertionIsNotAnUnidentifiedAssertion(t *testing.T) {
@@ -353,5 +353,66 @@ func TestTSAssertionAfterAHelperOnOneRow(t *testing.T) {
 	r := f.run("--link", "node_modules="+nm, "--no-history")
 	if r.Verdict != "UNSUPPORTED" || !hasFinding(r, "unidentified_test", "") {
 		t.Errorf("verdict %s %+v, want UNSUPPORTED with an unidentified_test finding", r.Verdict, r.Findings)
+	}
+}
+
+// Assertion-shaped text inside a TypeScript string, regular expression or
+// template literal is not code on a changed row of either side of the diff: a
+// literal row must leave the run RED, not stop it as unidentified. A real call
+// inside a template substitution is still code, and a helper before the
+// literal keeps its byte extent, so the substitution is still reported.
+// Mutation: drop the literal ranges from the mask (scripts/tsparse.cjs or
+// adapter_script.go) and the added and deleted literal cases fail by assertion
+// (UNSUPPORTED instead of RED); mask the whole template expression and the
+// substitution case fails by assertion (RED instead of UNSUPPORTED).
+func TestTSLiteralTextOutsideATestIsNotAnAssertion(t *testing.T) {
+	nm := nodeModules(t)
+	const (
+		pkg      = "{\"type\":\"module\"}\n"
+		header   = "import { expect, it } from 'vitest'\nimport { x } from './m'\n\n"
+		newTest  = "import { expect, it } from 'vitest'\nimport { x } from './m'\n\nit('new', () => {\n  expect(x).toBe(2)\n})\n"
+		helper   = "const label = \"new\"; "
+		plain    = "console.log(\"ok\")\n"
+		quoted   = "console.log(\"expect(value)\")\n"
+		template = "console.log(`expect(value)`)\n"
+		regex    = "console.log(/expect(value)/)\n"
+		subst    = "console.log(`${expect(value)}`)\n"
+	)
+	run := func(oldRow, newRow string) *report {
+		f := newFixture(t, map[string]string{
+			"package.json": pkg, ".gitignore": "node_modules\n",
+			"src/m.ts":      "export const x = 1\n",
+			"src/m.test.ts": header + oldRow,
+		}, map[string]string{
+			"src/m.ts":      "export const x = 2\n",
+			"src/m.test.ts": header + newRow,
+			"src/n.test.ts": newTest,
+		})
+		return f.run("--link", "node_modules="+nm, "--no-history")
+	}
+	for _, c := range []struct {
+		name, oldRow, newRow string
+		want                 string
+	}{
+		{"added string literal", helper + plain, helper + quoted, "RED"},
+		{"deleted string literal", helper + quoted, helper + plain, "RED"},
+		{"added template literal", helper + plain, helper + template, "RED"},
+		{"deleted template literal", helper + template, helper + plain, "RED"},
+		{"added regular expression literal", helper + plain, helper + regex, "RED"},
+		{"template substitution is code", helper + plain, helper + subst, "UNSUPPORTED"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := run(c.oldRow, c.newRow)
+			if c.want == "RED" {
+				expect(t, r, "RED", map[string]string{"new": vRed})
+				if hasFinding(r, "unidentified_test", "") {
+					t.Errorf("literal text was reported as an assertion: %+v", r.Findings)
+				}
+				return
+			}
+			if r.Verdict != "UNSUPPORTED" || !hasFinding(r, "unidentified_test", "") {
+				t.Errorf("verdict %s %+v, want UNSUPPORTED with an unidentified_test finding", r.Verdict, r.Findings)
+			}
+		})
 	}
 }

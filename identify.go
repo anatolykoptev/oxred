@@ -233,8 +233,8 @@ func (r *runner) markSourceReaders() {
 // file, outside every test the parse found and every helper, belongs to a
 // test oxred cannot address (TestCase class without a Test name, it.each,
 // a testify suite method): unidentified_test, and UNSUPPORTED. A line is
-// judged on its code: the parse's comment-masked text (parsed.Code), so an
-// assertion a comment quotes is not one. The raw diff line stands in, counted
+// judged on its code: the parse's masked text (parsed.Code), so an assertion a
+// comment or a literal quotes is not one. The raw diff line stands in, counted
 // as code, only when the parse gave no text for that line.
 func (r *runner) changedOutsideTests(ctx context.Context, path string, hp, bp parsed) {
 	p, ok := patternsFor(path)

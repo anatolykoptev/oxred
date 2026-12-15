@@ -34,6 +34,10 @@ type scriptOut struct {
 	// Comments is the byte range of every comment; null when the script could
 	// not place them.
 	Comments *[][2]int `json:"comments"`
+	// Literals is the byte range of every string, regular expression and
+	// template literal part; null when the script could not place them. Only
+	// the TypeScript parser reports it.
+	Literals *[][2]int `json:"literals"`
 }
 
 // tsExitUnresolvable is the exit status oxred asks scripts/tsparse.cjs to use
@@ -102,17 +106,24 @@ func parseWithScript(ctx context.Context, rc *runCtx, script, interp string, arg
 }
 
 // parsed turns a script's offsets into a parse of src. An extent outside the
-// file is an error, never a guess; comment ranges the file does not confirm
-// leave Code empty (source.mask), so the caller reads the raw diff lines.
+// file is an error, never a guess; ranges the file does not confirm leave Code
+// empty (source.mask), so the caller reads the raw diff lines.
 func (so scriptOut) parsed(path string, blob []byte, script string) (parsed, error) {
 	src := newSource(blob)
 	p := parsed{Helpers: map[string]string{}, RowStart: src.f.Lines()}
 	opens := opensHashComment
 	if script == "scripts/tsparse.cjs" {
-		opens = opensSlashComment
+		opens = opensTSMasked
 	}
-	if so.Comments != nil {
-		if rows, ok := src.mask(*so.Comments, opens); ok {
+	// TypeScript masks comments and literal text together: an assertion-shaped
+	// word inside either is not code. Both lists are needed, so a script that
+	// could place only one leaves Code empty and the caller reads raw rows.
+	if so.Comments != nil && (script != "scripts/tsparse.cjs" || so.Literals != nil) {
+		ranges := append([][2]int{}, (*so.Comments)...)
+		if so.Literals != nil {
+			ranges = append(ranges, (*so.Literals)...)
+		}
+		if rows, ok := src.mask(ranges, opens); ok {
 			p.Code = rows
 		}
 	}

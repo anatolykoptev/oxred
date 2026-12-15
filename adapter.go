@@ -91,10 +91,11 @@ type parsed struct {
 	// the shape's name, so an unidentified finding can say what it is.
 	Opaque []opaqueSpan
 	// Code is the file's text, one entry per row (split on "\n", git's rule),
-	// with every byte of every comment replaced by a space: what is left is the
-	// code the language's own lexer sees, so a pattern that looks for an
-	// assertion never matches text a comment quotes. Each parse fills it from
-	// the comment ranges of the language's own tokenizer (go/parser, the
+	// with every byte of every comment (and, for TypeScript, every string,
+	// regular expression and template literal part) replaced by a space: what
+	// is left is the code the language's own lexer sees, so a pattern that looks
+	// for an assertion never matches text a comment or a literal quotes. Each
+	// parse fills it from the ranges of the language's own parser (go/parser, the
 	// TypeScript scanner, Python's tokenize); nil when they could not be
 	// trusted (see source.mask).
 	Code []string
