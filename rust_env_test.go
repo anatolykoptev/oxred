@@ -40,6 +40,9 @@ func requireCargo(t *testing.T) {
 	cmd := exec.Command(bin, "--version")
 	cmd.Env = env
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if os.Getenv("CI") != "" {
+			t.Fatalf("cargo is on PATH but does not run in CI (%v: %s): the Rust fixture runs need a usable toolchain", err, strings.TrimSpace(string(out)))
+		}
 		t.Skipf("cargo is on PATH but does not run (%v: %s): the Rust fixture runs need a usable toolchain", err, strings.TrimSpace(string(out)))
 	}
 }
@@ -100,9 +103,173 @@ func TestRustCargoHomeIsPrivate(t *testing.T) {
 		t.Fatal(err)
 	}
 	prof := []byte(iso.profileBase)
-	for _, bad := range []string{callerHome, shared} {
-		if strings.Contains(string(prof), canonPath(bad)) || strings.Contains(string(prof), bad) {
-			t.Errorf("sandbox profile names %q", bad)
+	if !strings.Contains(string(prof), "(deny file-read* (subpath "+strconv.Quote(canonPath(callerHome))+")") &&
+		!strings.Contains(string(prof), "(deny file-read* (subpath "+strconv.Quote(callerHome)+")") {
+		t.Errorf("sandbox profile lacks the caller cargo home deny for %q:\n%s", callerHome, prof)
+	}
+	if strings.Contains(string(prof), canonPath(shared)) || strings.Contains(string(prof), shared) {
+		t.Errorf("sandbox profile names the shared target dir %q", shared)
+	}
+}
+
+// A caller cargo home outside the user-data roots is denied by path, not left
+// readable by (allow default). The test uses a path string only: no host dir.
+// Mutation: dropping callerCargoHome from writeProfile lets /opt/... stay
+// readable; the deny assertion fails.
+func TestRustCallerCargoHomeDeniedOutsideUserDataRoots(t *testing.T) {
+	callerHome := filepath.Join(string(filepath.Separator), "opt", "oxred-test-cargo-home")
+	run := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(run, "out"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	iso := &isolation{
+		run:             run,
+		callerCargoHome: callerHome,
+		rustupHome:      filepath.Join(string(filepath.Separator), "rustup"),
+		rustTools: map[string]rustToolchain{
+			"/src/crate": {name: "nightly", dirs: []string{"/rustup/toolchains/nightly"}},
+		},
+	}
+	if err := iso.writeProfile(iso.rustReads(), nil); err != nil {
+		t.Fatal(err)
+	}
+	prof := string(iso.profileBase)
+	if !strings.Contains(prof, "(deny file-read* (subpath "+strconv.Quote(callerHome)+"))") {
+		t.Errorf("sandbox profile lacks the explicit cargo-home deny:\n%s", prof)
+	}
+	if strings.Contains(prof, "(allow file-read* (subpath "+strconv.Quote(iso.rustupHome)+"))") {
+		t.Errorf("sandbox allows all of RUSTUP_HOME instead of the resolved toolchain:\n%s", prof)
+	}
+	if !strings.Contains(prof, "(allow file-read* (subpath "+strconv.Quote("/rustup/toolchains/nightly")+"))") {
+		t.Errorf("sandbox lacks the resolved toolchain dir:\n%s", prof)
+	}
+}
+
+// A rust-toolchain.toml channel is resolved even when rustup has no default:
+// the file, not the working directory or rustup's default, chooses the run's
+// toolchain. Mutation: asking rustup for its active toolchain first (or letting
+// rustup read the crate dir) fails here before `cargo test` is reached.
+func TestRustToolchainFileWinsOverMissingDefault(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "rustup.log")
+	cargo := fakeCargo(t, filepath.Join(dir, "cargo.log"), 0, "")
+	binDir := filepath.Dir(cargo)
+	for _, name := range []string{"rustc", "rustdoc"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rustup := filepath.Join(dir, "rustup")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\n" +
+		"case \"$1\" in\n" +
+		"  show) echo 'no default toolchain' >&2; exit 1 ;;\n" +
+		"  which) echo \"" + binDir + "/$4\" ;;\n" +
+		"  *) exit 1 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(rustup, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	wt := t.TempDir()
+	for p, src := range map[string]string{
+		"Cargo.toml":          "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+		"src/lib.rs":          "pub fn one() -> i32 { 1 }\n",
+		"rust-toolchain.toml": "[toolchain]\nchannel = \"nightly-2026-01-01\"\n",
+	} {
+		full := filepath.Join(wt, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := t.TempDir()
+	iso := &isolation{run: run, cargoHome: filepath.Join(run, "cargo-home"), rustupHome: t.TempDir(),
+		bins: map[string]string{"cargo": cargo}, rustTools: map[string]rustToolchain{}}
+	rc := &runCtx{wt: wt, changes: []change{{Path: "src/lib.rs", Status: 'M'}}}
+	if err := iso.resolveRustToolchains(context.Background(), rc); err != nil {
+		t.Fatalf("resolveRustToolchains = %v, want the file's toolchain", err)
+	}
+	tc, ok := iso.rustToolchainForDir(wt)
+	if !ok || tc.name != "nightly-2026-01-01" {
+		t.Fatalf("resolved toolchain = %+v, want nightly-2026-01-01", tc)
+	}
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal("rustup never ran: ", err)
+	}
+	if strings.Contains(string(b), "show active-toolchain") {
+		t.Errorf("resolution asked rustup for a default although the crate names a channel:\n%s", b)
+	}
+}
+
+// The channel is read from the repository's toolchain file, not from rustup's
+// working-directory lookup, and the toolchain name drives `rustup which`.
+// Mutation: letting rustup choose the toolchain from the crate dir (or
+// skipping the file) names the default and fails the log assertion.
+func TestRustToolchainFileDrivesRustup(t *testing.T) {
+	dir := t.TempDir()
+	log := filepath.Join(dir, "rustup.log")
+	cargoLog := filepath.Join(dir, "cargo.log")
+	cargo := fakeCargo(t, cargoLog, 0, "")
+	binDir := filepath.Dir(cargo)
+	for _, name := range []string{"rustc", "rustdoc"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rustup := filepath.Join(dir, "rustup")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\n" +
+		"case \"$1\" in\n" +
+		"  which) echo \"" + binDir + "/$4\" ;;\n" +
+		"  *) exit 1 ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(rustup, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := t.TempDir()
+	iso := &isolation{run: run, cargoHome: filepath.Join(run, "cargo-home"), rustupHome: t.TempDir(),
+		bins: map[string]string{"cargo": cargo}, rustTools: map[string]rustToolchain{}}
+	got, err := iso.resolveRustToolchain(context.Background(), &runCtx{}, "nightly-2026-01-01", rustup, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.name != "nightly-2026-01-01" || got.cargo != cargo {
+		t.Errorf("toolchain = %+v, want the file's name and %q", got, cargo)
+	}
+	b, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal("rustup never ran: ", err)
+	}
+	for _, tool := range []string{"cargo", "rustc", "rustdoc"} {
+		if !strings.Contains(string(b), "which --toolchain nightly-2026-01-01 "+tool) {
+			t.Errorf("rustup log lacks the pinned %s lookup:\n%s", tool, b)
+		}
+	}
+}
+
+func TestParseRustToolchainFile(t *testing.T) {
+	for _, c := range []struct {
+		name, path, src string
+		want            string
+		bad             bool
+	}{
+		{"toml channel", "rust-toolchain.toml", "[toolchain]\nchannel = \"nightly-2026-01-01\"\n", "nightly-2026-01-01", false},
+		{"legacy line", "rust-toolchain", "# pinned\nstable\n", "stable", false},
+		{"path", "rust-toolchain.toml", "[toolchain]\npath = \"/repo/toolchain\"\n", "", true},
+		{"broken toml", "rust-toolchain.toml", "[toolchain\nchannel = \"stable\"\n", "", true},
+	} {
+		got, err := parseRustToolchain(c.path, []byte(c.src))
+		if c.bad {
+			var ee *envError
+			if !errors.As(err, &ee) {
+				t.Errorf("%s: err = %v, want an *envError", c.name, err)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("%s: got %q, %v, want %q", c.name, got, err, c.want)
 		}
 	}
 }
@@ -169,19 +336,17 @@ func splitLog(s string) (cwd, home, args string) {
 	return parts[0], parts[1], parts[2]
 }
 
-// A cargo that does not run is the caller's environment: the run ends as an
+// A cargo that does not run is the caller's environment: resolution ends as an
 // environment error (class env_setup), not a verdict on the tests. Mutation:
-// dropping the rustToolchainCheck call in run (or returning nil from it) lets
-// the broken toolchain through to the test runs; the assertion on the error
-// type fails.
+// dropping the cargo --version probe in checkRustCargo lets the broken
+// toolchain through to the test runs; the error-type assertion fails.
 func TestRustToolchainUnusableIsEnvError(t *testing.T) {
 	log := filepath.Join(t.TempDir(), "log")
 	iso := &isolation{run: t.TempDir(), bins: map[string]string{"cargo": fakeCargo(t, log, 1, "rustup could not choose a version of cargo to run")}}
-	iso.fetchEnv = cleanEnv()
-	err := rustToolchainCheck(context.Background(), iso)
+	_, err := iso.directRustToolchain(context.Background())
 	var ee *envError
 	if !errors.As(err, &ee) {
-		t.Fatalf("rustToolchainCheck = %v, want an *envError", err)
+		t.Fatalf("directRustToolchain = %v, want an *envError", err)
 	}
 	if !strings.Contains(ee.msg, "rustup could not choose") {
 		t.Errorf("message %q lacks the toolchain's own diagnosis", ee.msg)
@@ -190,7 +355,7 @@ func TestRustToolchainUnusableIsEnvError(t *testing.T) {
 		t.Errorf("class %q, want %q", class, classEnvSetup)
 	}
 	iso.bins["cargo"] = fakeCargo(t, log, 0, "")
-	if err := rustToolchainCheck(context.Background(), iso); err != nil {
+	if _, err := iso.directRustToolchain(context.Background()); err != nil {
 		t.Errorf("a working cargo must pass, got %v", err)
 	}
 }

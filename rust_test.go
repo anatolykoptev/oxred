@@ -254,7 +254,7 @@ mod tests {
 	fn test_helper() -> i32 { 1 }
 }
 `)
-	mutated := rustMutatedFns(base, head)
+	mutated := rustMutatedFns(base, head, nil)
 	names := map[string]bool{}
 	var added, altered rustItem
 	for _, it := range mutated {
@@ -285,6 +285,71 @@ mod tests {
 			t.Errorf("stub of %s kept its body: %q", it.name, body)
 		}
 	}
+}
+
+func TestRustMutatedFnsIgnoresMovedFunction(t *testing.T) {
+	base := []byte(`fn add(x: i32) -> i32 { x + 1 }
+fn changed(x: i32) -> i32 { x }
+`)
+	head := []byte(`mod nested {
+    // a move re-indents and may move a comment with it
+    fn add(x: i32) -> i32 {
+        x + 1
+    }
+}
+
+fn changed(x: i32) -> i32 { x + 2 }
+fn fresh(x: i32) -> i32 { x }
+`)
+	index := rustFunctionIndex{}
+	rustIndexFunctions(index, base)
+	mutated := rustMutatedFns(nil, head, index)
+	names := map[string]bool{}
+	for _, it := range mutated {
+		names[it.name] = true
+	}
+	if names["add"] || !names["changed"] || !names["fresh"] {
+		t.Fatalf("rustMutatedFns names %v, want changed and fresh only (add was moved)", names)
+	}
+}
+
+// A move into a new module file is not a new function: the merge-base index
+// knows its tokens exist, so no stub is offered and the run cannot credit the
+// test with a RED that only the stub's panic produced.
+func TestRustMovedFunctionIsNotStubbed(t *testing.T) {
+	requireCargo(t)
+	f := newFixture(t, map[string]string{
+		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		"src/lib.rs": `pub fn add(x: i32) -> i32 { x + 1 }
+
+#[cfg(test)]
+mod tests {
+    use super::add;
+
+    #[test]
+    fn add_works() {
+        assert_eq!(add(1), 2);
+    }
+}
+`,
+	}, map[string]string{
+		"src/lib.rs": `pub mod math;
+
+#[cfg(test)]
+mod tests {
+    use crate::math::add;
+
+    #[test]
+    fn add_works() {
+        assert_eq!(add(2), 3);
+    }
+}
+`,
+		"src/math.rs": `pub fn add(x: i32) -> i32 { x + 1 }
+`,
+	})
+	r := f.run()
+	expect(t, r, "BUILD_ONLY", map[string]string{"tests::add_works": vBuildOnly})
 }
 
 // ---- end to end --------------------------------------------------------------------

@@ -52,6 +52,8 @@ type runCtx struct {
 	wtReal         string
 	head, base, mb string
 	bl             *blobs
+	changes        []change
+	rust           bool // the Rust adapter is among the selected adapters
 	iso            *isolation
 	// mutTimeout: the go test -timeout of the line mutant pass's mutant runs,
 	// scaled from the measured head run (runLineMutants); 0 = the --timeout
@@ -423,6 +425,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if r.changes, err = changedFiles(ctx, o.repo, mb, head); err != nil {
 		return rep, err
 	}
+	r.rc.changes = r.changes
 	if err := r.classifyFiles(ctx); err != nil {
 		return rep, err
 	}
@@ -519,9 +522,6 @@ func run(ctx context.Context, o *options) (*report, error) {
 		rep.Setup = append(rep.Setup, goModDownload(ctx, r.rc.iso, t.dir, baseMods)...)
 	}
 	if containsAdapter(r.ads, "rust") {
-		if err := rustToolchainCheck(ctx, r.rc.iso); err != nil {
-			return rep, err
-		}
 		rep.Setup = append(rep.Setup, cargoFetch(ctx, r.rc.iso, t.dir)...)
 	}
 	rep.stage = stageIdentify

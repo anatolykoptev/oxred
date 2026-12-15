@@ -41,16 +41,18 @@ const (
 type isolation struct {
 	run, home, tmp, cache string
 	env                   []string
-	bins                  map[string]string // logical name -> real binary
-	cargoHome             string            // the run's private CARGO_HOME: no caller config, credentials or cache
-	rustupHome            string            // the toolchain location, passed explicitly (RUSTUP_HOME)
-	profile               string            // sandbox profile path; "" = no sandbox
-	params                []string          // sandbox-exec -D NAME=VALUE
-	status                string            // "on" or "off: reason"
-	notes                 []string          // setup notes for the report
-	fetchEnv              []string          // env for go mod download
-	profileBase           string            // profile without the per-command loopback rules
-	loopback              []int             // --loopback-port
+	bins                  map[string]string        // logical name -> real binary
+	cargoHome             string                   // the run's private CARGO_HOME: no caller config, credentials or cache
+	rustupHome            string                   // the toolchain location, passed explicitly (RUSTUP_HOME)
+	callerCargoHome       string                   // the caller's real cargo home, denied to the sandbox
+	rustTools             map[string]rustToolchain // absolute crate root -> resolved toolchain
+	profile               string                   // sandbox profile path; "" = no sandbox
+	params                []string                 // sandbox-exec -D NAME=VALUE
+	status                string                   // "on" or "off: reason"
+	notes                 []string                 // setup notes for the report
+	fetchEnv              []string                 // env for go mod download
+	profileBase           string                   // profile without the per-command loopback rules
+	loopback              []int                    // --loopback-port
 	seq                   int
 	mu                    sync.Mutex
 }
@@ -224,10 +226,20 @@ func newIsolation(ctx context.Context, rc *runCtx, run string, noSandbox bool) (
 	// build and reused by later ones) and never in the worktree, where the
 	// tree-clean check would see every artifact.
 	iso.cargoHome = filepath.Join(run, "cargo-home")
+	iso.callerCargoHome = callerCargoHome()
 	iso.rustupHome = rustupHomeFor(iso.bins["cargo"])
+	iso.rustTools = map[string]rustToolchain{}
+	if err := iso.resolveRustToolchains(ctx, rc); err != nil {
+		return nil, err
+	}
 	extra = append(extra, iso.rustEnv()...)
 	extra = append(extra, "CARGO_TARGET_DIR="+filepath.Join(iso.cache, "cargo-target"))
 	var binDirs []string
+	for _, t := range iso.rustTools {
+		if t.binDir != "" {
+			binDirs = append(binDirs, t.binDir)
+		}
+	}
 	for _, b := range iso.bins {
 		binDirs = append(binDirs, filepath.Dir(b))
 	}
@@ -304,6 +316,70 @@ func (iso *isolation) rustEnv() []string {
 	return out
 }
 
+// rustToolchainForDir returns the record resolved for a crate root.
+func (iso *isolation) rustToolchainForDir(dir string) (rustToolchain, bool) {
+	if len(iso.rustTools) == 0 {
+		return rustToolchain{}, false
+	}
+	t, ok := iso.rustTools[filepath.Clean(dir)]
+	if !ok {
+		if r, err := filepath.EvalSymlinks(dir); err == nil {
+			t, ok = iso.rustTools[filepath.Clean(r)]
+		}
+	}
+	return t, ok
+}
+
+// envOverlay replaces keys in base with extra.
+func envOverlay(base []string, extra ...string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	keys := map[string]bool{}
+	for _, e := range extra {
+		keys[strings.SplitN(e, "=", 2)[0]] = true
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, e := range base {
+		if !keys[strings.SplitN(e, "=", 2)[0]] {
+			out = append(out, e)
+		}
+	}
+	return append(out, extra...)
+}
+
+// envDrop removes keys from base.
+func envDrop(base []string, keys ...string) []string {
+	drop := map[string]bool{}
+	for _, k := range keys {
+		drop[k] = true
+	}
+	out := make([]string, 0, len(base))
+	for _, e := range base {
+		if !drop[strings.SplitN(e, "=", 2)[0]] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// execEnv is the test env with the toolchain of the crate in dir pinned:
+// absolute cargo/rustc/rustdoc and the explicit toolchain name.
+func (iso *isolation) execEnv(dir string) []string {
+	if t, ok := iso.rustToolchainForDir(dir); ok {
+		return envOverlay(iso.env, t.env()...)
+	}
+	return iso.env
+}
+
+// fetchEnvFor is the fetch env with the toolchain of the crate in dir pinned.
+func (iso *isolation) fetchEnvFor(dir string) []string {
+	if t, ok := iso.rustToolchainForDir(dir); ok {
+		return envOverlay(iso.fetchEnv, t.env()...)
+	}
+	return iso.fetchEnv
+}
+
 // cToolchainEnv resolves the C toolchain once, outside the sandbox, for cgo.
 // /usr/bin/clang is an xcrun shim: inside the sandbox it can neither read
 // nor write xcrun's lookup cache or clang's module cache in the per-user
@@ -371,6 +447,10 @@ func (rc *runCtx) execReport(ctx context.Context, dir string, report bool, name 
 	if b := rc.iso.bins[name]; b != "" {
 		bin = b
 	}
+	if t, ok := rc.iso.rustToolchainForDir(dir); ok && name == "cargo" {
+		bin = t.cargo
+	}
+	env := rc.iso.execEnv(dir)
 	// A mutant run of the line mutant pass carries its own timeout (see
 	// runCtx.mutTimeout): the process-group kill waits runGrace behind it so
 	// go's own -timeout ends the run first, within --timeout (procTimeout).
@@ -383,9 +463,9 @@ func (rc *runCtx) execReport(ctx context.Context, dir string, report bool, name 
 			return procResult{}, err
 		}
 		full := append(append([]string{"-f", prof}, rc.iso.params...), bin)
-		return runProcReport(ctx, dir, rc.iso.env, timeout, report, "sandbox-exec", append(full, args...)...)
+		return runProcReport(ctx, dir, env, timeout, report, "sandbox-exec", append(full, args...)...)
 	}
-	return runProcReport(ctx, dir, rc.iso.env, timeout, report, bin, args...)
+	return runProcReport(ctx, dir, env, timeout, report, bin, args...)
 }
 
 // goModDownload fetches every module the clone's go.mod files need, outside

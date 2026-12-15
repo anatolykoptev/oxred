@@ -99,17 +99,18 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 	return append(r, chains...)
 }
 
-// rustReads: the Rust toolchain a sandboxed `cargo test` reads beyond the
-// resolved cargo binary: rustc and the rustup home a rustup shim resolves
-// through. The cargo home is private to the run (inside the run dir), so the
-// caller's cargo config and credentials are never readable.
+// rustReads: the resolved toolchain install directories a sandboxed cargo run
+// reads. Only those, not all of RUSTUP_HOME: the caller's cargo home is denied
+// separately, and the run no longer needs its shim.
 func (iso *isolation) rustReads() []string {
 	var r []string
-	if b, err := exec.LookPath("rustc"); err == nil {
-		r = append(r, b)
+	for _, t := range iso.rustTools {
+		r = append(r, t.dirs...)
 	}
-	if iso.rustupHome != "" {
-		r = append(r, iso.rustupHome)
+	if len(r) == 0 {
+		if b, err := exec.LookPath("rustc"); err == nil {
+			r = append(r, b)
+		}
 	}
 	return r
 }
@@ -306,6 +307,9 @@ func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))", sbPaths("subpath", []string{run}))
 	fmt.Fprintf(&b, "\n(deny file-write*%s)\n", sbPaths("subpath", []string{out}))
 	fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", userDataRoots()))
+	if iso.callerCargoHome != "" {
+		fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", []string{iso.callerCargoHome}))
+	}
 	fmt.Fprintf(&b, "(allow file-read*%s)\n", sbPaths("subpath", reads))
 	var lits strings.Builder
 	for _, a := range ancestors(reads) {

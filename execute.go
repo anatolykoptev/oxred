@@ -229,6 +229,13 @@ type mutant struct {
 func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 	v := variant{name: "fine_revert", files: map[string][]byte{}, revert: true}
 	var units, stubs []mutant
+	rustIndex := map[string]rustFunctionIndex{}
+	for _, p := range r.prod {
+		if codeLang(p) == "rust" {
+			rustIndex = r.rustBaseFunctionIndex(ctx)
+			break
+		}
+	}
 	for _, p := range r.prod {
 		st := r.status[p]
 		baseSrc, _ := r.rc.bl.get(ctx, r.rc.mb, p)
@@ -253,11 +260,14 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 			continue
 		case st == 'A' && codeLang(p) == "rust":
 			// A function of a file the change adds gets the named stub it would
-			// get in a changed file: the file revert cannot build a test that
-			// imports it, so the stub decides.
-			for _, fn := range rustMutatedFns(nil, headSrc) {
+			// get in a changed file, unless the merge base has the same function
+			// under the same name and tokens: a move into a new module is not a
+			// new function and must not be stubbed. The new-file stubs share the
+			// Go both-trees gate below.
+			index := rustIndex[(rustAdapter{}).unitAt(ctx, r.rc, p)]
+			for _, fn := range rustMutatedFns(nil, headSrc, index) {
 				if content := rustStubFunction(headSrc, fn); len(content) > 0 {
-					units = append(units, mutant{id: "stub " + fn.name, file: p, content: content})
+					stubs = append(stubs, mutant{id: "stub " + fn.name, file: p, content: content, newFile: true})
 				}
 			}
 			continue
@@ -335,8 +345,10 @@ func (r *runner) fineRevert(ctx context.Context) (variant, []mutant, []mutant) {
 			v.applied = append(v.applied, "file revert "+p)
 			// The named stubs need only the two blobs: a hunk-read failure
 			// costs the hunk mutants and marks the variant incomplete, it does
-			// not take the stubs with it.
-			for _, fn := range rustMutatedFns(baseSrc, headSrc) {
+			// not take the stubs with it. The crate's merge-base index keeps a
+			// function moved in from another file out of the stubs.
+			index := rustIndex[(rustAdapter{}).unitAt(ctx, r.rc, p)]
+			for _, fn := range rustMutatedFns(baseSrc, headSrc, index) {
 				if content := rustStubFunction(headSrc, fn); len(content) > 0 {
 					units = append(units, mutant{id: "stub " + fn.name, file: p, content: content})
 				}
@@ -779,10 +791,10 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 		if pending, err = r.step(ctx, t, fine, pending); err != nil {
 			return err
 		}
-		// The fine rung keeps a new file whole, so a Go test whose subject is
-		// a function of that file passes it whatever the code does. Its pass
-		// is not NOT_RED yet: stub the new file's functions to zero results
-		// and let that decide. (A new helper inside a changed file stays
+		// The fine rung keeps a new file whole, so a Go or Rust test whose
+		// subject is a function of that file passes it whatever the code does.
+		// Its pass is not NOT_RED yet: stub the new file's functions to zero
+		// results and let that decide. (A new helper inside a changed file stays
 		// NOT_RED: see TestGoHelperOnlyNotRed.)
 		// Mutation: drop this block and TestGoMixedDiffNewFileStubbed fails
 		// by assertion (NOT_RED instead of RED).
@@ -796,7 +808,7 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 		var passed []*target
 		saved := map[*target]pass{}
 		for _, tg := range before {
-			if len(newStubs) > 0 && tg.ad.name() == "go" && tg.tr.Verdict == vNotRed && tg.tr.Variant == "fine_revert" {
+			if len(newStubs) > 0 && (tg.ad.name() == "go" || tg.ad.name() == "rust") && tg.tr.Verdict == vNotRed && tg.tr.Variant == "fine_revert" {
 				saved[tg] = pass{tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason}
 				tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason = "", "", ""
 				passed = append(passed, tg)
@@ -892,7 +904,45 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 		return nil
 	}
 	_, err = r.mutantPass(ctx, t, muts, pending, stubbed, nil, "")
-	return err
+	if err != nil {
+		return err
+	}
+	// An added-file Rust function's only call-site mutation is its new-file
+	// stub, but the hunk mutants of the same diff take the pass above and a
+	// hunk revert of the `pub mod` line does not build. When that leaves a
+	// test BUILD_ONLY, try the new-file stubs on the head tree: a kill is a
+	// real call-site kill of code the change adds, a survival keeps the
+	// BUILD_ONLY. Mutation: dropping this block makes
+	// TestRustAddedFileFunctionStubRed end BUILD_ONLY.
+	if len(units1) > 0 {
+		var newStubs []mutant
+		for _, m := range stubs {
+			if m.newFile {
+				newStubs = append(newStubs, m)
+			}
+		}
+		type pass struct{ verdict, variant, reason string }
+		saved := map[*target]pass{}
+		var open []*target
+		for _, tg := range pending {
+			if tg.ad.name() == "rust" && tg.tr.Verdict == vBuildOnly {
+				saved[tg] = pass{tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason}
+				open = append(open, tg)
+			}
+		}
+		if len(newStubs) > 0 && len(open) > 0 {
+			if _, err := r.mutantPass(ctx, t, newStubs, open, true, nil, "head"); err != nil {
+				return err
+			}
+			for _, tg := range open {
+				if tg.tr.Verdict != vRed {
+					p := saved[tg]
+					tg.tr.Verdict, tg.tr.Variant, tg.tr.Reason = p.verdict, p.variant, p.reason
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func allImports(ls []string, p langPatterns) bool {

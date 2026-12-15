@@ -6,6 +6,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,6 +20,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/BurntSushi/toml"
 )
 
 // The Rust adapter. Tests are found statically by a lexer of the file (no
@@ -970,42 +974,112 @@ func rustProductionFns(scan rustScanOut) []rustItem {
 	return out
 }
 
+// rustTokenHash hashes a function's token stream, not its bytes: a function
+// moved into another file or into a mod {} block keeps its tokens but changes
+// its indentation, so raw text would call an unchanged move a change.
+func rustTokenHash(src []byte) string {
+	lx := &rustLexer{b: src}
+	h := sha256.New()
+	for lx.i < len(src) {
+		start := lx.i
+		if lx.skipUnit() {
+			if src[start] == '/' { // a comment is not part of the token stream
+				continue
+			}
+			h.Write([]byte{1})
+			h.Write(src[start:lx.i])
+			h.Write([]byte{0})
+			continue
+		}
+		c := src[lx.i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			lx.i++
+			continue
+		}
+		if isRustIdentStart(c) {
+			lx.scanIdent()
+			h.Write([]byte{1})
+			h.Write(src[start:lx.i])
+			h.Write([]byte{0})
+			continue
+		}
+		h.Write([]byte{2, c})
+		lx.i++
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
+
+// rustFunctionIndex maps a function name to the token hashes of every body
+// it has in the merge base. A head function whose (name, hash) is in the
+// index was moved, not changed.
+type rustFunctionIndex map[string][]string
+
+// rustIndexFunctions adds every production function of src to the index.
+func rustIndexFunctions(index rustFunctionIndex, src []byte) {
+	for _, it := range rustProductionFns(rustScan(src)) {
+		index[it.name] = append(index[it.name], rustTokenHash(src[it.start:min(it.end, len(src))]))
+	}
+}
+
 // rustMutatedFns names the production functions the diff added or changed.
+// index is the merge-base index of the function's crate: an unchanged move
+// from another file (or into a mod block) keeps its token hash and stays out
+// of the result. A nil index falls back to the single base file, for callers
+// that only hold two blobs.
 // A name shared by two impls is ambiguous to the lexer (impl context is not a
-// module frame), so only functions unique under their bare name on both sides
-// are mutated; the hunk mutants still cover the rest.
-func rustMutatedFns(baseSrc, headSrc []byte) []rustItem {
+// module frame), so only functions unique under their bare name at head are
+// mutated; the hunk mutants still cover the rest.
+func rustMutatedFns(baseSrc, headSrc []byte, index rustFunctionIndex) []rustItem {
 	hb := rustScan(headSrc)
-	bb := rustScan(baseSrc)
 	headFns := rustProductionFns(hb)
-	baseFns := rustProductionFns(bb)
 	headCount := map[string]int{}
-	baseCount := map[string]int{}
-	baseByName := map[string]rustItem{}
 	for _, it := range headFns {
 		headCount[it.name]++
 	}
-	for _, it := range baseFns {
-		baseCount[it.name]++
-		baseByName[it.name] = it
+	if index == nil {
+		index = rustFunctionIndex{}
+		rustIndexFunctions(index, baseSrc)
 	}
 	var out []rustItem
 	for _, it := range headFns {
-		if headCount[it.name] != 1 || baseCount[it.name] > 1 {
+		if headCount[it.name] != 1 {
 			continue
 		}
-		b, ok := baseByName[it.name]
-		if !ok {
+		hashes := index[it.name]
+		if len(hashes) == 0 {
 			out = append(out, it)
 			continue
 		}
-		ht := hashText(string(headSrc[it.start:min(it.end, len(headSrc))]))
-		bt := hashText(string(baseSrc[b.start:min(b.end, len(baseSrc))]))
-		if ht != bt {
+		if !slices.Contains(hashes, rustTokenHash(headSrc[it.start:min(it.end, len(headSrc))])) {
 			out = append(out, it)
 		}
 	}
 	return out
+}
+
+// rustBaseFunctionIndex indexes the merge-base functions of every changed
+// Rust production file, grouped by the crate the file belongs to. A function
+// moved between files of one crate is found here; a move across crates is not
+// mistaken for one.
+func (r *runner) rustBaseFunctionIndex(ctx context.Context) map[string]rustFunctionIndex {
+	byCrate := map[string]rustFunctionIndex{}
+	for _, p := range r.prod {
+		if codeLang(p) != "rust" || r.status[p] == 'A' {
+			continue
+		}
+		src, ok := r.rc.bl.get(ctx, r.rc.mb, p)
+		if !ok {
+			continue
+		}
+		crate := (rustAdapter{}).unitAt(ctx, r.rc, p)
+		index := byCrate[crate]
+		if index == nil {
+			index = rustFunctionIndex{}
+			byCrate[crate] = index
+		}
+		rustIndexFunctions(index, src)
+	}
+	return byCrate
 }
 
 // rustStubFunction returns src with one function body replaced by a diverging
@@ -1729,18 +1803,327 @@ func parseRustCover(ctx context.Context, data []byte, filter coverFilter) (map[s
 	return out, nil
 }
 
-// ---- the pre-sandbox fetch --------------------------------------------------------
+// ---- toolchain resolution and the pre-sandbox fetch -------------------------------
 
-// rustToolchainCheck proves cargo runs in the env the Rust runs get: a shim
-// with no default toolchain (a nested runner's replaced HOME) or a missing
-// binary is the caller's environment, not a verdict on the tests, so it ends
-// the run as an environment error.
-func rustToolchainCheck(ctx context.Context, iso *isolation) error {
-	bin := "cargo"
-	if b := iso.bins["cargo"]; b != "" {
-		bin = b
+// ---- toolchain resolution ---------------------------------------------------------
+
+// rustToolchain is the toolchain one crate root runs on. Every cargo call of
+// that crate uses these absolute binaries, so the working directory cannot
+// choose a different toolchain; the name is pinned for any shim a build script
+// invokes.
+type rustToolchain struct {
+	name                  string
+	cargo, rustc, rustdoc string
+	binDir                string
+	dirs                  []string // install paths the sandbox must read
+}
+
+func (t rustToolchain) env() []string {
+	var out []string
+	if t.cargo != "" {
+		out = append(out, "CARGO="+t.cargo)
 	}
-	pr, err := runProc(ctx, iso.run, iso.fetchEnv, time.Minute, bin, "--version")
+	if t.rustc != "" {
+		out = append(out, "RUSTC="+t.rustc)
+	}
+	if t.rustdoc != "" {
+		out = append(out, "RUSTDOC="+t.rustdoc)
+	}
+	if t.name != "" {
+		out = append(out, "RUSTUP_TOOLCHAIN="+t.name)
+	}
+	return out
+}
+
+// callerCargoHome is the caller's real cargo home: CARGO_HOME when set, else
+// ~/.cargo. The sandbox denies it explicitly wherever it is.
+func callerCargoHome() string {
+	if v := os.Getenv("CARGO_HOME"); v != "" {
+		if abs, err := filepath.Abs(v); err == nil {
+			return abs
+		}
+		return v
+	}
+	if h, err := os.UserHomeDir(); err == nil {
+		return filepath.Join(h, ".cargo")
+	}
+	return ""
+}
+
+// resolveRustToolchains resolves one record per crate root before the test
+// env and the sandbox profile are built. It runs only when the diff touches a
+// Rust file, so a Go-only run never probes rustup.
+func (iso *isolation) resolveRustToolchains(ctx context.Context, rc *runCtx) error {
+	hasRust := false
+	for _, c := range rc.changes {
+		if strings.HasSuffix(c.Path, ".rs") {
+			hasRust = true
+			break
+		}
+	}
+	if !hasRust {
+		return nil
+	}
+	roots := rustPackageRoots(rc.wt)
+	if len(roots) == 0 {
+		roots = []string{rc.wt}
+	}
+	rustup, _ := exec.LookPath("rustup")
+	managed := rustupManagesCargo(iso.bins["cargo"], rustup)
+	for _, root := range roots {
+		name, err := rustToolchainName(ctx, rc, root, rc.wt)
+		if err != nil {
+			return err
+		}
+		t, err := iso.resolveRustToolchain(ctx, rc, name, rustup, managed)
+		if err != nil {
+			return err
+		}
+		iso.rustTools[filepath.Clean(root)] = t
+		if real, err := filepath.EvalSymlinks(root); err == nil {
+			iso.rustTools[filepath.Clean(real)] = t
+		}
+	}
+	return nil
+}
+
+// rustPackageRoots lists the crates the clone holds: every Cargo.toml with a
+// [package] section, in the same skipped trees cargoFetch walks.
+func rustPackageRoots(wt string) []string {
+	var roots []string
+	_ = filepath.WalkDir(wt, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			switch d.Name() {
+			case ".git", "target", "node_modules", "vendor", "testdata":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "Cargo.toml" {
+			return nil
+		}
+		b, err := os.ReadFile(p)
+		if err == nil && hasCargoPackage(string(b)) {
+			roots = append(roots, filepath.Dir(p))
+		}
+		return nil
+	})
+	sort.Strings(roots)
+	return roots
+}
+
+// rustToolchainName reads the crate's toolchain file ourselves, from the crate
+// root up to the clone root. rustup is never left to read it from a working
+// directory. A path toolchain points at binaries the repository chooses and is
+// refused.
+func rustToolchainName(ctx context.Context, rc *runCtx, root, wt string) (string, error) {
+	rel, err := filepath.Rel(wt, root)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		rel = "."
+	}
+	dir := filepath.ToSlash(rel)
+	for {
+		for _, name := range []string{"rust-toolchain.toml", "rust-toolchain"} {
+			p := name
+			if dir != "." {
+				p = dir + "/" + name
+			}
+			src, ok := rustHeadFile(ctx, rc, p)
+			if !ok {
+				continue
+			}
+			return parseRustToolchain(p, src)
+		}
+		if dir == "." {
+			return "", nil
+		}
+		dir = filepath.ToSlash(filepath.Dir(dir))
+	}
+}
+
+func rustHeadFile(ctx context.Context, rc *runCtx, path string) ([]byte, bool) {
+	if rc.bl != nil && rc.head != "" {
+		if b, ok := rc.bl.get(ctx, rc.head, path); ok {
+			return b, true
+		}
+	}
+	if rc.wt != "" {
+		b, err := os.ReadFile(filepath.Join(rc.wt, filepath.FromSlash(path)))
+		return b, err == nil
+	}
+	return nil, false
+}
+
+// parseRustToolchain takes channel only. The TOML form is the modern one; a
+// plain first line is the legacy rust-toolchain file.
+func parseRustToolchain(path string, src []byte) (string, error) {
+	var cfg struct {
+		Toolchain struct {
+			Channel string `toml:"channel"`
+			Path    string `toml:"path"`
+		} `toml:"toolchain"`
+	}
+	if _, err := toml.Decode(string(src), &cfg); err == nil {
+		if cfg.Toolchain.Path != "" {
+			return "", &envError{msg: fmt.Sprintf("%s names a path toolchain (%s): oxred runs only a named rustup toolchain, never binaries the repository points at", path, cfg.Toolchain.Path), brief: "Rust toolchain file selects a path toolchain"}
+		}
+		return cfg.Toolchain.Channel, nil
+	}
+	if strings.HasSuffix(path, ".toml") {
+		return "", &envError{msg: path + " does not parse as a rust-toolchain.toml; fix its [toolchain] channel or remove it", brief: "Rust toolchain file does not parse"}
+	}
+	for _, ln := range strings.Split(string(src), "\n") {
+		t := strings.TrimSpace(ln)
+		if t == "" || strings.HasPrefix(t, "#") {
+			continue
+		}
+		if strings.HasPrefix(t, "path") || strings.HasPrefix(t, "[") {
+			return "", &envError{msg: path + " does not name a channel; oxred cannot resolve it", brief: "Rust toolchain file names no channel"}
+		}
+		return t, nil
+	}
+	return "", nil
+}
+
+// rustupManagesCargo reports whether the cargo on PATH is rustup's proxy: on
+// Unix rustup installs cargo as a hardlink to the rustup binary. A standalone
+// cargo (Homebrew, a test stand-in) is used directly instead.
+func rustupManagesCargo(cargo, rustup string) bool {
+	if cargo == "" || rustup == "" {
+		return false
+	}
+	a, err1 := os.Stat(cargo)
+	b, err2 := os.Stat(rustup)
+	return err1 == nil && err2 == nil && os.SameFile(a, b)
+}
+
+func (iso *isolation) resolveRustToolchain(ctx context.Context, rc *runCtx, name, rustup string, managed bool) (rustToolchain, error) {
+	if name == "" && (!managed || rustup == "") {
+		return iso.directRustToolchain(ctx)
+	}
+	if rustup == "" {
+		return rustToolchain{}, &envError{msg: fmt.Sprintf("the crate's rust-toolchain file names %s but rustup is not on PATH; install it with `rustup toolchain install %s`", name, name), brief: "Rust toolchain needs rustup"}
+	}
+	env := rustupEnv(iso)
+	if name == "" {
+		pr, err := runProc(ctx, iso.run, env, time.Minute, rustup, "show", "active-toolchain")
+		if err != nil || pr.Exit != 0 {
+			detail := strings.TrimSpace(tail(string(pr.Stderr), 2))
+			if err != nil {
+				detail = err.Error()
+			}
+			return rustToolchain{}, &envError{msg: fmt.Sprintf("rustup has no default toolchain: %s (install one with `rustup toolchain install stable`, or name it in rust-toolchain.toml)", detail), brief: "Rust toolchain unusable: rustup has no default"}
+		}
+		fields := strings.Fields(string(pr.Stdout))
+		if len(fields) == 0 {
+			return rustToolchain{}, &envError{msg: "rustup show active-toolchain printed no toolchain; install one with `rustup toolchain install stable`", brief: "Rust toolchain unusable: rustup has no default"}
+		}
+		name = fields[0]
+	}
+	which := func(tool string) (string, error) {
+		pr, err := runProc(ctx, iso.run, env, time.Minute, rustup, "which", "--toolchain", name, tool)
+		if err != nil || pr.Exit != 0 {
+			detail := strings.TrimSpace(tail(string(pr.Stderr), 2))
+			if err != nil {
+				detail = err.Error()
+			}
+			return "", &envError{msg: fmt.Sprintf("the Rust toolchain %s does not provide %s: %s (install it with `rustup toolchain install %s`)", name, tool, detail, name), brief: reasonf("Rust toolchain unusable: %s is missing", tool)}
+		}
+		p := strings.TrimSpace(string(pr.Stdout))
+		if !filepath.IsAbs(p) {
+			return "", &envError{msg: fmt.Sprintf("rustup which --toolchain %s %s returned %q, want an absolute path", name, tool, p), brief: "Rust toolchain unusable: rustup returned no absolute binary"}
+		}
+		return p, nil
+	}
+	cargo, err := which("cargo")
+	if err != nil {
+		return rustToolchain{}, err
+	}
+	rustc, err := which("rustc")
+	if err != nil {
+		return rustToolchain{}, err
+	}
+	rustdoc, err := which("rustdoc")
+	if err != nil {
+		return rustToolchain{}, err
+	}
+	t := newRustToolchain(name, cargo, rustc, rustdoc)
+	if err := iso.checkRustCargo(ctx, t); err != nil {
+		return rustToolchain{}, err
+	}
+	return t, nil
+}
+
+// directRustToolchain is the no-rustup case: a standalone cargo (Homebrew, or
+// a caller without rustup) is used by its absolute path.
+func (iso *isolation) directRustToolchain(ctx context.Context) (rustToolchain, error) {
+	cargo := iso.bins["cargo"]
+	if cargo == "" {
+		if b, err := exec.LookPath("cargo"); err == nil {
+			cargo = b
+		}
+	}
+	if cargo == "" {
+		return rustToolchain{}, &envError{msg: "no Rust toolchain: cargo is not on PATH (install one with rustup, or set RUSTUP_HOME and CARGO_HOME)", brief: "Rust toolchain unusable: cargo is missing"}
+	}
+	rustc, _ := exec.LookPath("rustc")
+	rustdoc, _ := exec.LookPath("rustdoc")
+	dir := filepath.Dir(cargo)
+	if rustc == "" && fileExists(filepath.Join(dir, "rustc")) {
+		rustc = filepath.Join(dir, "rustc")
+	}
+	if rustdoc == "" && fileExists(filepath.Join(dir, "rustdoc")) {
+		rustdoc = filepath.Join(dir, "rustdoc")
+	}
+	t := newRustToolchain("", cargo, rustc, rustdoc)
+	if err := iso.checkRustCargo(ctx, t); err != nil {
+		return rustToolchain{}, err
+	}
+	return t, nil
+}
+
+func newRustToolchain(name, cargo, rustc, rustdoc string) rustToolchain {
+	t := rustToolchain{name: name, cargo: cargo, rustc: rustc, rustdoc: rustdoc, binDir: filepath.Dir(cargo)}
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		one := func(q string) {
+			q = filepath.Clean(q)
+			if !seen[q] {
+				seen[q] = true
+				t.dirs = append(t.dirs, q)
+			}
+		}
+		one(p)
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			return
+		}
+		real = filepath.Clean(real)
+		one(real)
+		dir := filepath.Dir(real)
+		one(dir)
+		if filepath.Base(dir) == "bin" {
+			one(filepath.Dir(dir))
+		}
+	}
+	add(t.binDir)
+	add(cargo)
+	add(rustc)
+	add(rustdoc)
+	return t
+}
+
+// checkRustCargo proves the resolved absolute cargo runs before any test
+// code does: a broken toolchain is the caller's environment, not a verdict.
+func (iso *isolation) checkRustCargo(ctx context.Context, t rustToolchain) error {
+	env := testEnv(append(iso.rustEnv(), t.env()...)...)
+	pr, err := runProc(ctx, iso.run, env, time.Minute, t.cargo, "--version")
 	if err != nil || pr.Exit != 0 {
 		detail := strings.TrimSpace(tail(string(pr.Stderr), 2))
 		if err != nil {
@@ -1751,6 +2134,14 @@ func rustToolchainCheck(ctx context.Context, iso *isolation) error {
 	return nil
 }
 
+func rustupEnv(iso *isolation) []string {
+	env := envDrop(cleanEnv(), "RUSTUP_TOOLCHAIN", "RUSTC", "RUSTDOC", "CARGO")
+	if iso.rustupHome != "" {
+		env = envOverlay(env, "RUSTUP_HOME="+iso.rustupHome)
+	}
+	return env
+}
+
 // cargoFetch downloads the registry dependencies of every package manifest
 // in the clone into the run's private cargo home (the go mod download twin):
 // the sandboxed runs then build from it with the network closed. It runs from
@@ -1759,10 +2150,6 @@ func rustToolchainCheck(ctx context.Context, iso *isolation) error {
 // caller config, credentials or cache are in reach.
 func cargoFetch(ctx context.Context, iso *isolation, wt string) []string {
 	var notes []string
-	bin := "cargo"
-	if b := iso.bins["cargo"]; b != "" {
-		bin = b
-	}
 	_ = filepath.WalkDir(wt, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -1781,7 +2168,16 @@ func cargoFetch(ctx context.Context, iso *isolation, wt string) []string {
 		if err != nil || !hasCargoPackage(string(b)) {
 			return nil
 		}
-		pr, err := runProc(ctx, iso.run, iso.fetchEnv, 10*time.Minute, bin, "fetch", "--manifest-path", p)
+		bin := "cargo"
+		if b := iso.bins["cargo"]; b != "" {
+			bin = b
+		}
+		env := iso.fetchEnv
+		if t, ok := iso.rustToolchainForDir(filepath.Dir(p)); ok {
+			bin = t.cargo
+			env = iso.fetchEnvFor(filepath.Dir(p))
+		}
+		pr, err := runProc(ctx, iso.run, env, 10*time.Minute, bin, "fetch", "--manifest-path", p)
 		if err != nil || pr.Exit != 0 {
 			notes = append(notes, fmt.Sprintf("cargo fetch in %s: %v %s", strings.TrimPrefix(filepath.Dir(p), wt), err, tail(string(pr.Stderr), 3)))
 		}
