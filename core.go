@@ -205,7 +205,7 @@ type mutantReport struct {
 	Survived []string `json:"survived,omitempty"`
 }
 
-// lineMutantReport counts the review-only line mutation pass: Generated is
+// lineMutantReport counts the line mutation pass: Generated is
 // before the cap, Tried the mutants actually run (killed +
 // killed_by_existing + survived + not_built + inconclusive). Separate from
 // the single-unit `mutants` array; omitted when the pass did not run.
@@ -610,10 +610,8 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.coverage(ctx, t); err != nil {
 		return rep, err
 	}
-	// The line mutants run after the coverage pass and before overall(): they
-	// never change the verdict already decided, their surviving_mutant findings
-	// gate only through an explicit --fail-on, and a runner error here is an
-	// ERROR like any other.
+	// A confirmed line mutant kill can resolve a revert-build gap before
+	// overall() aggregates the test verdicts and applies --fail-on.
 	rep.stage = stageMutants
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err

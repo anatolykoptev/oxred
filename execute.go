@@ -1045,6 +1045,11 @@ func (r *runner) overall() (string, reasonText) {
 		if gated := r.gatingFindings(); len(gated) > 0 {
 			return "FLAGGED", reasonf("every test is RED, but --fail-on findings fired: %s", strings.Join(gated, ", "))
 		}
+		for _, tg := range considered {
+			if strings.HasPrefix(tg.tr.Variant, lineMutantPrefix) {
+				return "RED", reasonf("all %d diff-derived test(s) fail on a revert or a confirmed line mutation", n)
+			}
+		}
 		return "RED", reasonf("all %d diff-derived test(s) fail on the reverted production code", n)
 	case count[vRed] > 0:
 		return "PARTIAL", reasonf("%d of %d test(s) guard the change; not guarding: %s", count[vRed], n, strings.Join(r.rep.NotGuarding, "; "))

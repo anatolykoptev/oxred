@@ -105,10 +105,10 @@ git in the clone (see [Safety and isolation](safety.md)).
 
 ## Line mutants
 
-After the coverage step, oxred mutates the changed lines themselves. It is a
-review-only pass beside the ladder, never a rung of it: its findings never
-change the verdict or the exit code, except through an explicit
-`--fail-on surviving_mutant`, which turns a RED into FLAGGED.
+After the coverage step, oxred mutates the changed lines themselves. A test
+that [kills a mutant twice](verdicts.md#line-mutant-evidence) can move
+from `INCONCLUSIVE` (`revert_build`) to `RED`. Survivor findings gate only
+through an explicit `--fail-on surviving_mutant`, which turns a RED into FLAGGED.
 
 Every mutation site is a node of a changed Go production file whose range
 starts on a changed line; four operator families are ported from go-mutants
