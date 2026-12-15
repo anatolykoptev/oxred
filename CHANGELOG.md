@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.10](https://github.com/anatolykoptev/oxred/compare/v0.2.9...v0.2.10) (2026-12-15)
+
+
+### Added
+
+* **go:** resolve inconclusive reverts with confirmed line mutant kills ([#143](https://github.com/anatolykoptev/oxred/issues/143)) ([9d772ab](https://github.com/anatolykoptev/oxred/commit/9d772ab6a20bf9ffcb427e97398b74f140f5e494))
+
 ## [0.2.9](https://github.com/anatolykoptev/oxred/compare/v0.2.8...v0.2.9) (2026-12-15)
 
 
