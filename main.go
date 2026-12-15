@@ -71,6 +71,7 @@ type runMeta struct {
 // runFlagVals holds the flag values that are not plain fields of options.
 type runFlagVals struct {
 	prod, links, exempt, vargs, lports multi
+	publish                            multi
 	failOn, historyFile                string
 	noHistory                          bool
 }
@@ -105,6 +106,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs.Var(&v.lports, "loopback-port", "allow test code to reach this loopback port under the sandbox (repeatable; by default ports with no host listener are open)")
 	fs.BoolVar(&o.noSandbox, "no-sandbox", false, "run test code without sandbox-exec (macOS); the JSON records sandbox: off")
 	fs.StringVar(&v.historyFile, "history", "", "append a one-line record of this run to this JSONL file (default: $OXRED_HISTORY, else the OS state directory); read it with `oxred stats`")
+	fs.Var(&v.publish, "publish", "path a wrapper will publish this run's report to after it finishes; refused when it aliases the history file (repeatable; for wrappers such as the GitHub Action)")
 	fs.StringVar(&o.agent, "agent", "", "who wrote the PR (free text, e.g. qwen4, devin, opus, human): recorded in the history; `oxred stats --agent` filters on it")
 	fs.BoolVar(&v.noHistory, "no-history", false, "do not record this run in the history")
 	fs.BoolVar(&o.keep, "keep", false, "keep the run dir (clone, outputs, private HOME) and report it as run_dir (debugging)")
@@ -169,7 +171,7 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 		return exitCodes["USAGE"]
 	}
 	o.repo = abs
-	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr) {
+	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr, fv.publish...) {
 		return exitCodes["USAGE"]
 	}
 	unlock, slot, err := lockHost(stderr)
@@ -223,12 +225,13 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	return code
 }
 
-// refuseAliasedPaths prints one USAGE message and returns true when --json or
-// the host lock (the lock file or a run slot file) names the same file as the
-// history: --json truncates its file, so it must never be the history, and the
-// run flocks the history file (withHistory) and the host lock (lockHost), so
-// one inode for both would block the run on its own lock.
-func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.Writer) bool {
+// refuseAliasedPaths prints one USAGE message and returns true when --json, a
+// --publish path, or the host lock (the lock file or a run slot file) names
+// the same file as the history: --json truncates its file and a wrapper
+// publishes over --publish, so neither may be the history, and the run flocks
+// the history file (withHistory) and the host lock (lockHost), so one inode
+// for both would block the run on its own lock.
+func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.Writer, publish ...string) bool {
 	if noHistory {
 		return false
 	}
@@ -239,6 +242,12 @@ func refuseAliasedPaths(jsonOut, historyFlag string, noHistory bool, stderr io.W
 	if jsonOut != "" && samePath(jsonOut, hp) {
 		fmt.Fprintf(stderr, "oxred: --json and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
 		return true
+	}
+	for _, p := range publish {
+		if p != "" && samePath(p, hp) {
+			fmt.Fprintf(stderr, "oxred: --publish and the history file are the same file (%s); give them different paths or use --no-history\n", hp)
+			return true
+		}
 	}
 	if lp, lerr := lockPath(); lerr == nil {
 		// The lock file and every run slot file lock.<i> are flocked by the run.

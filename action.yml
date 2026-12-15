@@ -44,8 +44,8 @@ inputs:
       Extra oxred flags, word-split on whitespace and passed through
       verbatim (e.g. `--link node_modules --agent human`). A flag value
       containing whitespace is not supported. The action owns --repo,
-      --base, --head and --json: do not pass them here (a second --json
-      makes the run fail for want of a readable verdict).
+      --base, --head, --json and --publish: do not pass them here (a
+      second --json makes the run fail for want of a readable verdict).
     required: false
     default: ''
   fail-on:
@@ -79,6 +79,9 @@ outputs:
   verdict:
     description: The run's verdict (docs/verdicts.md); empty when oxred wrote none.
     value: ${{ steps.oxred.outputs.verdict }}
+  path-error:
+    description: Diagnostic when json-path is rejected as a pattern.
+    value: ${{ steps.oxred.outputs.path-error }}
   exit-code:
     description: oxred's exit code (docs/verdicts.md); 0 is RED.
     value: ${{ steps.oxred.outputs.exit-code }}
@@ -129,42 +132,63 @@ runs:
         PR_TITLE: ${{ github.event.pull_request.title }}
       run: |
         set -uo pipefail
+        # A refusal before oxred runs still exposes its exit code to the caller.
+        exit_with() {
+          if [ -n "${GITHUB_OUTPUT:-}" ]; then
+            printf 'exit-code=%s\n' "$1" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$1"
+        }
         base="$OXRED_BASE"
         head="$OXRED_HEAD"
         [ -n "$base" ] || base="$PR_BASE_SHA"
         [ -n "$head" ] || head="$PR_HEAD_SHA"
         if [ -z "$base" ] || [ -z "$head" ]; then
           echo "::error::oxred needs a base and a head: give the base/head inputs, or run on a pull_request event with a checkout that has fetch-depth: 0 so github.event.pull_request.base.sha and head.sha exist"
-          exit 1
+          exit_with 1
         fi
         json="$OXRED_JSON"
         case "$json" in
           /*) ;;
           *) json="$GITHUB_WORKSPACE/$json" ;;
         esac
-        report="${json%.*}.txt"
+        case "$OXRED_JSON" in
+          \!*|*\**|*\?*|*\[*|*\]*|*\{*|*\}*)
+            reason="json-path must be a plain file path, not a glob pattern"
+            echo "::error::oxred: $reason"
+            echo "path-error=$reason" >> "$GITHUB_OUTPUT"
+            exit_with 2
+            ;;
+        esac
+        filename="${json##*/}"
+        report="${json%/*}/${filename%.*}.txt"
+        if [[ "$report" == "$json" || "$report" -ef "$json" ]]; then
+          echo "::error::oxred: JSON and text reports need distinct file paths"
+          exit_with 2
+        fi
         artifact="$OXRED_ARTIFACT_NAME"
         if [ -n "$artifact" ]; then
           case "$artifact" in
             *[\":\<\>\|\*\?\\/]*|*$'\r'*|*$'\n'*)
               echo "::error::oxred: artifact-name contains a character GitHub forbids in artifact names"
-              exit 2
+              exit_with 2
               ;;
           esac
           case "$artifact" in
             [[:space:]]*|*[[:space:]])
               echo "::error::oxred: artifact-name must not start or end with whitespace"
-              exit 2
+              exit_with 2
               ;;
           esac
         else
           artifact="$(basename "$json")"
           artifact="${artifact%.json}"
         fi
-        # oxred writes to fresh private files, published to json-path and the
-        # job summary only after the run: a report left at json-path by an
-        # earlier run never stands in for this one, and no file of the
-        # caller's is deleted or overwritten before oxred has run.
+        # oxred writes to fresh private files, published to json-path, the
+        # text report beside it and the job summary only after the run: a
+        # report left at json-path by an earlier run never stands in for this
+        # one, and no file of the caller's is deleted or overwritten before
+        # oxred has run.
         work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/oxred-action.XXXXXX")"
         run_json="$work/report.json"
         run_report="$work/report.txt"
@@ -174,6 +198,12 @@ runs:
         # shellcheck disable=SC2206
         extra_args=($OXRED_ARGS)
         set +f
+        # Let the CLI check both destinations against its parsed history.
+        help=$(oxred --help 2>&1)
+        publish_args=()
+        if grep -Eq '^[[:space:]]+-publish[[:space:]]' <<< "$help"; then
+          publish_args=(--publish "$json" --publish "$report")
+        fi
         echo "oxred --repo $GITHUB_WORKSPACE --base $base --head $head --json $json${OXRED_ARGS:+ $OXRED_ARGS}"
         # Bash steps run with -e: capture the exit code instead of letting a
         # nonzero verdict end the step before fail-on has been applied.
@@ -184,21 +214,38 @@ runs:
         # whitespace, which the args input word-splits.
         title_args=()
         # A pinned older CLI may predate the policy stage.
-        if [ -n "${PR_TITLE:-}" ] && oxred --help 2>&1 | grep -E '^[[:space:]]+-title[[:space:]]' >/dev/null; then
+        if [ -n "${PR_TITLE:-}" ] && grep -Eq '^[[:space:]]+-title[[:space:]]' <<< "$help"; then
           title_args=(--title "$PR_TITLE")
         fi
         code=0
-        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$run_json" ${title_args[@]+"${title_args[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2> "$run_report" || code=$?
-        # The wrapper owns --repo, --base, --head and --json: a second --json in
-        # args would redirect the report, and the run then fails below for want
-        # of a readable verdict.
-        if [ -s "$run_json" ]; then cp "$run_json" "$json"; fi
-        cp "$run_report" "$report"
-        cat "$report"
+        oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$run_json" ${publish_args[@]+"${publish_args[@]}"} ${title_args[@]+"${title_args[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2> "$run_report" || code=$?
+        # The wrapper owns --repo, --base, --head, --json and --publish: a
+        # second --json in args would redirect the report, and the run then
+        # fails below for want of a readable verdict.
+        if [ -s "$run_json" ]; then
+          # History creation may have changed the filesystem. Only write
+          # ordinary files, and never follow a dangling destination link.
+          for dest in "$json" "$report"; do
+            if [[ -L "$dest" || ( -e "$dest" && ! -f "$dest" ) ]]; then
+              echo "::error::oxred: report destinations must be regular files, not links"
+              exit_with 2
+            fi
+          done
+          # Older CLIs cannot identify the history path. Only create new
+          # files in that case, never overwrite a pre-existing destination.
+          # Redirect to each exact name. A directory created during
+          # the run must never be interpreted as a copy destination.
+          (
+            if (( ${#publish_args[@]} == 0 )); then set -C; fi
+            cat "$run_json" > "$json" && cat "$run_report" > "$report"
+          ) || exit_with 2
+          cmp -s "$run_json" "$json" || exit_with 2
+        fi
+        cat "$run_report"
         {
           echo "### oxred (exit $code)"
           echo '```'
-          cat "$report"
+          cat "$run_report"
           echo '```'
         } >> "$GITHUB_STEP_SUMMARY"
 
@@ -213,7 +260,7 @@ runs:
           if [ "$code" -eq 0 ]; then
             code=1
           fi
-          exit "$code"
+          exit_with "$code"
         fi
         {
           echo "verdict=$verdict"
