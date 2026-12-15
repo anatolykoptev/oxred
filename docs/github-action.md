@@ -59,6 +59,7 @@ Python: set up Python and the project's venv (or pass `--python PATH`), then `ar
 | Output | Meaning |
 |---|---|
 | `verdict` | The run's verdict ([verdicts](verdicts.md)); empty when oxred wrote none. |
+| `path-error` | Diagnostic when the action rejects a glob in `json-path`. |
 | `exit-code` | oxred's exit code ([verdicts](verdicts.md)); 0 is `RED`. |
 
 ## What the action runs

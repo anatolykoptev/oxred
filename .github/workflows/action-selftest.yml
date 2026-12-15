@@ -125,6 +125,7 @@ jobs:
       - name: Assert the glob json-path refusal
         env:
           EXIT_CODE: ${{ steps.glob_json_path.outputs.exit-code }}
+          REASON: ${{ steps.glob_json_path.outputs.path-error }}
         run: |
           set -euo pipefail
           if [ "${{ steps.glob_json_path.outcome }}" != "failure" ]; then
@@ -135,6 +136,7 @@ jobs:
             echo "want the glob json-path refusal to exit 2, got '$EXIT_CODE'"
             exit 1
           fi
+          [[ "$REASON" == *"not a glob pattern"* ]]
           echo "glob json-path: refused before oxred ran with exit 2"
       - name: Run the action with json-path as the history
         # The action publishes to json-path after the run, so oxred must
@@ -163,11 +165,27 @@ jobs:
             echo "want the history collision to exit 2, got '$EXIT_CODE'"
             exit 1
           fi
-          if [ -e oxred-history-collision.json ] || [ -e oxred-history-collision.txt ]; then
-            echo "the action published a report without a fresh JSON report"
-            exit 1
+          test ! -e oxred-history-collision.txt
+          # An older CLI can append history before the wrapper refuses
+          # to overwrite it. A history row has a version and test count.
+          if [ -e oxred-history-collision.json ]; then
+            jq -e '.v and (.tests | type == "number")' oxred-history-collision.json
           fi
-          echo "history collision: refused with exit 2 before anything was published"
+      - name: Run with history inside a newly created directory at json-path
+        id: directory_collision
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ env.OXRED_VERSION }}
+          args: --history out.json/report.json
+          json-path: out.json
+      - name: Assert that publishing did not replace the history in the directory
+        run: |
+          test "${{ steps.directory_collision.outcome }}" = failure
+          test "${{ steps.directory_collision.outputs.exit-code }}" = 2
+          jq -e '.v and (.tests | type == "number")' out.json/report.json
       - name: Write the NOT_RED fixture head
         run: |
           set -euo pipefail

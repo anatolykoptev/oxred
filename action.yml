@@ -79,6 +79,9 @@ outputs:
   verdict:
     description: The run's verdict (docs/verdicts.md); empty when oxred wrote none.
     value: ${{ steps.oxred.outputs.verdict }}
+  path-error:
+    description: Diagnostic when json-path is rejected as a pattern.
+    value: ${{ steps.oxred.outputs.path-error }}
   exit-code:
     description: oxred's exit code (docs/verdicts.md); 0 is RED.
     value: ${{ steps.oxred.outputs.exit-code }}
@@ -149,15 +152,11 @@ runs:
           /*) ;;
           *) json="$GITHUB_WORKSPACE/$json" ;;
         esac
-        case "$json" in
-          *\**|*\?*|*\[*|*\]*|*\{*|*\}*)
-            echo "::error::oxred: json-path must be a plain file path, not a glob pattern"
-            exit_with 2
-            ;;
-        esac
         case "$OXRED_JSON" in
-          \!*)
-            echo "::error::oxred: json-path must be a plain file path, not a glob pattern"
+          \!*|*\**|*\?*|*\[*|*\]*|*\{*|*\}*)
+            reason="json-path must be a plain file path, not a glob pattern"
+            echo "::error::oxred: $reason"
+            echo "path-error=$reason" >> "$GITHUB_OUTPUT"
             exit_with 2
             ;;
         esac
@@ -226,12 +225,12 @@ runs:
         if [ -s "$run_json" ]; then
           # Older CLIs cannot identify the history path. Only create new
           # files in that case, never overwrite a pre-existing destination.
-          if (( ${#publish_args[@]} == 0 )); then
-            (set -C; cat "$run_json" > "$json" && cat "$run_report" > "$report") || exit_with 2
-          else
-            cp "$run_json" "$json"
-            cp "$run_report" "$report"
-          fi
+          # Redirect to each exact name. A directory created during
+          # the run must never be interpreted as a copy destination.
+          (
+            if (( ${#publish_args[@]} == 0 )); then set -C; fi
+            cat "$run_json" > "$json" && cat "$run_report" > "$report"
+          ) || exit_with 2
         fi
         cat "$run_report"
         {
