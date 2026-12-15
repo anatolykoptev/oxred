@@ -670,3 +670,59 @@ func TestListenerSnapshotCompleteness(t *testing.T) {
 		t.Fatalf("expected one late warning, got %q", output)
 	}
 }
+
+// A directory link on the way to a tool is traversable, but its siblings
+// are not toolchain inputs. Exercise both initial and late tool discovery.
+func TestToolchainLinkScope(t *testing.T) {
+	root := canonPath(t.TempDir())
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"tool", "other"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool := filepath.Join(alias, "tool")
+	for _, late := range []bool{false, true} {
+		run := t.TempDir()
+		if err := os.Mkdir(filepath.Join(run, "out"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		iso := &isolation{run: run}
+		rc := &runCtx{wt: t.TempDir(), repo: t.TempDir(), opt: &options{}}
+		if !late {
+			rc.tsFallback = tool
+		}
+		reads := iso.toolchainReads(context.Background(), rc, nil)
+		if err := iso.writeProfile(append(reads, run), nil); err != nil {
+			t.Fatal(err)
+		}
+		if late {
+			if err := iso.allowRead(tool); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, p := range iso.reads {
+			if canonPath(p) == root {
+				t.Errorf("late=%v: unexpected recursive root %s", late, p)
+			}
+		}
+		if runtime.GOOS == "darwin" {
+			path, err := iso.profileNow()
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := func(name string) ([]byte, error) {
+				return exec.Command("/usr/bin/sandbox-exec", "-f", path, "/bin/cat", filepath.Join(alias, name)).CombinedOutput()
+			}
+			if out, err := read("tool"); err != nil || string(out) != "tool" {
+				t.Fatalf("tool unavailable: %v %s", err, out)
+			}
+			if _, err := read("other"); err == nil {
+				t.Errorf("late=%v: unrelated fixture readable", late)
+			}
+		}
+	}
+}
