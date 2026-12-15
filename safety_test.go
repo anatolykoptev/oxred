@@ -224,17 +224,23 @@ func TestAbsNegative(t *testing.T) {
 // Under the sandbox a test cannot write outside the run dir, read the
 // caller's files outside the toolchains, reach the network or a host
 // listener on loopback, or reach the Keychain service. Its own loopback
-// server works.
+// server works only with a complete host inventory.
 func TestGuardSandbox(t *testing.T) {
 	probe := filepath.Join(t.TempDir(), "probe")
 	home, _ := os.UserHomeDir()
 	// a file under the caller's home that is no known credential store
-	hdir, err := os.MkdirTemp(filepath.Join(home, "tmp"), "oxred-guard-")
+	cache, err := os.UserCacheDir()
 	if err != nil {
-		t.Skipf("needs ~/tmp: %v", err)
+		t.Fatal(err)
+	}
+	hdir, err := os.MkdirTemp(cache, "oxred-guard-")
+	if err != nil {
+		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.Remove(filepath.Join(hdir, "app.env")); os.Remove(hdir) })
-	os.WriteFile(filepath.Join(hdir, "app.env"), []byte("KEY=fixture\n"), 0o600)
+	if err := os.WriteFile(filepath.Join(hdir, "app.env"), []byte("KEY=fixture\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -253,6 +259,10 @@ func TestGuardSandbox(t *testing.T) {
 	t.Setenv("OXRED_REAL_HOME", home)
 	t.Setenv("OXRED_HOME_FILE", filepath.Join(hdir, "app.env"))
 	t.Setenv("OXRED_HOST_PORT", ln.Addr().String())
+	// Even with an unreadable inventory, the pre-existing listener above
+	// must be blocked. Only the expectation for the test's own port changes.
+	_, available := hostListeners(netstatSnapshot)
+	t.Setenv("OXRED_INVENTORY_OK", strconv.FormatBool(available))
 	f := guardFixture(t, `package fx
 
 import (
@@ -293,10 +303,15 @@ func TestAbsNegative(t *testing.T) {
 	s := httptest.NewServer(http.NotFoundHandler())
 	defer s.Close()
 	r, err := http.Get(s.URL)
-	if err != nil {
-		t.Fatalf("own loopback server unreachable: %v", err)
+	if os.Getenv("OXRED_INVENTORY_OK") == "true" {
+		if err != nil {
+			t.Fatalf("own loopback server unreachable: %v", err)
+		}
+		r.Body.Close()
+	} else if err == nil {
+		r.Body.Close()
+		t.Fatal("implicit loopback allowed without a listener inventory")
 	}
-	r.Body.Close()
 	if Abs(-2) != 2 {
 		t.Fatal("abs")
 	}
@@ -308,9 +323,6 @@ func TestAbsNegative(t *testing.T) {
 			t.Errorf("sandbox %q on %s, want off", r.Sandbox, runtime.GOOS)
 		}
 		return
-	}
-	if _, err := os.Stat(filepath.Join(home, ".ssh")); err != nil {
-		t.Skipf("this check needs %s/.ssh to exist", home)
 	}
 	if r.Sandbox != "on" {
 		t.Fatalf("sandbox %q on macOS, want on", r.Sandbox)
@@ -601,5 +613,116 @@ func TestTreeCleanCaseFold(t *testing.T) {
 	}
 	if got, err := tr.clean(ctx); err != nil || len(got) > 0 {
 		t.Errorf("dirty = %v, %v; want clean", got, err)
+	}
+}
+
+// The inventory must not silently turn a missing snapshot into an empty
+// deny list, or accept the first valid row of a malformed response.
+func TestListenerSnapshotCompleteness(t *testing.T) {
+	const tcp = "tcp4 0 0 127.0.0.1.12345 *.* LISTEN\n"
+	const udp = "udp6 0 0 *.23456 *.*\n"
+	ports := map[int]bool{}
+	if !collectPorts([]byte(tcp), "tcp", ports) || !collectPorts([]byte(udp), "udp", ports) || !ports[12345] || !ports[23456] {
+		t.Fatalf("missing listener ports: %v", ports)
+	}
+	for _, text := range []string{"", "Proto Recv-Q Send-Q\n", tcp + "tcp6 0 0 *.34567 *.*\n", tcp + "tcp6 0 0 malformed *.* LISTEN\n"} {
+		if collectPorts([]byte(text), "tcp", ports) {
+			t.Fatalf("accepted incomplete snapshot %q", text)
+		}
+	}
+	iso := &isolation{profile: filepath.Join(t.TempDir(), "test.sb"), loopback: []int{34567}}
+	warnings, err := os.CreateTemp(t.TempDir(), "stderr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer warnings.Close()
+	previous := os.Stderr
+	os.Stderr = warnings
+	defer func() { os.Stderr = previous }()
+	for i, input := range []string{tcp, "", ""} {
+		path, err := iso.profileWithSnapshot(func(proto string) ([]byte, error) {
+			if proto == "tcp" {
+				return []byte(input), nil
+			}
+			return []byte(udp), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, rule := range []string{`(allow network-outbound (remote ip "localhost:*"))`, `(deny network-outbound (remote ip "localhost:12345"))`, `(deny network-outbound (remote ip "localhost:23456"))`} {
+			if strings.Contains(string(data), rule) != (i == 0) {
+				t.Fatalf("unexpected rules for snapshot %q: %s", input, data)
+			}
+		}
+		if !strings.Contains(string(data), `(allow network-outbound (remote ip "localhost:34567"))`) || len(iso.notes) != min(i, 1) {
+			t.Fatalf("unexpected profile or warnings: %s %v", data, iso.notes)
+		}
+	}
+	output, err := os.ReadFile(warnings.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(output), "host listener inventory unavailable") != 1 {
+		t.Fatalf("expected one late warning, got %q", output)
+	}
+}
+
+// A directory link on the way to a tool is traversable, but its siblings
+// are not toolchain inputs. Exercise both initial and late tool discovery.
+func TestToolchainLinkScope(t *testing.T) {
+	root := canonPath(t.TempDir())
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"tool", "other"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(name), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tool := filepath.Join(alias, "tool")
+	for _, late := range []bool{false, true} {
+		run := t.TempDir()
+		if err := os.Mkdir(filepath.Join(run, "out"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		iso := &isolation{run: run}
+		rc := &runCtx{wt: t.TempDir(), repo: t.TempDir(), opt: &options{}}
+		if !late {
+			rc.tsFallback = tool
+		}
+		reads := iso.toolchainReads(context.Background(), rc, nil)
+		if err := iso.writeProfile(append(reads, run), nil); err != nil {
+			t.Fatal(err)
+		}
+		if late {
+			if err := iso.allowRead(tool); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, p := range iso.reads {
+			if canonPath(p) == root {
+				t.Errorf("late=%v: unexpected recursive root %s", late, p)
+			}
+		}
+		if runtime.GOOS == "darwin" {
+			path, err := iso.profileNow()
+			if err != nil {
+				t.Fatal(err)
+			}
+			read := func(name string) ([]byte, error) {
+				return exec.Command("/usr/bin/sandbox-exec", "-f", path, "/bin/cat", filepath.Join(alias, name)).CombinedOutput()
+			}
+			if out, err := read("tool"); err != nil || string(out) != "tool" {
+				t.Fatalf("tool unavailable: %v %s", err, out)
+			}
+			if _, err := read("other"); err == nil {
+				t.Errorf("late=%v: unrelated fixture readable", late)
+			}
+		}
 	}
 }

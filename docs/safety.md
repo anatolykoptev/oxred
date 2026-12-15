@@ -20,7 +20,7 @@ Separate from the macOS sandbox profile, oxred enforces:
   files are matched against head's `.gitignore` files in a private repository under
   the run directory's `out/`, with no system or global git config.
 - **Private environment.** `HOME`, `TMPDIR`, XDG directories and npm/uv/pip caches
-  live in the run directory. `go`, `node` and `python` are resolved to real binaries
+  live in the run directory. `go`, `node`, `python` and `cargo` are resolved to real binaries
   first (version-manager shims read user configuration). The environment scrub is name-based: it drops a variable whose upper-cased name
   contains `TOKEN`, `SECRET`, `PASSWORD`, `PASSWD`, `CREDENTIAL`, `AUTH`, `API_KEY`,
   `PRIVATE_KEY` or `ACCESS_KEY`; whose name starts with `AWS_`, `GH_` or `GIT_CONFIG`;
@@ -39,6 +39,13 @@ Separate from the macOS sandbox profile, oxred enforces:
   `GOCACHEPROG` set to oxred itself: hits come from the caller's `GOCACHE`, new
   entries go to the run directory and are deleted with it. Go trusts a cache entry by
   id and size, so a writable shared cache would let a test poison later builds.
+- **Cargo build environment.** The sandbox denies reads under the caller's home
+  by default; `CARGO_HOME` and `RUSTUP_HOME` (and the resolved `cargo`/`rustc`)
+  are read-only allow-backs, because cargo's registry cache and toolchain live
+  there. `CARGO_TARGET_DIR` is pointed at the run directory unless the caller set
+  an absolute one, so build artifacts never land in the worktree. `cargo fetch`
+  warms the registry before any test runs, the way `go mod download` warms the
+  module cache.
 - **Reports over a pipe.** pytest and Vitest write their report to fd 3, a pipe
   oxred reads; no report file sits where test code can rewrite it. A stream
   with more than one document, or from a runner killed by a signal, is an
@@ -100,11 +107,8 @@ On macOS, every test and parse command runs under `sandbox-exec` with the profil
   and loopback to ports nothing on the host was listening on when the
   command started (a test's own `httptest` server or port-0 listener). The
   host's listeners (a browser control port, databases, development servers) are read
-  with `netstat` before each command and denied. If a protocol returns no
-  usable ports or the query fails, oxred supplements the list with `lsof`.
-  This fallback may miss sockets owned by other users. If the fallback
-  fails or yields no usable ports, the command does not start.
-  `--loopback-port` allows a port back.
+  with `netstat` before each command and denied. If either protocol returns no usable
+  listener information, only ports explicitly allowed by `--loopback-port` are reachable on loopback;
 - Mach services: no Keychain (`SecurityServer`, `securityd`),
   LaunchServices, pasteboard or Apple Events; Apple Event sending and job
   creation are denied.

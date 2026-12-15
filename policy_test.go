@@ -669,26 +669,24 @@ func TestPolicyPairedIgnoresExternalDiff(t *testing.T) {
 // included: a change with no judgeable tests still fails its policy.
 func TestPolicyFailGatesNonFlaggingVerdicts(t *testing.T) {
 	// NO_PROD_CHANGE: a test-only change in a language with no adapter.
-	f := newFixture(t, map[string]string{
+	base := map[string]string{
 		".oxred/policy.toml": "[[rules]]\nid = \"t\"\nkind = \"title\"\npattern = \"^feat\"\n",
-		"Cargo.toml":         "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
-		"src/foo.rs":         "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
-	}, map[string]string{
-		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
-	})
+		"Foo.java":           "class Foo {}\n",
+	}
+	const test = "class FooTest {}\n"
+	f := newFixture(t, base, map[string]string{"FooTest.java": test})
 	r := runFixturePR(t, f, "chore: no marker")
 	if r.Verdict != "POLICY_FAIL" || r.ExitCode != 22 {
 		t.Errorf("NO_PROD_CHANGE run: verdict %s exit %d, want POLICY_FAIL 22", r.Verdict, r.ExitCode)
 	}
 	// UNSUPPORTED: the same change with a production file touched too.
-	f2 := newFixture(t, map[string]string{
-		".oxred/policy.toml": "[[rules]]\nid = \"t\"\nkind = \"title\"\npattern = \"^feat\"\n",
-		"Cargo.toml":         "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
-		"src/foo.rs":         "pub fn abs(x: i32) -> i32 {\n    x\n}\n",
-	}, map[string]string{
-		"src/foo.rs":       "pub fn abs(x: i32) -> i32 {\n    if x < 0 { -x } else { x }\n}\n",
-		"src/foo_tests.rs": "#[cfg(test)]\nmod tests {\n    #[test]\n    fn abs_positive() {\n        assert_eq!(2, 2);\n    }\n}\n",
+	f2 := newFixture(t, base, map[string]string{
+		"Foo.java":     "class Foo { int x; }\n",
+		"FooTest.java": test,
 	})
+	if plain := runFixturePR(t, f2, "feat: marker"); plain.Verdict != "UNSUPPORTED" || plain.ExitCode != 15 {
+		t.Errorf("mixed unsupported diff: verdict %s exit %d, want UNSUPPORTED 15", plain.Verdict, plain.ExitCode)
+	}
 	r2 := runFixturePR(t, f2, "chore: no marker")
 	if r2.Verdict != "POLICY_FAIL" || r2.ExitCode != 22 {
 		t.Errorf("UNSUPPORTED run: verdict %s exit %d, want POLICY_FAIL 22", r2.Verdict, r2.ExitCode)

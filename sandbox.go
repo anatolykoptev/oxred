@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -80,6 +81,8 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 			r = append(r, filepath.Dir(filepath.Dir(canonPath(b))))
 		}
 	}
+	// Only grant the resolved Rust tools and selected installation.
+	r = append(r, iso.rustReads()...)
 	py := rc.python()
 	if out, err := exec.CommandContext(ctx, py, "-c", "import sys; print(sys.prefix); print(sys.base_prefix); print(sys.executable)").Output(); err == nil {
 		for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -93,11 +96,18 @@ func (iso *isolation) toolchainReads(ctx context.Context, rc *runCtx, goenv map[
 	}
 	r = append(r, objectStores(ctx, rc.repo)...)
 	r = append(r, linkTargets(rc.wt, rc.opt.links)...)
-	var chains []string
-	for _, p := range r {
-		chains = append(chains, symlinkChain(p)...)
+	return r
+}
+
+// rustReads: the resolved toolchain install directories a sandboxed cargo run
+// reads. Only those, not all of RUSTUP_HOME: the caller's cargo home is denied
+// separately, and the run no longer needs its shim.
+func (iso *isolation) rustReads() []string {
+	var r []string
+	for _, t := range iso.rustTools {
+		r = append(r, t.dirs...)
 	}
-	return append(r, chains...)
+	return r
 }
 
 // symlinkChain lists every symlink met while resolving p, component by
@@ -196,60 +206,18 @@ func linkTargets(wt string, links []string) []string {
 	return out
 }
 
-// hostListeners lists the TCP/UDP ports anything on the host listens on now.
-// Prefer netstat because it can see other users' sockets. On some macOS
-// installations it exits successfully without returning any Internet rows.
-func hostListeners() ([]int, error) {
+// An empty or unrecognised netstat response is not evidence that all
+// loopback ports are free. Only open implicit loopback with both snapshots.
+func netstatSnapshot(proto string) ([]byte, error) {
+	return exec.Command("/usr/sbin/netstat", "-an", "-p", proto).Output()
+}
+
+func hostListeners(read func(string) ([]byte, error)) ([]int, bool) {
 	seen := map[int]bool{}
-	fallback := false
 	for _, proto := range []string{"tcp", "udp"} {
-		out, err := exec.Command("/usr/sbin/netstat", "-an", "-p", proto).Output()
-		if err != nil {
-			fallback = true
-			continue
-		}
-		found := false
-		sc := bufio.NewScanner(bytes.NewReader(out))
-		for sc.Scan() {
-			f := strings.Fields(sc.Text())
-			if len(f) < 4 || (proto == "tcp" && !strings.Contains(sc.Text(), "LISTEN")) {
-				continue
-			}
-			if proto == "udp" && !strings.HasPrefix(f[0], "udp") {
-				continue
-			}
-			local := f[3]
-			if i := strings.LastIndex(local, "."); i >= 0 {
-				if p, err := strconv.Atoi(local[i+1:]); err == nil && p > 0 {
-					found = true
-					seen[p] = true
-				}
-			}
-		}
-		if !found || sc.Err() != nil {
-			fallback = true
-		}
-	}
-	if fallback {
-		out, err := exec.Command("/usr/sbin/lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-iUDP", "-Fn").Output()
-		if err != nil {
-			return nil, fmt.Errorf("sandbox: cannot enumerate loopback listeners: %w", err)
-		}
-		found := false
-		for line := range strings.SplitSeq(string(out), "\n") {
-			if !strings.HasPrefix(line, "n") {
-				continue
-			}
-			local, _, _ := strings.Cut(line, "->")
-			if i := strings.LastIndexByte(local, ':'); i >= 0 {
-				if p, err := strconv.Atoi(local[i+1:]); err == nil && p > 0 {
-					seen[p] = true
-					found = true
-				}
-			}
-		}
-		if !found {
-			return nil, fmt.Errorf("sandbox: no usable listener data from netstat or lsof")
+		out, err := read(proto)
+		if err != nil || !collectPorts(out, proto, seen) {
+			return nil, false
 		}
 	}
 	var ports []int
@@ -257,7 +225,39 @@ func hostListeners() ([]int, error) {
 		ports = append(ports, p)
 	}
 	sort.Ints(ports)
-	return ports, nil
+	return ports, true
+}
+
+func collectPorts(out []byte, proto string, seen map[int]bool) bool {
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	found := false
+	for sc.Scan() {
+		f := strings.Fields(sc.Text())
+		if len(f) == 0 || !strings.HasPrefix(f[0], proto) {
+			continue
+		}
+		if len(f) < 5 || (proto == "tcp" && len(f) < 6) {
+			return false
+		}
+		if proto == "tcp" && f[5] != "LISTEN" {
+			continue
+		}
+		local := f[3]
+		i := strings.LastIndexByte(local, '.')
+		if i < 0 {
+			return false
+		}
+		if proto == "udp" && local[i+1:] == "*" {
+			continue // unbound datagram socket
+		}
+		port, err := strconv.Atoi(local[i+1:])
+		if err != nil || port < 1 || port > 65535 {
+			return false
+		}
+		seen[port] = true
+		found = true
+	}
+	return found && sc.Err() == nil
 }
 
 func sbString(s string) string {
@@ -317,13 +317,40 @@ var deniedMach = []string{
 func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	run := canonPath(iso.run)
 	out := filepath.Join(run, "out")
+	// Reject a toolchain root that would reopen an entire user-data tree.
+	roots := userDataRoots()
+	protectedRoots := roots
+	if iso.callerCargoHome != "" {
+		protectedRoots = append(protectedRoots, iso.callerCargoHome)
+	}
+	for _, grant := range iso.rustReads() {
+		for _, protected := range protectedRoots {
+			if rel, err := filepath.Rel(canonPath(grant), canonPath(protected)); err == nil && filepath.IsLocal(rel) {
+				return &envError{msg: "Rust toolchain read grant covers user data: " + grant, brief: "unsafe Rust toolchain root"}
+			}
+		}
+	}
 	iso.reads = reads
 	var b strings.Builder
 	b.WriteString("(version 1)\n(allow default)\n")
-	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))\n(deny file-write*%s)\n",
-		sbPaths("subpath", []string{run}), sbPaths("subpath", []string{out}))
-	fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", userDataRoots()))
+	fmt.Fprintf(&b, "(deny file-write*)\n(allow file-write*%s (subpath \"/dev\"))", sbPaths("subpath", []string{run}))
+	fmt.Fprintf(&b, "\n(deny file-write*%s)\n", sbPaths("subpath", []string{out}))
+	fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", roots))
 	fmt.Fprintf(&b, "(allow file-read*%s)\n", sbPaths("subpath", reads))
+	// A link on the way to a tool needs traversal, not recursive access
+	// to its destination. Recompute these literals for late additions too.
+	links := map[string]bool{}
+	for _, p := range reads {
+		for _, link := range symlinkChain(p) {
+			if !links[link] {
+				fmt.Fprintf(&b, "(allow file-read* (literal %s))\n", sbString(link))
+				links[link] = true
+			}
+		}
+	}
+	if iso.callerCargoHome != "" {
+		fmt.Fprintf(&b, "(deny file-read*%s)\n", sbPaths("subpath", []string{iso.callerCargoHome}))
+	}
 	var lits strings.Builder
 	for _, a := range ancestors(reads) {
 		fmt.Fprintf(&lits, " (literal %s)", sbString(a))
@@ -337,7 +364,6 @@ func (iso *isolation) writeProfile(reads []string, loopback []int) error {
 	}
 	b.WriteString(")\n(deny appleevent-send)\n(deny job-creation)\n")
 	fmt.Fprintf(&b, "(deny network-outbound)\n(allow network-outbound (remote unix-socket%s))\n", sbPaths("subpath", []string{run}))
-	b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
 	iso.loopback = loopback
 	iso.params = nil
 	// in out/: the profile denies writes there, so test code cannot rewrite
@@ -356,7 +382,7 @@ func (iso *isolation) allowRead(p string) error {
 	}
 	iso.mu.Lock()
 	defer iso.mu.Unlock()
-	iso.reads = append(append(iso.reads, p), symlinkChain(p)...)
+	iso.reads = append(iso.reads, p)
 	return iso.writeProfile(iso.reads, iso.loopback)
 }
 
@@ -366,11 +392,23 @@ func (iso *isolation) allowRead(p string) error {
 // the ephemeral range as an allow list costs 1-3 s of profile compile per
 // command). --loopback-port ports are allowed back.
 func (iso *isolation) profileNow() (string, error) {
+	return iso.profileWithSnapshot(netstatSnapshot)
+}
+
+func (iso *isolation) profileWithSnapshot(read func(string) ([]byte, error)) (string, error) {
 	var b strings.Builder
 	b.WriteString(iso.profileBase)
-	ports, err := hostListeners()
-	if err != nil {
-		return "", err
+	ports, ok := hostListeners(read)
+	if ok {
+		b.WriteString("(allow network-outbound (remote ip \"localhost:*\"))\n")
+	} else {
+		const note = "host listener inventory unavailable: loopback restricted to --loopback-port"
+		if !slices.Contains(iso.notes, note) {
+			iso.notes = append(iso.notes, note)
+			if iso.seq > 0 {
+				fmt.Fprintln(os.Stderr, "oxred:", note)
+			}
+		}
 	}
 	for _, p := range ports {
 		fmt.Fprintf(&b, "(deny network-outbound (remote ip \"localhost:%d\"))\n", p)
