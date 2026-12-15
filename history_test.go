@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -480,7 +481,8 @@ func TestHistoryAtHostLockIsUsageError(t *testing.T) {
 	// .1 slot exists whatever the caller's environment says.
 	t.Setenv("OXRED_SLOTS", "2")
 	slot := lock + ".1"
-	for _, hp := range []string{lock, link, slot} { // the lock's own name, a link to it, a slot file
+	ticket := filepath.Join(lock+".queue", fmt.Sprintf("%08d-%d", 1, os.Getpid()))
+	for _, hp := range []string{lock, link, slot, ticket} {
 		t.Setenv("OXRED_LOCK", lock)
 		var stderr bytes.Buffer
 		code := realMain([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--history", hp, "--prod", "no-such-file.go"}, &bytes.Buffer{}, &stderr)

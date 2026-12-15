@@ -273,12 +273,12 @@ func refuseHistoryAtLock(stderr io.Writer, hp string) {
 }
 
 // refuseHeldSlot prints the same USAGE message as refuseAliasedPaths and
-// returns true when the history path is the slot file this run now holds.
+// returns true when the history path names a held slot or ticket.
 // refuseAliasedPaths runs before any slot file may exist, so on a
 // case-insensitive volume it cannot see a history path such as LOCK.0 naming
 // lock.0; now that the held slot exists, os.SameFile can.
-func refuseHeldSlot(slot *os.File, historyFlag string, noHistory bool, stderr io.Writer) bool {
-	if noHistory || slot == nil {
+func refuseHeldSlot(held []*os.File, historyFlag string, noHistory bool, stderr io.Writer) bool {
+	if noHistory || len(held) == 0 {
 		return false
 	}
 	hp, err := historyPath(historyFlag)
@@ -289,13 +289,11 @@ func refuseHeldSlot(slot *os.File, historyFlag string, noHistory bool, stderr io
 	if err != nil {
 		return false
 	}
-	slotInfo, err := slot.Stat()
-	if err != nil {
-		return false
-	}
-	if os.SameFile(slotInfo, hpInfo) {
-		refuseHistoryAtLock(stderr, hp)
-		return true
+	for _, f := range held {
+		if info, err := f.Stat(); err == nil && os.SameFile(info, hpInfo) {
+			refuseHistoryAtLock(stderr, hp)
+			return true
+		}
 	}
 	return false
 }
@@ -352,11 +350,12 @@ var errMutexTimeout = errors.New("queue mutex busy")
 
 // Worktrees share the Git common directory. Only a digest is stored in
 // tickets. Unknown repositories and legacy tickets retain FIFO priority.
-func queueProject(repo string, deadline time.Time) string {
+func queueProject(repo string) string {
 	if repo == "" || lockSlots() == 1 {
 		return ""
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	// Even a nonblocking slot attempt needs a project identity.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	common, err := gitOut(ctx, repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
 	if err != nil || common == "" {
@@ -369,13 +368,13 @@ func queueProject(repo string, deadline time.Time) string {
 // The host mutex serializes ticket creation and admission. Keep a project's
 // ticket locked through the run so the same crash recovery covers active
 // and waiting runs. The separate slot flock remains the hard capacity limit.
-func lockHost(stderr io.Writer, repo ...string) (unlock func(), slot *os.File, err error) {
-	wait := lockWait()
-	deadline := time.Now().Add(wait)
+func lockHost(stderr io.Writer, repo ...string) (unlock func(), files []*os.File, err error) {
 	project := ""
 	if len(repo) > 0 {
-		project = queueProject(repo[0], deadline)
+		project = queueProject(repo[0])
 	}
+	wait := lockWait()
+	deadline := time.Now().Add(wait)
 	p, err := lockPath()
 	if err != nil {
 		return nil, nil, err
@@ -436,7 +435,7 @@ func lockHost(stderr io.Writer, repo ...string) (unlock func(), slot *os.File, e
 				held.Close()
 				tf.Close()
 				mu.Close()
-			}, held, nil
+			}, []*os.File{held, tf}, nil
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
@@ -634,14 +633,20 @@ func tryHeadSlot(p, qd string, mu, tf *os.File, ticket, project string, deadline
 		return nil, err
 	}
 	defer func() { _ = syscall.Flock(int(mu.Fd()), syscall.LOCK_UN) }()
-	if !queueTurn(qd, ticket, project) {
-		return nil, nil
-	}
+	// Reserve capacity before scanning. A concurrent release must not
+	// let a stale priority decision claim the newly freed slot.
 	slot, err := takeSlot(p)
 	if errors.Is(err, syscall.EWOULDBLOCK) {
 		return nil, nil
 	}
-	if err == nil && project != "" {
+	if err != nil {
+		return nil, err
+	}
+	if !queueTurn(qd, ticket, project) {
+		slot.Close()
+		return nil, nil
+	}
+	if project != "" {
 		if _, err = tf.WriteAt([]byte("A"), 0); err != nil {
 			slot.Close()
 			return nil, err

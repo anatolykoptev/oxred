@@ -459,7 +459,7 @@ func (w queueWriter) Write(p []byte) (int, error) { w(); return len(p), nil }
 func TestLockHostProjectFairness(t *testing.T) {
 	lockTestEnv(t)
 	t.Setenv("OXRED_SLOTS", "2")
-	t.Setenv("OXRED_LOCK_WAIT", "10s")
+	t.Setenv("OXRED_LOCK_WAIT", "0s")
 	git := func(dir string, args ...string) {
 		t.Helper()
 		if b, err := exec.Command("git", append([]string{"-C", dir, "-c", "core.hooksPath=/dev/null"}, args...)...).CombinedOutput(); err != nil {
@@ -486,6 +486,9 @@ func TestLockHostProjectFairness(t *testing.T) {
 	}()
 	release := func(i int) { close(releases[i]); releases[i] = nil }
 	for i, repo := range []string{a, a, linked, b, c} {
+		if i == 1 {
+			t.Setenv("OXRED_LOCK_WAIT", "10s")
+		}
 		rel := make(chan struct{})
 		releases = append(releases, rel)
 		notice := make(chan struct{})
