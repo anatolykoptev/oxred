@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   selftest:
@@ -25,6 +26,7 @@ jobs:
       # merge-commit github.sha and a fork's head commit are not resolvable
       # by the Go module proxy, so a fork's run installs the latest release
       # with this branch's action.yml).
+      NAMED_ARTIFACT: oxred-selftest-named
       OXRED_VERSION: ${{ github.event_name == 'push' && github.sha || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.sha) || 'latest' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -239,7 +241,7 @@ jobs:
           args: --no-history
           fail-on: none
           json-path: oxred-notred-none.json
-          artifact-name: oxred-selftest-named
+          artifact-name: ${{ env.NAMED_ARTIFACT }}
       - name: Assert the fail-on none outputs
         env:
           VERDICT: ${{ steps.not_red_none.outputs.verdict }}
@@ -253,10 +255,19 @@ jobs:
           test -s oxred-notred-none.json
           echo "fail-on none: the job passed on NOT_RED with verdict and exit-code set, the JSON written"
       - name: Download the artifact by its explicit name
-        # Fails when the action ignored artifact-name and uploaded under the JSON file's name.
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: oxred-selftest-named
-          path: named-artifact
-      - name: Assert the named artifact holds the report
-        run: test -s named-artifact/oxred-notred-none.json
+        # Upload can complete before the artifact is readable (#117).
+        # Use a fresh directory on every attempt, then compare the bytes.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for delay in 0 2 5 10; do
+            sleep "$delay"
+            dest=$(mktemp -d)
+            if gh run download "$GITHUB_RUN_ID" --name "$NAMED_ARTIFACT" --dir "$dest"; then
+              cmp oxred-notred-none.json "$dest/oxred-notred-none.json"
+              exit 0
+            fi
+          done
+          echo "::error::could not download $NAMED_ARTIFACT"
+          exit 1
