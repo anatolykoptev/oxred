@@ -126,7 +126,7 @@ func (pytestAdapter) run(ctx context.Context, rc *runCtx, units []string, only [
 	args := []string{"-m", "pytest", "-p", "no:cacheprovider", "-q", "--junitxml=" + reportPath, "-o", "junit_family=xunit2"}
 	args = append(args, ids...)
 	res.Cmd = rc.python() + " " + strings.Join(args, " ")
-	pr, err := rc.execReport(ctx, rc.wt, true, rc.python(), args...)
+	pr, err := rc.execTest(ctx, rc.wt, true, rc.python(), args...)
 	if err != nil {
 		return res, err
 	}
@@ -221,7 +221,7 @@ func (pytestAdapter) cover(ctx context.Context, rc *runCtx, units, only []string
 	args := []string{"-m", "pytest", "-p", "no:cacheprovider", "-q", "--cov=.", "--cov-config=" + cfg, "--cov-report=json:" + jsonPath}
 	args = append(args, ids...)
 	cmd := rc.python() + " " + strings.Join(args, " ")
-	pr, err := rc.exec(ctx, rc.wt, rc.python(), args...)
+	pr, err := rc.execTest(ctx, rc.wt, false, rc.python(), args...)
 	if err != nil {
 		return coverResult{Cmd: cmd}, err
 	}
