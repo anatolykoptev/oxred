@@ -440,13 +440,19 @@ mod tests {
 
     #[test]
     fn negative_is_abs() {
+        assert_eq!(std::env::var("OXRED_FIXTURE").unwrap(), "ready");
         assert_eq!(classify_number(-2), negative_expected());
     }
 }
 `
 	f := newFixture(t, map[string]string{
-		"Cargo.toml": "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
-		"src/lib.rs": baseLib,
+		"Cargo.toml":         "[package]\nname = \"fx\"\nversion = \"0.1.0\"\n",
+		"src/lib.rs":         baseLib,
+		".oxred/policy.toml": `test_wrapper = ["wrap.sh"]`,
+		"wrap.sh": `#!/bin/sh
+export OXRED_FIXTURE=ready
+exec "$@"
+`,
 	}, map[string]string{
 		"src/lib.rs": headLib,
 	})
