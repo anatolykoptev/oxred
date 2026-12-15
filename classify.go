@@ -41,18 +41,22 @@ var (
 	unsupportedTestExt = map[string]bool{".swift": true, ".kt": true, ".java": true, ".rb": true, ".php": true, ".cs": true, ".dart": true}
 )
 
+func inTestDir(path string) bool {
+	for _, seg := range strings.Split(filepath.Dir(path), "/") {
+		if testDirSegments[strings.ToLower(seg)] || strings.HasSuffix(seg, "Tests") {
+			return true
+		}
+	}
+	return false
+}
+
 func classify(path string) string {
 	base := filepath.Base(path)
 	if rc := runnerConfigFor(path); rc != nil {
 		return rc.role
 	}
-	if testFileRe.MatchString(base) {
+	if testFileRe.MatchString(base) || inTestDir(path) {
 		return roleTest
-	}
-	for _, seg := range strings.Split(filepath.Dir(path), "/") {
-		if testDirSegments[strings.ToLower(seg)] || strings.HasSuffix(seg, "Tests") {
-			return roleTest
-		}
 	}
 	if keptNames[base] || keptExt[filepath.Ext(base)] || strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt") ||
 		strings.HasPrefix(path, ".github/") || strings.HasPrefix(path, "docs/") || strings.HasPrefix(base, "tsconfig") {

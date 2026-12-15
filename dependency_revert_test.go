@@ -3,6 +3,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -18,7 +19,10 @@ replace example.invalid/ui v1.1.0 => ./next
 `
 	const tests = `package fx
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestRender(t *testing.T) {
 	if Render() != "<old>" { t.Fatal("markup") }
@@ -31,7 +35,7 @@ func TestHelper(t *testing.T) {
 }
 
 func TestOther(t *testing.T) {
-	if 2+2 != 4 { t.Fatal("addition") }
+	if b, err := os.ReadFile("testdata/go.sum"); err != nil || string(b) != "old sum" { t.Fatal("fixture") }
 }
 `
 	const api = `package api
@@ -47,6 +51,8 @@ func TestAPI(t *testing.T) {
 `
 	base := map[string]string{
 		"go.mod":          mod,
+		"testdata/go.sum": "old sum",
+		"nested/go.mod":   goMod,
 		"old/go.mod":      "module example.invalid/ui\n\ngo 1.22\n",
 		"old/ui.go":       "package ui\nfunc Render() string { return \"<old>\" }\n",
 		"next/go.mod":     "module example.invalid/ui\n\ngo 1.22\n",
@@ -56,9 +62,11 @@ func TestAPI(t *testing.T) {
 		"api/api_test.go": api,
 	}
 	head := map[string]string{
-		"go.mod": strings.Replace(mod, "v1.0.0", "v1.1.0", 1),
-		"m.go":   strings.Replace(base["m.go"], "ui.Render()", "ui.Extra()", 1),
-		"m_test.go": strings.NewReplacer("<old>", "<new>", "2+2", "3+1").Replace(tests) + `
+		"testdata/go.sum": "new sum",
+		"nested/go.mod":   "require (",
+		"go.mod":          strings.Replace(mod, "v1.0.0", "v1.1.0", 1),
+		"m.go":            strings.Replace(base["m.go"], "ui.Render()", "ui.Extra()", 1),
+		"m_test.go": strings.NewReplacer("<old>", "<new>", "old sum", "new sum").Replace(tests) + `
 func TestNew(t *testing.T) {
 	if Render() != "<new>" { t.Fatal("new") }
 }
@@ -66,6 +74,11 @@ func TestNew(t *testing.T) {
 		"api/api_test.go": strings.Replace(api, "ui.Render()", "ui.Extra()", 1),
 	}
 	r := newFixture(t, base, head).run("--no-line-mutants", "--no-coverage")
+	if !slices.ContainsFunc(r.Tried, func(a tried) bool {
+		return a.Variant == "dependency_revert" && strings.Contains(a.Result, "cannot parse head nested/go.mod")
+	}) {
+		t.Errorf("missing manifest diagnostic: %+v", r.Tried)
+	}
 	expect(t, r, "PARTIAL", map[string]string{
 		"TestRender": vRed, "TestHelper": vRed, "TestOther": vNotRed, "TestNew": vNotRed, "TestAPI": vNotRed,
 	})
@@ -86,6 +99,7 @@ func TestNew(t *testing.T) {
 	}
 
 	// A new requirement alone must leave the original run sequence intact.
+	base["testdata/go.mod"], head["testdata/go.mod"] = mod, head["go.mod"]
 	base["go.mod"] = head["go.mod"]
 	head["go.mod"] += "\nrequire example.invalid/extra v1.0.0\nreplace example.invalid/extra => ./old\n"
 	r = newFixture(t, base, head).run("--no-line-mutants", "--no-coverage")

@@ -16,17 +16,23 @@ import (
 func (r *runner) changedRequirements(ctx context.Context) []string {
 	var modules []string
 	for _, c := range r.changes {
-		if c.Status != 'M' || filepath.Base(c.Path) != "go.mod" {
+		if c.Status != 'M' || filepath.Base(c.Path) != "go.mod" || inTestDir(c.Path) {
 			continue
 		}
-		base, _ := r.rc.bl.get(ctx, r.rc.mb, c.Path)
-		head, _ := r.rc.bl.get(ctx, r.rc.head, c.Path)
-		before, err := modfile.ParseLax(c.Path, base, nil)
-		if err != nil {
-			continue
+		read := func(ref, side string) *modfile.File {
+			src, ok := r.rc.bl.get(ctx, ref, c.Path)
+			reason := "cannot read "
+			if ok {
+				if f, err := modfile.ParseLax(c.Path, src, nil); err == nil {
+					return f
+				}
+				reason = "cannot parse "
+			}
+			r.rep.Tried = append(r.rep.Tried, tried{Variant: "dependency_revert", Files: []string{c.Path}, Result: "skipped: " + reason + side + " " + c.Path})
+			return nil
 		}
-		after, err := modfile.ParseLax(c.Path, head, nil)
-		if err != nil {
+		before, after := read(r.rc.mb, "base"), read(r.rc.head, "head")
+		if before == nil || after == nil {
 			continue
 		}
 		old := make(map[string]string)
@@ -68,6 +74,9 @@ func (r *runner) dependencyRevert(ctx context.Context, t *tree, targets []*targe
 	for _, c := range r.changes {
 		switch filepath.Base(c.Path) {
 		case "go.mod", "go.sum", "go.work.sum":
+			if inTestDir(c.Path) {
+				continue
+			}
 			src, ok := r.rc.bl.get(ctx, r.rc.mb, c.Path)
 			if !ok {
 				src = nil
