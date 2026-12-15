@@ -13,14 +13,14 @@ Each record is written with a single `O_APPEND` write under an advisory lock (`f
 | Field | Meaning |
 |---|---|
 | `v` | record format version (`2`; `1` rows, written before the reason existed, are read as before) |
-| `ts` | UTC time the run finished, RFC 3339 |
+| `ts` | UTC time in RFC 3339. For an attempt, this is the dispatch time. For a run, it is the finish time. |
 | `version` | oxred module version, `devel` for an unversioned build, `import` for backfilled records |
-| `source` | `import` for backfilled records, `observation` or `outcome` for the state records `recheck` appends, absent otherwise |
+| `source` | `import` for backfilled records, `observation` or `outcome` for the state records `recheck` appends, `attempt` for a replay dispatch (no `args`; it moves the PR's attempt time even when the replay writes no run of its own, and `stats` excludes it from the run count), absent otherwise |
 | `repo` | the checkout's `origin` remote as `owner/name`; the directory's base name when there is no usable remote |
 | `pr` | the `--pr` number, absent for `--base/--head` runs |
 | `base`, `head`, `merge_base` | commit SHAs |
 | `adapters` | languages/runners involved |
-| `verdict`, `exit_code` | as in [verdicts](verdicts.md) |
+| `verdict`, `exit_code` | as in [verdicts](verdicts.md). An attempt records an empty verdict and exit code zero as placeholders for a dispatch with no replay result. |
 | `tests`, `tests_by_verdict` | number of diff-derived tests and their per-test verdicts (the failure classes) |
 | `coverage_covered`, `coverage_total`, `uncovered_lines` | changed production lines run by the diff-derived tests, and how many are not |
 | `line_mutants_tried`, `line_mutants_survived` | the review-only line mutant pass |
@@ -67,8 +67,8 @@ A run that ends `ERROR`, `UNSUPPORTED` or `INCONCLUSIVE` (and some `HEAD_FAILS`)
 
 ## Repo identity
 
-One resolver (`canonRepo`) is used for import dedup, grouping and `--repo`: the lower-case `owner/name`. A bare name (an imported summary, or an older record) takes `--import-owner OWNER`, defaulting to the owner of the current directory's `origin` remote; with neither it stays bare, and then `acme/widget` and `widget` are different repos. `--repo` goes through the same resolver, so `--repo widget` and `--repo acme/widget` select the same runs.
+One resolver (`canonRepo`) is used for import dedup, grouping and `--repo`: the lower-case `owner/name`. `--import` requires `--import-owner OWNER` for the bare names in imported summaries; without `--import` a bare name in `--repo` and older records still default to the owner of the current directory's `origin` remote, and with neither it stays bare, so `acme/widget` and `widget` are different repos. `--repo` goes through the same resolver, so `--repo widget` and `--repo acme/widget` select the same runs.
 
 ## Backfill
 
-`oxred stats --import DIR` appends one record per summary file (the `--json FILE` output) in DIR that is not already in the history. The summary holds only a checkout path, so the repo and PR number are read from a file name of the form `<repo>-<pr>.json` (the shape the review lanes write), the repo takes the owner above, the time is the file's modification time, and `version` is `import`. Duplicates are recognised by (repo, pr, head SHA) and skipped; the check and the appends run under the history lock, so overlapping imports cannot both add a run. The command prints the owner it used.
+`oxred stats --import DIR --import-owner OWNER` appends one record per summary file (the `--json FILE` output) in DIR that is not already in the history. The summary holds only a checkout path, so the repo and PR number are read from a file name of the form `<repo>-<pr>.json` (the shape the review lanes write), the repo takes the owner above, the time is the file's modification time, and `version` is `import`. Duplicates are recognised by (repo, pr, head SHA) and skipped; the check and the appends run under the history lock, so overlapping imports cannot both add a run. The command prints the owner it used.
