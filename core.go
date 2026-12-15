@@ -49,6 +49,7 @@ type options struct {
 }
 
 type runCtx struct {
+	testWrapper    []string
 	opt            *options
 	repo, wt, out  string
 	wtReal         string
@@ -554,6 +555,12 @@ func run(ctx context.Context, o *options) (*report, error) {
 	}
 	rep.stage = stageSetup
 	r.rc.rust = containsAdapter(r.ads, "rust")
+	if err := r.rc.prepareWrapper(ctx); err != nil {
+		return rep, err
+	}
+	if len(r.rc.testWrapper) > 0 {
+		rep.Setup = append(rep.Setup, "using test_wrapper from base commit")
+	}
 	if r.rc.iso, err = newIsolation(ctx, r.rc, run, o.noSandbox); err != nil {
 		return rep, err
 	}

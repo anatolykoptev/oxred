@@ -295,7 +295,7 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 			args = append(args, pkgArg)
 		}
 		cmds = append(cmds, "go "+strings.Join(args, " "))
-		pr, err := rc.exec(ctx, root, "go", args...)
+		pr, err := rc.execTest(ctx, root, false, "go", args...)
 		if err != nil {
 			return res, err
 		}
@@ -399,7 +399,7 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 			args = append(args, pkgArg)
 		}
 		cmds = append(cmds, "go "+strings.Join(args, " "))
-		pr, err := rc.exec(ctx, root, "go", args...)
+		pr, err := rc.execTest(ctx, root, false, "go", args...)
 		if err != nil {
 			return coverResult{Cmd: strings.Join(cmds, " ; ")}, err
 		}

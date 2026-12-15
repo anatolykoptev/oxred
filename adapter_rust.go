@@ -1285,7 +1285,7 @@ func rustListIDs(ctx context.Context, rc *runCtx, root, rel, pkg string) ([]stri
 		}
 		args = append(args, sel...)
 		args = append(args, "--", "--list", "--format", "terse")
-		pr, err := rc.exec(ctx, root, "cargo", args...)
+		pr, err := rc.execTest(ctx, root, false, "cargo", args...)
 		if err != nil {
 			return nil, err
 		}
@@ -1517,7 +1517,7 @@ func (rustAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 		args := rustRunArgs(g.root, ids, selectors, only != nil)
 		cmd := "cargo " + strings.Join(args, " ")
 		cmds = append(cmds, cmd)
-		pr, err := rc.exec(ctx, g.root, "cargo", args...)
+		pr, err := rc.execTest(ctx, g.root, false, "cargo", args...)
 		if err != nil {
 			return res, err
 		}
@@ -1745,7 +1745,7 @@ func rustCoverCrate(ctx context.Context, rc *runCtx, root string, ids []string, 
 	args = append(args, "--tests", "--lcov", "--output-path="+prof, "--", "--exact")
 	args = append(args, ids...)
 	cmd = "cargo " + strings.Join(args, " ")
-	pr, err := rc.exec(ctx, root, "cargo", args...)
+	pr, err := rc.execTest(ctx, root, false, "cargo", args...)
 	if err != nil {
 		return nil, cmd, "", err
 	}
