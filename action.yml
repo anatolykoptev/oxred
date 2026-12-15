@@ -183,7 +183,10 @@ runs:
         # rules then report as skipped). args cannot carry it: a title holds
         # whitespace, which the args input word-splits.
         title_args=()
-        if [ -n "${PR_TITLE:-}" ]; then title_args=(--title "$PR_TITLE"); fi
+        # A pinned older CLI may predate the policy stage.
+        if [ -n "${PR_TITLE:-}" ] && oxred --help 2>&1 | grep -E '^[[:space:]]+-title[[:space:]]' >/dev/null; then
+          title_args=(--title "$PR_TITLE")
+        fi
         code=0
         oxred --repo "$GITHUB_WORKSPACE" --base "$base" --head "$head" --json "$run_json" ${title_args[@]+"${title_args[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2> "$run_report" || code=$?
         # The wrapper owns --repo, --base, --head and --json: a second --json in
