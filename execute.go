@@ -762,6 +762,9 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 	if err != nil {
 		return err
 	}
+	if err := r.dependencyRevert(ctx, t, ok); err != nil {
+		return err
+	}
 	if fine.keepsNew {
 		// A TS/Python test that reads a symbol or module the change added
 		// fails on the file revert whatever the message says (undefined,

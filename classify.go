@@ -8,9 +8,9 @@ import (
 	"strings"
 )
 
-// File roles. prod files are reverted; test-side files and kept files stay at
-// head in every revert variant (reverting a snapshot would fake a RED,
-// reverting a manifest would fake a BUILD_ONLY and desync linked deps).
+// File roles. prod files are reverted; test-side and kept files default to head.
+// See runnerCfgs for runner overrides and dependencyRevert for the optional
+// retry with merge-base Go dependencies.
 const (
 	roleProd = "prod"
 	roleTest = "test"

@@ -48,6 +48,22 @@ runner never ran it: a build tag, a runner config that excludes it),
 `UNSTABLE_ON_BASE` (failed once on the reverted code, then passed: not RED),
 `INCONCLUSIVE`, `NO_PROD_CHANGE`.
 
+## Go dependency revert
+
+The file revert keeps Go dependencies at head so new imports resolve. When
+an existing module's `require` version changes in `go.mod`, oxred retries
+`changed` and `helper-changed` Go tests that received `NOT_RED` on
+`file_revert`. It keeps the production files reverted and restores
+`go.mod`, `go.sum` and `go.work.sum` to the merge base. Tests and
+`go.work` stay at head.
+
+A test that fails on both `dependency_revert` and `dependency_revert#confirm`
+becomes `RED`. Its `decided_by` lists the modules reverted together, for
+example `dependency_revert example.invalid/ui`. A build error, a pass or an
+unconfirmed failure leaves the original `file_revert` decision intact.
+Adding a requirement alone does not trigger this run. A diff with no
+production files still follows the `NO_PROD_CHANGE` rule.
+
 ## Line mutant evidence
 
 When a Go test would be `INCONCLUSIVE` with `reason_class: revert_build`,
@@ -90,7 +106,7 @@ findings still gate only through `--fail-on surviving_mutant`.
     "renamed_from": "TestOld",
     "verdict": "RED",
     "reason": "...",
-    "decided_by": "file_revert|fine_revert|mutants|line_mutant file:line:column operator: from to replacement",
+    "decided_by": "file_revert|dependency_revert module[, module...]|fine_revert|mutants|line_mutant file:line:column operator: from to replacement",
     "head": [{"outcome": "pass", "msg": "..."}],
     "base": [{"variant": "file_revert", "outcome": "fail", "msg": "..."}],
     "reads_prod_source": true,
