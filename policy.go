@@ -19,6 +19,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -72,7 +75,8 @@ type policyRule struct {
 }
 
 type policyConfig struct {
-	Rules []policyRule `toml:"rules"`
+	TestWrapper []string     `toml:"test_wrapper"`
+	Rules       []policyRule `toml:"rules"`
 }
 
 // policyResult is one rule's outcome in the report's policy section.
@@ -111,6 +115,17 @@ func parsePolicyConfig(src []byte) (*policyConfig, error) {
 			keys[i] = k.String()
 		}
 		return nil, fmt.Errorf("unknown key(s) %s (a rule table is [[rules]]; fields: id, kind, when, then, then_line, pattern, front_matter, exempt)", strings.Join(keys, ", "))
+	}
+	if md.IsDefined("test_wrapper") {
+		w := cfg.TestWrapper
+		if len(w) == 0 || !fs.ValidPath(w[0]) || w[0] == "." {
+			return nil, fmt.Errorf("test_wrapper must start with a repository-relative file path")
+		}
+		for _, arg := range w {
+			if strings.ContainsRune(arg, 0) {
+				return nil, fmt.Errorf("test_wrapper arguments cannot contain NUL")
+			}
+		}
 	}
 	seen := map[string]bool{}
 	for i := range cfg.Rules {
@@ -198,6 +213,7 @@ func (r *runner) policyStage(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("%s at the base commit: %w", policyConfigPath, err)
 	}
+	r.rc.testWrapper = cfg.TestWrapper
 	if len(cfg.Rules) == 0 {
 		return nil // an empty ruleset behaves like no file
 	}
@@ -215,18 +231,47 @@ func (r *runner) policyStage(ctx context.Context) error {
 // not in the base tree is "no policy"; a failed tree lookup or blob read is an
 // error, never a silent skip of the stage.
 func (r *runner) policyConfigAtBase(ctx context.Context) ([]byte, bool, error) {
-	ls, err := gitCmd(ctx, r.rc.repo, "ls-tree", "-z", "--full-tree", r.rc.base, "--", policyConfigPath)
+	return r.rc.baseFile(ctx, policyConfigPath)
+}
+
+// Read a literal tree entry, never a path in the PR checkout.
+func (rc *runCtx) baseFile(ctx context.Context, path string) ([]byte, bool, error) {
+	ls, err := gitCmd(ctx, rc.repo, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", rc.base, "--", path)
 	if err != nil {
-		return nil, false, fmt.Errorf("%s at the base commit: %w", policyConfigPath, err)
+		return nil, false, fmt.Errorf("%s at the base commit: %w", path, err)
 	}
 	if len(ls) == 0 {
 		return nil, false, nil
 	}
-	src, err := gitCmd(ctx, r.rc.repo, "show", r.rc.base+":"+policyConfigPath)
+	if !strings.HasPrefix(string(ls), "100644 blob ") && !strings.HasPrefix(string(ls), "100755 blob ") {
+		return nil, false, fmt.Errorf("%s at the base commit must be a regular file", path)
+	}
+	src, err := gitCmd(ctx, rc.repo, "cat-file", "blob", rc.base+":"+path)
 	if err != nil {
-		return nil, false, fmt.Errorf("%s at the base commit: %w", policyConfigPath, err)
+		return nil, false, fmt.Errorf("%s at the base commit: %w", path, err)
 	}
 	return src, true, nil
+}
+
+// Pin the executable outside the changing tree, in the sandbox's read-only out/.
+func (rc *runCtx) prepareWrapper(ctx context.Context) error {
+	if len(rc.testWrapper) == 0 {
+		return nil
+	}
+	src, ok, err := rc.baseFile(ctx, rc.testWrapper[0])
+	if err != nil {
+		return err
+	}
+	if !ok {
+		rc.testWrapper = nil
+		return nil
+	}
+	dst := filepath.Join(rc.out, "test-wrapper")
+	if err := os.WriteFile(dst, src, 0o500); err != nil {
+		return err
+	}
+	rc.testWrapper[0] = dst
+	return nil
 }
 
 // checkPolicy evaluates every rule in config order. An exempt marker present

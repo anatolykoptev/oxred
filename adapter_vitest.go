@@ -80,7 +80,7 @@ func (v vitestAdapter) cover(ctx context.Context, rc *runCtx, units, _ []string,
 	args = append(args, rc.opt.vitestArgs...)
 	args = append(args, files...)
 	cmd := "node " + strings.Join(args, " ")
-	pr, err := rc.exec(ctx, rc.jsRoot(), "node", args...)
+	pr, err := rc.execTest(ctx, rc.jsRoot(), false, "node", args...)
 	if err != nil {
 		return coverResult{Cmd: cmd}, err
 	}
@@ -140,7 +140,7 @@ func (v vitestAdapter) run(ctx context.Context, rc *runCtx, units []string, _ []
 	args = append(args, rc.opt.vitestArgs...)
 	args = append(args, files...)
 	res.Cmd = "node " + strings.Join(args, " ")
-	pr, err := rc.execReport(ctx, rc.jsRoot(), true, "node", args...)
+	pr, err := rc.execTest(ctx, rc.jsRoot(), true, "node", args...)
 	if err != nil {
 		return res, err
 	}

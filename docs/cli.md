@@ -58,7 +58,7 @@ git merge-base <BASE> <headRefOid>                         # what oxred reverts 
 
 ## Policy rules (`.oxred/policy.toml`)
 
-A repository can declare mechanical paired-change rules that oxred checks as a stage of its own, so repo-policy misses surface before the LLM reviewers see the PR. The rules live in `.oxred/policy.toml`, and oxred reads them from the PR's **base** commit (`git show <base>:.oxred/policy.toml`), never the head, so a PR cannot relax its own rules. No file at base means the stage is skipped and nothing in the output changes; a file that declares no rules behaves the same. A file that does not parse — or a rule with a missing or duplicate `id`, an unknown `kind`, or a bad glob or regex — fails the run as `ERROR` (exit 3) before any test runs: a broken policy must not pass silently.
+A repository can declare mechanical paired-change rules that oxred checks as a stage of its own, so repo-policy misses surface before the LLM reviewers see the PR. The rules live in `.oxred/policy.toml`, and oxred reads them from the PR's **base** commit (`git show <base>:.oxred/policy.toml`), never the head, so a PR cannot relax its own rules. No file at base means the stage is skipped and nothing in the output changes; a file that declares only a [test wrapper](#test-wrapper) skips rule checks but still wraps tests. A file that does not parse — or a rule with a missing or duplicate `id`, an unknown `kind`, or a bad glob or regex — fails the run as `ERROR` (exit 3) before any test runs: a broken policy must not pass silently.
 
 ```toml
 # .oxred/policy.toml
@@ -100,6 +100,24 @@ The stage checks the same merge-base..head diff as the tests, and its verdict is
 The `front_matter` check parses the block between the leading `---` and the closing `---` as a YAML mapping and checks its top-level keys; a block that is not closed, not valid YAML or not a mapping has no keys. The keys are read from the parsed node tree: a duplicate key counts once and a `<<` merge key is a key of its own, not expanded. The `mode` rule follows renames (the destination path is what `when` scopes), and a rule field its kind does not read (`then_line` outside `paired`, say) is a config error.
 
 Title rules and exempt markers need the PR title: `--pr` resolves it from GitHub, `recheck` passes the current title on its re-runs, and a `--base`/`--head` run gives it with `--title`. Without one, title rules are skipped — reported `ok` with a message — and exempt markers never apply.
+
+### Test wrapper
+
+For tests that skip without a database, put this top-level key in `.oxred/policy.toml` before any `[[rules]]` tables. Rules are optional.
+
+```toml
+test_wrapper = ["scripts/with-test-db.sh"]
+```
+
+The first element names a regular file relative to the repository root. Use a clean slash-separated path without `.` or `..` components. Both the declaration and the file come from the **base commit**, even for head runs. If either is absent there, oxred runs tests directly. A symlink, directory, invalid declaration or Git read failure is an error.
+
+Oxred stages an executable copy once in the run's private output directory. Use a self-contained script with a shebang. Its working directory is the runner's usual directory (for Go, the module root). Files read from the checkout can change between variants. Avoid sourcing helpers from the checkout or locating files relative to the staged script.
+
+Any further array elements are literal arguments. Oxred appends the resolved test command and its arguments without shell expansion. After consuming its own arguments, the wrapper should export the disposable database's DSN, run `"$@"`, clean up and return the command's exit status. Preserve stdout and fd 3 for runner reports. Keep credentials out of config and logs.
+
+The wrapper runs once per test command, including base, head, retries, reverts, mutants and coverage for Go, pytest and Vitest. Parsers and toolchain probes run directly. Setup counts toward the command timeout. A fresh database per invocation keeps writes from influencing repeat runs. A command wrapper can tear down its database as soon as its child exits, so oxred cannot reuse that child's environment for later variants.
+
+The wrapper and tests share the same sandbox. On macOS they can use a Unix socket inside the run directory or start a server on an unused loopback port. The host Docker socket stays blocked. For container-backed tests, provision a disposable database outside oxred and pass `--loopback-port N` for only its published loopback port. All test code can reach that port. Give each invocation a fresh database or schema on that server.
 
 ## `oxred stats`
 

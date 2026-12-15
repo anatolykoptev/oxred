@@ -308,16 +308,24 @@ func goCacheEnv(real, cache string) ([]string, []string) {
 // exec runs a command of the code under check: resolved binary, test env,
 // sandbox when on, process-group kill on timeout.
 func (rc *runCtx) exec(ctx context.Context, dir, name string, args ...string) (procResult, error) {
-	return rc.execReport(ctx, dir, false, name, args...)
+	return rc.execCommand(ctx, dir, nil, false, name, args...)
 }
 
-// execReport is exec with a report pipe on fd 3 (reportPath) when report is
-// set: the runner writes its JSON/XML report there, never into a file test
-// code could rewrite.
-func (rc *runCtx) execReport(ctx context.Context, dir string, report bool, name string, args ...string) (procResult, error) {
+// execTest keeps parsers and toolchain probes outside the wrapper. A runner
+// with report set writes its machine report to the inherited fd 3.
+func (rc *runCtx) execTest(ctx context.Context, dir string, report bool, name string, args ...string) (procResult, error) {
+	return rc.execCommand(ctx, dir, rc.testWrapper, report, name, args...)
+}
+
+func (rc *runCtx) execCommand(ctx context.Context, dir string, prefix []string, report bool, name string, args ...string) (procResult, error) {
 	bin := name
 	if b := rc.iso.bins[name]; b != "" {
 		bin = b
+	}
+	if len(prefix) > 0 {
+		argv := append([]string{}, prefix[1:]...)
+		argv = append(argv, bin)
+		bin, args = prefix[0], append(argv, args...)
 	}
 	// A mutant run of the line mutant pass carries its own timeout (see
 	// runCtx.mutTimeout): the process-group kill waits runGrace behind it so
