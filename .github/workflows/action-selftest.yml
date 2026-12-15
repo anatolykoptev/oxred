@@ -101,6 +101,8 @@ jobs:
       - name: Run the action with a glob json-path
         # json-path is an artifact path, and upload-artifact would read glob
         # characters as a pattern: the action must refuse one before oxred runs.
+        # The valid artifact-name keeps the derived name from failing later, so
+        # only the glob guard can make this step fail.
         id: glob_json_path
         continue-on-error: true
         uses: ./
@@ -110,14 +112,53 @@ jobs:
           version: ${{ env.OXRED_VERSION }}
           args: --no-history
           json-path: oxred-glob-*.json
+          artifact-name: oxred-glob-refused
       - name: Assert the glob json-path refusal
+        env:
+          EXIT_CODE: ${{ steps.glob_json_path.outputs.exit-code }}
         run: |
           set -euo pipefail
           if [ "${{ steps.glob_json_path.outcome }}" != "failure" ]; then
             echo "the action accepted a glob json-path"
             exit 1
           fi
-          echo "glob json-path: refused before oxred ran"
+          if [ "$EXIT_CODE" != "2" ]; then
+            echo "want the glob json-path refusal to exit 2, got '$EXIT_CODE'"
+            exit 1
+          fi
+          echo "glob json-path: refused before oxred ran with exit 2"
+      - name: Run the action with json-path as the history
+        # The action publishes to json-path after the run, so oxred must
+        # refuse the run when that path is the history file. The refusal comes
+        # from oxred's own parse, not a second parser in the action.
+        id: history_collision
+        continue-on-error: true
+        uses: ./
+        with:
+          base: ${{ env.BASE }}
+          head: ${{ env.HEAD_RED }}
+          version: ${{ env.OXRED_VERSION }}
+          args: --history oxred-history-collision.json
+          json-path: oxred-history-collision.json
+          artifact-name: oxred-history-collision
+      - name: Assert the history collision refusal
+        env:
+          EXIT_CODE: ${{ steps.history_collision.outputs.exit-code }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.history_collision.outcome }}" != "failure" ]; then
+            echo "the action accepted json-path as the history file"
+            exit 1
+          fi
+          if [ "$EXIT_CODE" != "2" ]; then
+            echo "want the history collision to exit 2, got '$EXIT_CODE'"
+            exit 1
+          fi
+          if [ -e oxred-history-collision.json ] || [ -e oxred-history-collision.txt ]; then
+            echo "the action published a report without a fresh JSON report"
+            exit 1
+          fi
+          echo "history collision: refused with exit 2 before anything was published"
       - name: Write the NOT_RED fixture head
         run: |
           set -euo pipefail

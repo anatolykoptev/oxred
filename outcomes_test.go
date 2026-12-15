@@ -279,7 +279,7 @@ func TestEveryRunFlagHasAReplayClass(t *testing.T) {
 
 func TestRerunArgsRebuildsFromParsedFlags(t *testing.T) {
 	stored := []string{"--repo", "rel/checkout", "--pr", "5", "--holdout", "held", "--link=node_modules=deps", "--link", "bare",
-		"--python", ".venv/bin/python", "--agent", "devin", "--no-p2p", "--json", "old.json", "--history=old.jsonl", "--no-history", "--", "stray"}
+		"--python", ".venv/bin/python", "--agent", "devin", "--no-p2p", "--json", "old.json", "--history=old.jsonl", "--publish", "old.json", "--no-history", "--", "stray"}
 	got := rerunArgs(stored, "/orch/cwd", "/abs/checkout", "/h.jsonl", "base1", "head2")
 	want := []string{"--holdout=/orch/cwd/held", "--link=node_modules=/orch/cwd/deps", "--link=bare", "--python=.venv/bin/python",
 		"--agent=devin", "--no-p2p",

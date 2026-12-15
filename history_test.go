@@ -261,6 +261,51 @@ func TestJSONAndHistoryCollisionIsUsageError(t *testing.T) {
 	}
 }
 
+// The action publishes its final JSON and text paths with --publish; either
+// one naming the history must refuse the run. The check uses the CLI's own
+// parse, so -history, a flag-like value that swallows --history, and the
+// default history are all seen exactly as the run sees them.
+// Mutation: parse the history in a wrapper (or check only --json) and the
+// single-dash, flag-like-value and default-history cases publish over h.
+func TestPublishPathsCannotAliasHistory(t *testing.T) {
+	dir := t.TempDir()
+	h := filepath.Join(dir, "h.jsonl")
+	if err := appendHistory(h, rec("o/a", 1, "x", "RED", "2026-12-01T09:00:00Z")); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(h)
+	run := filepath.Join(dir, "run.json")
+	cases := []struct {
+		name string
+		args []string
+		env  string
+	}{
+		{"json publish path", []string{"--history", h, "--publish", h}, ""},
+		{"text publish path", []string{"--history", h, "--publish", filepath.Join(dir, "report.txt"), "--publish", h}, ""},
+		{"single-dash history", []string{"-history", h, "--publish", h}, ""},
+		{"default history", []string{"--publish", h}, h},
+		{"flag-like value", []string{"--agent", "--history", "--publish", h}, h},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if c.env != "" {
+				t.Setenv("OXRED_HISTORY", c.env)
+			}
+			var stderr bytes.Buffer
+			args := append([]string{"--base", "a", "--head", "b", "--json", run}, c.args...)
+			if code := realMain(args, io.Discard, &stderr); code != exitCodes["USAGE"] || !strings.Contains(stderr.String(), "same file") {
+				t.Errorf("exit %d, stderr %q; want USAGE and the same-file refusal", code, stderr.String())
+			}
+		})
+	}
+	if refuseAliasedPaths("", h, true, io.Discard, h) {
+		t.Error("--no-history still refused a publish path at the history")
+	}
+	if after, _ := os.ReadFile(h); !bytes.Equal(before, after) {
+		t.Error("history was modified")
+	}
+}
+
 // A --history symlink pointing at the not-yet-created --json file is the same
 // file even though neither exists yet: the check resolves the dangling
 // symlink to its target, not just the parent directory.
