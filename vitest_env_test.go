@@ -81,7 +81,7 @@ func TestVitestMissingDepsInconclusive(t *testing.T) {
 // A tsconfig that extends a package of web/node_modules: "Tsconfig not
 // found" at collection while the clone lacks web/node_modules.
 func TestVitestMissingTsconfigInconclusive(t *testing.T) {
-	nm := nodeModules(t)
+	nm := oldViteTsconfigNM(t, nodeModules(t))
 	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
 	f, wnm := wsFixture(t, "{\"extends\":\"fx-config/tsconfig.json\"}\n", test)
 	r := f.run("--link", "node_modules="+nm)
@@ -120,7 +120,7 @@ func TestVitestUndeclaredImportHeadFails(t *testing.T) {
 // Mutation: drop the caller-side check in vitestEnvReason and this fails by
 // assertion.
 func TestVitestRelativeTsconfigTypoHeadFails(t *testing.T) {
-	nm := nodeModules(t)
+	nm := oldViteTsconfigNM(t, nodeModules(t))
 	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
 	f, _ := wsFixture(t, "{\"extends\":\"./tsconfig.bsae.json\"}\n", test)
 	r := f.run("--link", "node_modules="+nm)
@@ -170,7 +170,7 @@ process.exit(1)
 // Mutation: check only the package dir (not the full target) in
 // vitestEnvReason and this fails by assertion (INCONCLUSIVE).
 func TestVitestTsconfigTargetTypoHeadFails(t *testing.T) {
-	nm := nodeModules(t)
+	nm := oldViteTsconfigNM(t, nodeModules(t))
 	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
 	f, _ := wsFixture(t, "{\"extends\":\"fx-config/tsconfg.json\"}\n", test)
 	r := f.run("--link", "node_modules="+nm)
@@ -186,7 +186,7 @@ func TestVitestTsconfigTargetTypoHeadFails(t *testing.T) {
 // assertion (no hint); make an alias an environment gap in vitestEnvReason
 // and it fails by assertion (INCONCLUSIVE).
 func TestVitestAliasTsconfigMissingNodeModulesHeadFailsWithHint(t *testing.T) {
-	nm := nodeModules(t)
+	nm := oldViteTsconfigNM(t, nodeModules(t))
 	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
 	f, _ := wsFixture(t, "{\"extends\":\"$app/tsconfig\"}\n", test)
 	r := f.run("--link", "node_modules="+nm)
@@ -201,7 +201,7 @@ func TestVitestAliasTsconfigMissingNodeModulesHeadFailsWithHint(t *testing.T) {
 // Mutation: hint on any alias (drop the clone-side node_modules check in
 // vitestAliasHint) and this fails by assertion.
 func TestVitestAliasTsconfigWithNodeModulesHeadFails(t *testing.T) {
-	nm := nodeModules(t)
+	nm := oldViteTsconfigNM(t, nodeModules(t))
 	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
 	f, wnm := wsFixture(t, "{\"extends\":\"$app/tsconfig\"}\n", test)
 	r := f.run("--link", "node_modules="+nm, "--link", "web/node_modules="+wnm)
@@ -216,7 +216,7 @@ func TestVitestAliasTsconfigWithNodeModulesHeadFails(t *testing.T) {
 // Mutation: accept directories in the target check (fileExists for
 // regularFile) and this fails by assertion (INCONCLUSIVE).
 func TestVitestTsconfigTargetDirectoryHeadFails(t *testing.T) {
-	nm := nodeModules(t)
+	nm := oldViteTsconfigNM(t, nodeModules(t))
 	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
 	f, wnm := wsFixture(t, "{\"extends\":\"fx-dir/tsconfig.json\"}\n", test)
 	if err := os.MkdirAll(filepath.Join(wnm, "fx-dir", "tsconfig.json"), 0o755); err != nil {
@@ -386,5 +386,107 @@ func TestVitestParseTypescriptLoadFailureErrors(t *testing.T) {
 	r := f.run("--link", "node_modules="+bad)
 	if r.Verdict != "ERROR" || !strings.Contains(r.Error, "failed to load") {
 		t.Fatalf("verdict %s error %q, want ERROR naming the load failure", r.Verdict, r.Error)
+	}
+}
+
+// oldViteTsconfigNM returns a node_modules like real whose vitest entry first
+// does what vite <= 8.4.3 did, then runs the real vitest: a tsconfig `extends`
+// that does not resolve fails the run with "[TSCONFIG_ERROR] Failed to load
+// tsconfig '<spec>': Tsconfig not found". vite >= 8.4.4 (rolldown 1.5) only
+// warns and runs the test with default compiler options, so the real vitest
+// can no longer force that failure; oxred still meets it from older vite, and
+// the tsconfig fixtures guard its handling. Every other entry (and every file
+// of the vitest package) is a symlink to the real one, so `import 'vitest'`
+// resolves to the real package.
+func oldViteTsconfigNM(t *testing.T, real string) string {
+	t.Helper()
+	nm := filepath.Join(t.TempDir(), "node_modules")
+	if err := os.MkdirAll(filepath.Join(nm, "vitest"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range mustReadDir(t, real) {
+		if e != "vitest" {
+			if err := os.Symlink(filepath.Join(real, e), filepath.Join(nm, e)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	rv := filepath.Join(real, "vitest")
+	for _, e := range mustReadDir(t, rv) {
+		if e != "vitest.mjs" {
+			if err := os.Symlink(filepath.Join(rv, e), filepath.Join(nm, "vitest", e)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	stub := `import fs from 'node:fs'
+import path from 'node:path'
+const out = process.argv.find((a) => a.startsWith('--outputFile=')).slice('--outputFile='.length)
+const file = path.resolve(process.cwd(), process.argv[process.argv.length - 1])
+const isFile = (p) => { try { return fs.statSync(p).isFile() } catch { return false } }
+const find = (dir, name) => { for (let d = dir; ; d = path.dirname(d)) { if (isFile(path.join(d, name))) return path.join(d, name); if (d === path.dirname(d)) return '' } }
+const tsconfig = find(path.dirname(file), 'tsconfig.json')
+let missing = ''
+if (tsconfig) {
+  let ext = ''
+  try { ext = JSON.parse(fs.readFileSync(tsconfig, 'utf8')).extends || '' } catch {}
+  if (typeof ext === 'string' && ext) {
+    const base = path.dirname(tsconfig)
+    let found = false
+    if (ext.startsWith('.') || path.isAbsolute(ext)) {
+      const p = path.resolve(base, ext)
+      found = isFile(p) || isFile(p + '.json')
+    } else if (!/^[$~#]|^@\//.test(ext)) {
+      for (let d = base; !found; d = path.dirname(d)) {
+        const p = path.join(d, 'node_modules', ext)
+        found = isFile(p) || isFile(p + '.json') || isFile(path.join(p, 'tsconfig.json'))
+        if (d === path.dirname(d)) break
+      }
+    }
+    if (!found) missing = ext
+  }
+}
+if (missing) {
+  const message = "Error: Transform failed with 1 error:\n\n[TSCONFIG_ERROR] Failed to load tsconfig '" + missing + "': Tsconfig not found\n\n  Plugin: vite:oxc\n  File: " + file
+  fs.writeFileSync(out, JSON.stringify({ testResults: [{ name: file, status: 'failed', message, assertionResults: [] }] }))
+  process.exit(1)
+}
+await import('./real.mjs')
+`
+	// the sandbox reads through symlinks inside the link, not absolute paths outside it
+	if err := os.Symlink(filepath.Join(rv, "vitest.mjs"), filepath.Join(nm, "vitest", "real.mjs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nm, "vitest", "vitest.mjs"), []byte(stub), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return nm
+}
+
+func mustReadDir(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+// On a vite that tolerates a broken tsconfig (>= 8.4.4) the revert run
+// reaches the test, so the verdict is the test's own: RED, with no
+// environment reason and no link hint (nothing failed that a link could fix).
+// Runs against the real vitest of the selftest pin.
+func TestVitestToleratedTsconfigIsRed(t *testing.T) {
+	nm := nodeModules(t)
+	test := strings.Replace(wsTest, "import { one } from 'fx-dep'\n", "const one = 1\n", 1)
+	f, _ := wsFixture(t, "{\"extends\":\"$app/tsconfig\"}\n", test)
+	r := f.run("--link", "node_modules="+nm)
+	expect(t, r, "RED", map[string]string{"abs of a negative": vRed})
+	if len(r.Tests) == 1 && strings.Contains(r.Tests[0].Reason, "--link") {
+		t.Errorf("reason %q hints at a link although nothing failed", r.Tests[0].Reason)
 	}
 }
