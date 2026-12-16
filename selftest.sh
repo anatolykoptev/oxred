@@ -14,6 +14,10 @@ VITEST_VERSION=5.1.2
 # with it. TestSelftestTypescriptVersionMatchesFallback keeps this equal to the
 # fallback version oxred pins in typescript_fallback.go.
 TYPESCRIPT_VERSION=6.0.3
+# vitest's own vite range floats: vite 8.4.4 (rolldown 1.5.0) stopped failing the run on a
+# broken tsconfig path, which the tsconfig fixtures in vitest_env_test.go need. Pin the
+# last vite (8.4.3, rolldown 1.4.0) that does, so the fixtures stay deterministic.
+VITE_VERSION=8.4.3
 
 mkdir -p "$cache"
 if [[ -z "${OXRED_PYTHON:-}" ]]; then
@@ -28,10 +32,11 @@ if [[ -z "${OXRED_NODE_MODULES:-}" ]]; then
   js="$cache/js"
   if [[ ! -f "$js/node_modules/vitest/package.json" ]] || ! grep -q "\"version\": \"$VITEST_VERSION\"" "$js/node_modules/vitest/package.json" ||
      ! grep -q "\"version\": \"$VITEST_VERSION\"" "$js/node_modules/@vitest/coverage-v8/package.json" 2>/dev/null ||
-     ! grep -q "\"version\": \"$TYPESCRIPT_VERSION\"" "$js/node_modules/typescript/package.json"; then
+     ! grep -q "\"version\": \"$TYPESCRIPT_VERSION\"" "$js/node_modules/typescript/package.json" ||
+     ! grep -q "\"version\": \"$VITE_VERSION\"" "$js/node_modules/vite/package.json"; then
     mkdir -p "$js"
     (cd "$js" && printf '{"private":true}\n' > package.json &&
-      npm install --silent --no-audit --no-fund "vitest@$VITEST_VERSION" "@vitest/coverage-v8@$VITEST_VERSION" "typescript@$TYPESCRIPT_VERSION")
+      npm install --silent --no-audit --no-fund "vitest@$VITEST_VERSION" "@vitest/coverage-v8@$VITEST_VERSION" "typescript@$TYPESCRIPT_VERSION" "vite@$VITE_VERSION")
   fi
   export OXRED_NODE_MODULES="$js/node_modules"
 fi
