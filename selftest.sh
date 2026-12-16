@@ -14,10 +14,10 @@ VITEST_VERSION=5.1.2
 # with it. TestSelftestTypescriptVersionMatchesFallback keeps this equal to the
 # fallback version oxred pins in typescript_fallback.go.
 TYPESCRIPT_VERSION=6.0.3
-# vitest's own vite range floats: vite 8.4.4 (rolldown 1.5.0) stopped failing the run on a
-# broken tsconfig path, which the tsconfig fixtures in vitest_env_test.go need. Pin the
-# last vite (8.4.3, rolldown 1.4.0) that does, so the fixtures stay deterministic.
-VITE_VERSION=8.4.3
+# vitest's own vite range floats, so pin it: the fixtures must not change under a fresh runner.
+# 8.4.4 (rolldown 1.5) only warns on a broken tsconfig `extends`; <= 8.4.3 failed the run
+# (the tsconfig fixtures in vitest_env_test.go emulate that older failure).
+VITE_VERSION=8.4.4
 
 mkdir -p "$cache"
 if [[ -z "${OXRED_PYTHON:-}" ]]; then
