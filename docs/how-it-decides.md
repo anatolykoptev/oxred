@@ -181,8 +181,18 @@ survivor; when the budget runs out (also in the middle of a recheck), the
 remaining survivors stay survivors and the tried note counts them (`N survivors not rechecked at the time
 budget`). The note counts `K killed, E killed by an existing test, S
 survived`. Each survivor left becomes one review-only `surviving_mutant`
-finding naming the operator, the original text and the replacement. An equivalent mutant survives by construction, so a
-survivor is a question for the reviewer, not a defect.
+finding naming the operator, the original text and the replacement.
+A survivor can be equivalent to the original. When OxRed recognizes a
+Go comparison at an equality boundary it adds `equivalence` and
+`equivalence_reason` to the finding. A value of `equivalent` indicates a
+static proof for an integer comparison whose branches return the same
+values, assign the same values or skip a redundant assignment at equality.
+A `candidate` can indicate a single-element join with a matching fallback.
+Review the helper behavior and verify that reassembling the one element
+yields the original input. Unrecognized cases carry no
+annotation. All these mutants still count as survivors. The annotations do
+not alter the verdict, `--fail-on surviving_mutant` or who gets credit for
+a kill.
 
 ## Coverage of the change
 
@@ -190,7 +200,44 @@ After the ladder, oxred reruns the diff-derived tests that passed at head, once 
 
 Per language, and only when the tool is installed: Go runs `go test -covermode=set -coverpkg=<the import paths of the packages of the changed production files> -coverprofile=<a file in the run dir>`; Vitest runs with the v8 provider (`@vitest/coverage-v8` must be in the linked `node_modules`; `--coverage.include` names every changed TS/JS production file, because Vitest 4/5 report only loaded files without it); pytest runs with `--cov=.` (pytest-cov must import with the chosen interpreter); Rust runs `cargo llvm-cov` (the `cargo-llvm-cov` subcommand must be on PATH). A language whose coverage tool is missing is "not measured": the JSON `coverage.reason` says so and the run never fails because of it.
 
+A Go test can run its own instrumented binary again as a subprocess. During
+the coverage pass only, a temporary Go build overlay supplies a default for
+`-test.gocoverdir` in children that inherit `GOCOVERDIR`. The parent Go
+test harness collects the counters for the same binary. OxRed reads its
+usual profile and filters it to the changed files. No source file in the
+checkout is edited. For repeated reports of one source block across test
+binaries, a hit in any binary counts. Different blocks on the same line
+must each run. An explicit child flag takes precedence. An existing
+`GOFLAGS` overlay is preserved and coverage is marked partial.
+
+A child must finish before the parent collects its profile. A different
+binary, a killed process, or a child that drops the environment or uses its
+own output directory may be absent. The profile cannot attribute a hit to
+one particular test.
+
 Line rules: a Go profile block `file:SL.SC,EL.EC` covers lines SL..EL, except that an end column of 1 means the block ends at the start of line EL, so the last covered line is EL-1; a line is executable when some block covers it and covered only when every block covering it ran (two blocks on one line, one never run, means the line is uncovered). Istanbul (Vitest) counts a statement on its first line only and a line is covered when every statement starting on it ran. coverage.py (pytest) reports executed and missing lines directly. A changed line that the coverage data does not list counts nowhere, and the reason names the file as "not in the coverage data".
+
+### Individual Go test executions
+
+Set `OXRED_TEST_COVERAGE=1` on the OxRed invocation to request attribution
+after aggregate coverage. Standalone runs omit the extra pass by default.
+The option respects `--no-coverage`. The combined run remains the source of
+coverage totals and uncovered-line findings.
+
+OxRed selects up to eight passing Go tests in sorted package and test
+order. Each selected package gets a control run with no tests. Each
+selected top-level test runs separately with its subtests, using the same
+coverage instrumentation and sandbox. Go test events must confirm the
+selection and a pass. OxRed keeps only changed executable lines seen in
+both the isolated and combined profiles and recorded as unexecuted in the
+control profile. A line also reached by package initialization or TestMain
+is therefore omitted even if the test itself visits it again.
+
+The pass uses a 45-second command budget. Process shutdown and checkout
+verification may add time. Skipped tests, failed measurements and tests
+beyond the budget leave no execution data. A test that dirties the clone
+still triggers the usual isolation error. A hit records execution and
+cannot establish which behavior an assertion checks.
 
 ## API-shape failures in dynamic languages
 

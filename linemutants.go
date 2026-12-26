@@ -575,11 +575,29 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 	r.lineMutantsNote(lineMutantsResult(tally, r.rc.opt.maxMutants, unreadable))
 	r.lineMutantDynamicNote()
 	open := map[string]bool{} // file:line of a mutant that still survives
+	checkedDirs := map[string]bool{}
 	for _, m := range tally.survivors {
 		open[fmt.Sprintf("%s:%d", m.File, m.Line)] = true
 		r.add("surviving_mutant", m.File, m.Line, "", fmt.Sprintf("%s: %s to %s", m.Op, m.From, m.To),
 			"no diff-derived test fails when this line is changed this way")
-		r.rep.Findings[len(r.rep.Findings)-1].Review = true
+		f := &r.rep.Findings[len(r.rep.Findings)-1]
+		f.Review = true
+		// Read the original blob. The working tree may still hold a variant.
+		if m.From != "<" && m.From != ">" && m.From != "<=" && m.From != ">=" {
+			continue
+		}
+		if src, ok := r.rc.bl.get(ctx, r.rc.head, m.File); ok {
+			f.Equivalence, f.EquivalenceReason = classifyEquivalence(src, m)
+			if f.Equivalence == equivalenceProven {
+				dir := filepath.Dir(m.File)
+				if _, seen := checkedDirs[dir]; !seen {
+					checkedDirs[dir] = t.predeclaredNamesIntact(ctx, dir)
+				}
+				if !checkedDirs[dir] {
+					f.Equivalence, f.EquivalenceReason = "", ""
+				}
+			}
+		}
 	}
 	r.duplicateNotes(tally.byExisting, open)
 	return nil

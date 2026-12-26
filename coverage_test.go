@@ -91,6 +91,22 @@ func TestParseGoCover(t *testing.T) {
 	if !reflect.DeepEqual(two, map[string]map[int]bool{"fx/a.go": {3: false}}) {
 		t.Errorf("two blocks = %v, want {fx/a.go: {3: false}}", two)
 	}
+	// Each binary covers one block on line 3. Line 4 has a different
+	// block on the same line that neither binary reached.
+	const merged = `mode: set
+fx/a.go:3.2,3.9 1 1
+fx/a.go:3.10,3.20 1 0
+fx/a.go:4.2,4.9 1 1
+fx/a.go:4.10,4.20 1 0
+fx/a.go:3.2,3.9 1 0
+fx/a.go:3.10,3.20 1 1
+fx/a.go:4.2,4.9 1 0
+fx/a.go:4.10,4.20 1 0
+`
+	union, err := parseGoCover(context.Background(), []byte(merged), coverFilter{keys: map[string]string{"fx/a.go": "fx/a.go"}, lines: map[string][]int{"fx/a.go": {3, 4}}})
+	if err != nil || !reflect.DeepEqual(union, map[string]map[int]bool{"fx/a.go": {3: true, 4: false}}) {
+		t.Errorf("multiple binaries = %v, %v, want line 3 alone covered", union, err)
+	}
 	// atomic mode accumulates counts; a count of 7 is covered
 	atomic, err := parseGoCover(context.Background(), []byte("mode: atomic\nfx/a.go:3.2,3.9 1 7\n"), coverFilter{keys: map[string]string{"fx/a.go": "fx/a.go"}, lines: map[string][]int{"fx/a.go": {3}}})
 	if err != nil {
@@ -834,6 +850,178 @@ func TestDiffCoverageAllCovered(t *testing.T) {
 	}
 }
 
+// reexecTest is a test file whose parent process runs only the positive
+// branch of covHead's Sign and whose child, the same test binary returning
+// normally through testing, runs only the negative one.
+func reexecTest(pkg, imp, sign string) string {
+	return "package " + pkg + "\n\nimport (\n\t\"os\"\n\t\"os/exec\"\n\t\"testing\"\n" + imp + ")\n\n" +
+		"func TestSignSplit(t *testing.T) {\n" +
+		"\tif os.Getenv(\"SIGN_CHILD\") == \"1\" {\n" +
+		"\t\tif " + sign + "(-5) != -1 {\n\t\t\tt.Fatal(\"neg\")\n\t\t}\n\t\treturn\n\t}\n" +
+		"\tif " + sign + "(5) != 1 {\n\t\tt.Fatal(\"pos\")\n\t}\n" +
+		"\texe, err := os.Executable()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n" +
+		"\tcmd := exec.Command(exe, \"-test.run=^TestSignSplit$\")\n" +
+		"\tcmd.Env = append(os.Environ(), \"SIGN_CHILD=1\")\n" +
+		"\tif out, err := cmd.CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"%v: %s\", err, out)\n\t}\n}\n"
+}
+
+// A re-executed test binary counts: line 5 runs only in the child, 7 and 8
+// only in the parent, and 10 in neither, so 10 alone stays uncovered. The
+// workspace case has two modules, one with two packages, and internal and
+// external test packages.
+func TestDiffCoverageGoReexecChild(t *testing.T) {
+	const base = "package fx\n\nfunc Sign(x int) int { return 0 }\n"
+	for _, tc := range []struct {
+		name       string
+		base, head map[string]string
+		files      []string
+	}{
+		{"package", covBase, map[string]string{
+			"m.go":      covHead,
+			"m_test.go": reexecTest("fx", "", "Sign"),
+		}, []string{"m.go"}},
+		{"workspace", map[string]string{
+			"go.work":    "go 1.22\n\nuse (\n\t./a\n\t./b\n)\n",
+			"a/go.mod":   "module fxa\n\ngo 1.22\n",
+			"b/go.mod":   "module fxb\n\ngo 1.22\n",
+			"a/m.go":     base,
+			"a/sub/m.go": base,
+			"b/m.go":     base,
+		}, map[string]string{
+			"a/m.go":          covHead,
+			"a/sub/m.go":      covHead,
+			"b/m.go":          covHead,
+			"a/m_test.go":     reexecTest("fx", "", "Sign"),
+			"a/sub/m_test.go": reexecTest("fx_test", "\n\tfx \"fxa/sub\"\n", "fx.Sign"),
+			"b/m_test.go":     reexecTest("fx_test", "\n\tfx \"fxb\"\n", "fx.Sign"),
+		}, []string{"a/m.go", "a/sub/m.go", "b/m.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newFixture(t, tc.base, tc.head).run("--no-line-mutants")
+			if r.Coverage == nil {
+				t.Fatal("no coverage report")
+			}
+			n := len(tc.files)
+			if !r.Coverage.Supported || r.Coverage.Reason != "" || r.Coverage.Covered != 4*n || r.Coverage.Total != 5*n {
+				t.Errorf("coverage %+v, want supported, %d of %d", *r.Coverage, 4*n, 5*n)
+			}
+			got, want := map[string][]int{}, map[string][]int{}
+			for _, u := range r.Uncovered {
+				got[u.File] = u.Lines
+			}
+			for _, f := range tc.files {
+				want[f] = []int{10}
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("uncovered %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// perTestFixture changes lines 4 (Neg), 8 (Dbl) and 12 (Seed, which package
+// initialisation also runs). Two packages have a TestNeg, and TestLate does
+// late when it is the only test selected, which no combined run does.
+func perTestFixture(t *testing.T, late string) *fixture {
+	t.Helper()
+	const src = "package fx\n\nfunc Neg(x int) int {\n\treturn %s\n}\n\nfunc Dbl(x int) int {\n\treturn %s\n}\n\nfunc Seed() int {\n\treturn %s\n}\n\nvar seed = Seed()\n"
+	test := func(name, call, want string) string {
+		return "\nfunc " + name + "(t *testing.T) {\n\tif " + call + " != " + want + " {\n\t\tt.Fatal(\"wrong\")\n\t}\n}\n"
+	}
+	return newFixture(t, map[string]string{
+		"go.mod": goMod,
+		"m.go":   fmt.Sprintf(src, "0", "0", "0"),
+	}, map[string]string{
+		"m.go": fmt.Sprintf(src, "-x", "2 * x", "7"),
+		"m_test.go": "package fx\n\nimport \"testing\"\n" +
+			test("TestNeg", "Neg(1)", "-1") + test("TestDbl", "Dbl(2)", "4") + test("TestSeed", "Seed()", "7"),
+		"late_test.go": "package fx\n\nimport (\n\t\"flag\"\n\t\"os\"\n\t\"testing\"\n)\n\nvar _ = os.Args\n\n" +
+			"func TestLate(t *testing.T) {\n\tif Neg(2) != -2 {\n\t\tt.Fatal(\"wrong\")\n\t}\n" +
+			"\tif flag.Lookup(\"test.run\").Value.String() == \"^TestLate$\" {\n\t\t" + late + "\n\t}\n}\n",
+		"sub/m_test.go": "package sub\n\nimport (\n\t\"testing\"\n\n\t\"fx\"\n)\n" + test("TestNeg", "fx.Dbl(3)", "6"),
+	})
+}
+
+// executedByTest is the per-test evidence of the measured tests of r.
+func executedByTest(r *report) map[string][]uncoveredFile {
+	got := map[string][]uncoveredFile{}
+	for _, tr := range r.Tests {
+		if tr.Executed != nil {
+			got[key(tr.Unit, tr.Name)] = tr.Executed
+		}
+	}
+	return got
+}
+
+// Each test gets only the lines its own run executes: not those of another
+// test, of a test of the same name in another package, or of package
+// initialisation. TestSeed is measured with no hit; TestLate, which skips
+// when it runs alone, is not measured although it passed in the combined
+// run. Mutations: drop the noTest check from executedLines and TestSeed
+// fails; drop the oPass check from coverPerTest and TestLate fails.
+func TestPerTestCoverageGo(t *testing.T) {
+	f := perTestFixture(t, "t.Skip(\"alone\")")
+	t.Setenv(testCoverageEnv, "")
+	off := f.run("--no-line-mutants")
+	if off.Coverage == nil || !off.Coverage.Supported {
+		t.Fatalf("coverage %+v, want supported", off.Coverage)
+	}
+	if got := executedByTest(off); off.Coverage.PerTest != nil || len(got) != 0 {
+		t.Errorf("per-test evidence without the opt-in: %+v, %v", off.Coverage.PerTest, got)
+	}
+
+	t.Setenv(testCoverageEnv, "1")
+	on := f.run("--no-line-mutants")
+	if on.Coverage == nil || on.Coverage.PerTest == nil {
+		t.Fatalf("coverage %+v, want per_test", on.Coverage)
+	}
+	if want := (perTestReport{Eligible: 5, Measured: 4}); *on.Coverage.PerTest != want {
+		t.Errorf("per_test %+v, want %+v", *on.Coverage.PerTest, want)
+	}
+	want := map[string][]uncoveredFile{
+		".::TestNeg":   {{File: "m.go", Lines: []int{4}}},
+		".::TestDbl":   {{File: "m.go", Lines: []int{8}}},
+		".::TestSeed":  {},
+		"sub::TestNeg": {{File: "m.go", Lines: []int{8}}},
+	}
+	if got := executedByTest(on); !reflect.DeepEqual(got, want) {
+		t.Errorf("executed %v, want %v", got, want)
+	}
+	on.Coverage.PerTest = nil
+	if on.Verdict != off.Verdict || *on.Coverage != *off.Coverage || !reflect.DeepEqual(on.Uncovered, off.Uncovered) {
+		t.Errorf("the opt-in changed the run: %s %+v, was %s %+v", on.Verdict, *on.Coverage, off.Verdict, *off.Coverage)
+	}
+
+	none := f.run("--no-line-mutants", "--no-coverage")
+	if got := executedByTest(none); none.Coverage == nil || none.Coverage.Supported || none.Coverage.PerTest != nil || len(got) != 0 {
+		t.Errorf("per-test evidence under --no-coverage: %+v, %v", none.Coverage, got)
+	}
+}
+
+// The lines a re-executed child runs belong to the test that started it.
+func TestPerTestCoverageGoReexecChild(t *testing.T) {
+	t.Setenv(testCoverageEnv, "1")
+	r := newFixture(t, covBase, map[string]string{
+		"m.go":      covHead,
+		"m_test.go": reexecTest("fx", "", "Sign"),
+	}).run("--no-line-mutants")
+	want := map[string][]uncoveredFile{".::TestSignSplit": {{File: "m.go", Lines: []int{4, 5, 7, 8}}}}
+	if got := executedByTest(r); !reflect.DeepEqual(got, want) {
+		t.Errorf("executed %v, want %v", got, want)
+	}
+}
+
+// A test that writes into the clone only when it runs alone is an ERROR, as
+// in every other run. Mutation: drop the restore call from coverPerTest and
+// this fails by assertion.
+func TestPerTestCoverageGoDirtyClone(t *testing.T) {
+	t.Setenv(testCoverageEnv, "1")
+	r := perTestFixture(t, "_ = os.WriteFile(\"stray.txt\", nil, 0o644)").run("--no-line-mutants")
+	if r.Verdict != "ERROR" || !strings.Contains(r.Error, "tree not clean") {
+		t.Errorf("verdict %s (%s), want ERROR for the dirty clone", r.Verdict, r.Error)
+	}
+}
+
 // --no-coverage runs nothing: supported false, the reason names the flag.
 func TestDiffCoverageOff(t *testing.T) {
 	f := newFixture(t, covBase, map[string]string{
@@ -976,5 +1164,43 @@ func TestDiffCoverageToolFailure(t *testing.T) {
 	}
 	if got := uncoveredFindings(r); len(got) != 0 {
 		t.Errorf("%d uncovered_change findings, want none: %+v", len(got), got)
+	}
+}
+
+func TestPerTestSelection(t *testing.T) {
+	const a = `{"Action":"pass","Package":"fx","Test":"TestA"}` + "\n"
+	const b = `{"Action":"pass","Package":"fx","Test":"TestB"}` + "\n"
+	const done = `{"Action":"pass","Package":"fx"}` + "\n"
+	for _, tc := range []struct {
+		name, events string
+		want         bool
+	}{{"", done, true}, {"", a + done, false}, {"TestA", a + done, true},
+		{"TestA", b + done, false}, {"TestA", a + b + done, false}, {"TestA", done, false}} {
+		if got := isolatedGoResult(procResult{Stdout: []byte(tc.events)}, "fx", ".", tc.name, ""); got != tc.want {
+			t.Errorf("selection %q events %q: got %v", tc.name, tc.events, got)
+		}
+	}
+	profile := map[string]map[int]bool{"x.go": {1: true, 2: true, 3: true}}
+	control := map[string]map[int]bool{"x.go": {2: false, 3: true}}
+	if got := executedLines(profile, control, profile); !reflect.DeepEqual(got, []uncoveredFile{{File: "x.go", Lines: []int{2}}}) {
+		t.Errorf("only line 2 has a confirmed zero in the baseline, got %v", got)
+	}
+}
+
+func TestPerTestCoverageLimit(t *testing.T) {
+	var tests strings.Builder
+	tests.WriteString("package fx\nimport \"testing\"\n")
+	for i := 8; i >= 0; i-- {
+		fmt.Fprintf(&tests, "func TestCase%d(t *testing.T) { if F()!=1 { t.Fatal() } }\n", i)
+	}
+	t.Setenv(testCoverageEnv, "1")
+	r := newFixture(t, map[string]string{"go.mod": goMod, "m.go": "package fx\nfunc F() int { return 0 }\n"},
+		map[string]string{"m.go": "package fx\nfunc F() int { return 1 }\n", "m_test.go": tests.String()}).run("--no-line-mutants")
+	if r.Coverage == nil || r.Coverage.PerTest == nil || *r.Coverage.PerTest != (perTestReport{Eligible: 9, Measured: 8}) {
+		t.Fatalf("expected 8 of 9 measurements, got %+v, %s", r.Coverage, r.Error)
+	}
+	hits := executedByTest(r)
+	if len(hits) != 8 || hits[".::TestCase8"] != nil || len(hits[".::TestCase0"]) != 1 {
+		t.Fatalf("unexpected selection: %+v", hits)
 	}
 }

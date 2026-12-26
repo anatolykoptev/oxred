@@ -160,7 +160,8 @@ func readAndParseReport(ctx context.Context, path, root string, parse func(conte
 // coverResult is one adapter's coverage measurement: repo-relative file ->
 // executable changed line -> executed by the run. A non-empty Reason with
 // nil Lines means "not measured, and why" (a missing coverage tool is a
-// reason, never a failed run). Cmd is the command that produced the data,
+// reason, never a failed run). With non-nil Lines it flags a partial result.
+// Cmd is the command that produced the data,
 // recorded by the runner like every other command (see runResult.Cmd).
 type coverResult struct {
 	Lines  map[string]map[int]bool
@@ -270,6 +271,8 @@ diffLoop:
 	cov := map[string]map[int]bool{}
 	measured := map[string]bool{} // adapter name -> measured
 	ran := false
+	var goKeys []string // the Go tests of the combined run
+	var goProd map[string][]int
 	if !interrupted {
 		for _, a := range allAdapters {
 			lf := files[coverLang[a.name()]]
@@ -296,7 +299,11 @@ diffLoop:
 				reasons = append(reasons, a.name()+": no diff-derived test passed at head")
 				continue
 			}
-			res, err := a.cover(ctx, r.rc, uniq(us), uniq(ks), prod)
+			ks = uniq(ks)
+			if a.name() == "go" {
+				goKeys, goProd = ks, prod
+			}
+			res, err := a.cover(ctx, r.rc, uniq(us), ks, prod)
 			if res.Cmd != "" {
 				ran = true
 				r.cmd("[coverage] " + res.Cmd)
@@ -309,8 +316,10 @@ diffLoop:
 				}
 				return err
 			}
-			if res.Lines == nil {
+			if res.Reason != "" {
 				reasons = append(reasons, a.name()+": "+res.Reason)
+			}
+			if res.Lines == nil {
 				continue
 			}
 			measured[a.name()] = true
@@ -328,6 +337,25 @@ diffLoop:
 		// a test that wrote into the clone during a coverage run is still an ERROR
 		if err := t.restore(ctx); err != nil {
 			return err
+		}
+	}
+	var perTest *perTestReport
+	if len(goKeys) > 0 && os.Getenv(testCoverageEnv) == "1" {
+		perTest = &perTestReport{Eligible: len(goKeys)}
+		if !interrupted && measured["go"] {
+			executed, cmds, err := goAdapter{}.coverPerTest(ctx, r.rc, goKeys, goProd, cov, t.restore)
+			for _, c := range cmds {
+				r.cmd("[per-test coverage] " + c)
+			}
+			if err != nil && ctx.Err() == nil {
+				return err
+			}
+			perTest.Measured = len(executed)
+			for _, tg := range passing {
+				if tg.ad.name() == "go" {
+					tg.tr.Executed = executed[tg.key]
+				}
+			}
 		}
 	}
 	missing := 0
@@ -361,7 +389,7 @@ diffLoop:
 			r.rep.Findings[len(r.rep.Findings)-1].Review = true
 		}
 	}
-	r.rep.Coverage = &coverageReport{Supported: len(measured) > 0, Covered: covered, Total: total, Reason: strings.Join(reasons, "; ")}
+	r.rep.Coverage = &coverageReport{Supported: len(measured) > 0, Covered: covered, Total: total, Reason: strings.Join(reasons, "; "), PerTest: perTest}
 	r.rep.Uncovered = un
 	return nil
 }
@@ -492,8 +520,15 @@ const maxProfileLineBytes = 4096 + 64
 // [SL,last] are visited by binary search. An end column of 1 means the
 // block ends at the start of line EL, so the last covered line is EL-1. A
 // line is executable when some block covers it, and covered only when every
-// block covering it has COUNT > 0.
+// distinct block covering it has COUNT > 0 in at least one test binary.
 func parseGoCover(ctx context.Context, data []byte, filter coverFilter) (map[string]map[int]bool, error) {
+	// With -coverpkg, each test binary may report the very same block,
+	// including zero counts for packages exercised by another binary.
+	type block struct {
+		file                     string
+		sl, startCol, el, endCol int
+	}
+	hits := map[block]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 1024), maxProfileLineBytes)
 	out := map[string]map[int]bool{}
@@ -544,7 +579,7 @@ func parseGoCover(ctx context.Context, data []byte, filter coverFilter) (map[str
 			}
 			return l, c, nil
 		}
-		sl, _, err := parsePos(pos[0])
+		sl, startCol, err := parsePos(pos[0])
 		if err != nil {
 			return nil, err
 		}
@@ -563,11 +598,14 @@ func parseGoCover(ctx context.Context, data []byte, filter coverFilter) (map[str
 			continue
 		}
 		lo := sort.SearchInts(lines, sl)
-		hi := sort.Search(len(lines), func(i int) bool { return lines[i] > last })
-		for _, l := range lines[lo:hi] {
-			c := count > 0
-			prev, seen := out[rel][l]
-			out[rel][l] = (!seen || prev) && c
+		if lo == len(lines) || lines[lo] > last {
+			continue
+		}
+		key := block{rel, sl, startCol, el, ec}
+		hits[key] = hits[key] || count > 0
+		// Keep the auxiliary map bounded even with forged column numbers.
+		if len(hits) > 1<<18 {
+			return nil, fmt.Errorf("too many distinct Go coverage blocks on changed lines")
 		}
 	}
 	if err := sc.Err(); err != nil {
@@ -575,6 +613,19 @@ func parseGoCover(ctx context.Context, data []byte, filter coverFilter) (map[str
 			return nil, ctx.Err()
 		}
 		return nil, errMalformedReport
+	}
+	for b, hit := range hits {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		lines := filter.lines[b.file]
+		for _, l := range lines[sort.SearchInts(lines, b.sl):] {
+			if l > b.el || (l == b.el && b.endCol == 1) {
+				break
+			}
+			prev, seen := out[b.file][l]
+			out[b.file][l] = (!seen || prev) && hit
+		}
 	}
 	return out, nil
 }

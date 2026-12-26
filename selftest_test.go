@@ -974,3 +974,43 @@ func TestClassify(t *testing.T) {
 		}
 	}
 }
+
+// Equality changes the branch but both paths return zero. The evidence must
+// reach the JSON report without changing the explicit survivor gate.
+func TestGoEquivalenceReport(t *testing.T) {
+	for _, tc := range []struct {
+		name, sibling, want string
+	}{
+		{"integer", "", "equivalent"},
+		// At negative zero the original returns +0 and the mutant returns -0.
+		{"redefined in sibling", "package fx\n\ntype int = float64\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := map[string]string{
+				"go.mod": goMod,
+				"m.go":   "package fx\n\nfunc Clamp(x int) int { return x }\n",
+			}
+			if tc.sibling != "" {
+				base["number.go"] = tc.sibling
+			}
+			f := newFixture(t, base, map[string]string{
+				"m.go":      "package fx\n\nfunc Clamp(x int) int {\n\tif x > 0 { return x }\n\treturn 0\n}\n",
+				"m_test.go": "package fx\n\nimport \"testing\"\n\nfunc TestNegative(t *testing.T) { if Clamp(-2) != 0 { t.Fatal(\"negative\") } }\n",
+			})
+			r := f.run("--no-coverage", "--fail-on", "surviving_mutant")
+			expect(t, r, "FLAGGED", map[string]string{"TestNegative": vRed}, "surviving_mutant")
+			if r.ExitCode != 18 || r.LineMutants == nil || r.LineMutants.Survived == 0 {
+				t.Fatalf("exit %d, mutants %+v", r.ExitCode, r.LineMutants)
+			}
+			for _, fi := range r.Findings {
+				if fi.Detector == "surviving_mutant" && strings.Contains(fi.Text, "gt-to-ge") {
+					if fi.Equivalence != tc.want || (fi.EquivalenceReason == "") != (tc.want == "") || !fi.Review || !fi.Gates {
+						t.Errorf("unexpected equivalence evidence or gate: %+v", fi)
+					}
+					return
+				}
+			}
+			t.Fatalf("missing boundary survivor: %+v", r.Findings)
+		})
+	}
+}
