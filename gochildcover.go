@@ -65,9 +65,10 @@ func goChildCoverOverlay(ctx context.Context, rc *runCtx, units []string, wanted
 			return "", "", false
 		}
 	}
+	scan := runner{rc: rc}
 	pkgs := map[string]string{} // unit -> package clause of the virtual file
 	for _, u := range units {
-		if name := goTestPackage(ctx, rc, u, wanted[u]); name != "" {
+		if name := scan.goTestPackage(ctx, u, wanted[u]); name != "" {
 			pkgs[u] = name
 		}
 	}
@@ -113,12 +114,20 @@ func goChildCoverOverlay(ctx context.Context, rc *runCtx, units []string, wanted
 // that declares one of names: the package under test or its external _test
 // package. Those tests passed, so that package is in the test binary under
 // the current build constraints.
-func goTestPackage(ctx context.Context, rc *runCtx, unit string, names []string) string {
+func (r *runner) goTestPackage(ctx context.Context, unit string, names []string) string {
+	rc := r.rc
+	ctxt := r.fileContext(ctx, unit, rc.head)
+	if ctxt == nil {
+		return ""
+	}
 	want := map[string]bool{}
 	for _, n := range names {
 		want[n] = true
 	}
 	for _, p := range (goAdapter{}).scope(ctx, rc, unit) {
+		if ok, err := ctxt.MatchFile(filepath.Dir(p), filepath.Base(p)); err != nil || !ok {
+			continue
+		}
 		src, ok := rc.bl.get(ctx, rc.head, p)
 		if !ok {
 			continue

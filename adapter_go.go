@@ -394,9 +394,9 @@ func (p goCoverPlan) run(ctx context.Context, rc *runCtx, root string, us []stri
 
 // read parses the profile of a run. Its keys are matched only against the
 // exact trusted import-path/file.go keys of the plan.
-func (p goCoverPlan) read(ctx context.Context, rc *runCtx, prof string) (map[string]map[int]bool, error) {
+func (p goCoverPlan) read(ctx context.Context, rc *runCtx, prof string, startup bool) (map[string]map[int]bool, error) {
 	return readAndParseReport(ctx, prof, rc.iso.tmp, func(pctx context.Context, data []byte) (map[string]map[int]bool, error) {
-		return parseGoCover(pctx, data, p.filter)
+		return parseGoBlocks(pctx, data, p.filter, startup)
 	})
 }
 
@@ -452,7 +452,7 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 		if pr.Exit != 0 {
 			return coverResult{Reason: fmt.Sprintf("go test failed under coverage (exit %d)", pr.Exit), Cmd: strings.Join(cmds, " ; ")}, nil
 		}
-		m, perr := plan.read(ctx, rc, prof)
+		m, perr := plan.read(ctx, rc, prof, false)
 		if perr != nil {
 			if ctx.Err() != nil {
 				return coverResult{Cmd: strings.Join(cmds, " ; ")}, ctx.Err()

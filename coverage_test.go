@@ -1002,6 +1002,7 @@ func TestPerTestCoverageGo(t *testing.T) {
 func TestPerTestCoverageGoReexecChild(t *testing.T) {
 	t.Setenv(testCoverageEnv, "1")
 	r := newFixture(t, covBase, map[string]string{
+		"a_test.go": "//go:build oxred_excluded_fixture\n\npackage ignored\nfunc TestSignSplit() {}\n",
 		"m.go":      covHead,
 		"m_test.go": reexecTest("fx", "", "Sign"),
 	}).run("--no-line-mutants")
@@ -1202,5 +1203,39 @@ func TestPerTestCoverageLimit(t *testing.T) {
 	hits := executedByTest(r)
 	if len(hits) != 8 || hits[".::TestCase8"] != nil || len(hits[".::TestCase0"]) != 1 {
 		t.Fatalf("unexpected selection: %+v", hits)
+	}
+}
+
+func TestPerTestMixedStartupBlocks(t *testing.T) {
+	t.Setenv(testCoverageEnv, "1")
+	r := newFixture(t, map[string]string{"go.mod": goMod, "m.go": "package fx\nfunc F(x bool) int { return 0 }\n"}, map[string]string{
+		"m.go": "package fx\nfunc F(x bool) int { if x { return 1 }; return 0 }\n",
+		"m_test.go": `package fx
+import "testing"
+func init() { F(false) }
+func TestBranch(t *testing.T) { if F(true) != 1 {t.Fatal()} }
+`,
+	}).run("--no-line-mutants")
+	if r.Coverage == nil || r.Coverage.Covered != 1 {
+		t.Fatalf("expected one fully covered line, got %+v", r.Coverage)
+	}
+	if lines, ok := executedByTest(r)[".::TestBranch"]; !ok || len(lines) != 0 {
+		t.Fatalf("startup already reached the line, got %v", executedByTest(r))
+	}
+}
+
+func TestPerTestSelectionOverridden(t *testing.T) {
+	t.Setenv(testCoverageEnv, "1")
+	r := newFixture(t, map[string]string{"go.mod": goMod, "m.go": "package fx\nfunc F() int { return 0 }\n"}, map[string]string{
+		"m.go": "package fx\nfunc F() int { return 1 }\n",
+		"m_test.go": `package fx
+import ("testing"; "flag"; "os")
+func TestMain(m *testing.M) { flag.Parse(); flag.Set("test.run", "."); os.Exit(m.Run()) }
+func TestA(t *testing.T) { if F()!=1 {t.Fatal()} }
+func TestB(t *testing.T) { if F()!=1 {t.Fatal()} }
+`,
+	}).run("--no-line-mutants")
+	if r.Coverage == nil || r.Coverage.PerTest == nil || r.Coverage.PerTest.Eligible != 2 || r.Coverage.PerTest.Measured != 0 || len(executedByTest(r)) != 0 {
+		t.Fatalf("unexpected evidence for forced tests: %+v, %v", r.Coverage, executedByTest(r))
 	}
 }

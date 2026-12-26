@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -250,11 +251,10 @@ func boundaryClasses(t *testing.T, src string) []string {
 	}
 	var out []string
 	for _, m := range ms {
-		status, reason := classifyEquivalence([]byte(src), m)
-		switch m.Op {
-		case "comparison/gt-to-ge", "comparison/ge-to-gt", "comparison/lt-to-le", "comparison/le-to-lt":
+		status, reason := classifyEquivalence([]byte(src), m, types.SizesFor("gc", "amd64"))
+		if boundaryMutant(m) {
 			out = append(out, status+"/"+reason)
-		default:
+		} else {
 			if status != "" || reason != "" {
 				t.Errorf("%s classified %q %q, want unknown", m.Op, status, reason)
 			}
@@ -319,7 +319,7 @@ func TestClassifyEquivalenceProof(t *testing.T) {
 func TestClassifyEquivalenceMatchesTheSite(t *testing.T) {
 	src := []byte("package fx\n\nfunc F(a, b int) int {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n")
 	good := lineMutant{Line: 4, Column: 7, Op: "comparison/gt-to-ge", From: ">", To: ">="}
-	if status, _ := classifyEquivalence(src, good); status != "equivalent" {
+	if status, _ := classifyEquivalence(src, good, types.SizesFor("gc", "amd64")); status != "equivalent" {
 		t.Fatalf("matching mutant: status %q, want equivalent", status)
 	}
 	for name, edit := range map[string]func(*lineMutant){
@@ -331,7 +331,7 @@ func TestClassifyEquivalenceMatchesTheSite(t *testing.T) {
 	} {
 		m := good
 		edit(&m)
-		if status, reason := classifyEquivalence(src, m); status != "" || reason != "" {
+		if status, reason := classifyEquivalence(src, m, types.SizesFor("gc", "amd64")); status != "" || reason != "" {
 			t.Errorf("wrong %s: got %q %q, want unknown", name, status, reason)
 		}
 	}
@@ -1512,5 +1512,16 @@ func TestBaseTestFuncsLeavesTestsUncreditedWhenGoListFails(t *testing.T) {
 	r.rc.iso.bins["go"] = filepath.Join(f.dir, "missing-go")
 	if got := r.baseTestFuncs(context.Background(), "pkg"); len(got) != 0 {
 		t.Errorf("baseTestFuncs = %v after go list failed, want no eligible tests", got)
+	}
+}
+
+func TestClassifyEquivalenceWordSize(t *testing.T) {
+	src := []byte("package fx\nconst width = 32 << (^uint(0) >> 63)\nfunc F(x uint) uint {\n if x > width { return 64 }\n return x\n}\n")
+	m := lineMutant{Line: 4, Column: 7, Op: "comparison/gt-to-ge", From: ">", To: ">="}
+	for _, arch := range []string{"386", "amd64", "unknown"} {
+		got, _ := classifyEquivalence(src, m, types.SizesFor("gc", arch))
+		if (got == equivalenceProven) != (arch == "amd64") {
+			t.Errorf("arch %s: got %q", arch, got)
+		}
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"os"
 	"path/filepath"
@@ -583,11 +584,15 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 		f := &r.rep.Findings[len(r.rep.Findings)-1]
 		f.Review = true
 		// Read the original blob. The working tree may still hold a variant.
-		if m.From != "<" && m.From != ">" && m.From != "<=" && m.From != ">=" {
+		if !boundaryMutant(m) {
 			continue
 		}
 		if src, ok := r.rc.bl.get(ctx, r.rc.head, m.File); ok {
-			f.Equivalence, f.EquivalenceReason = classifyEquivalence(src, m)
+			bc := r.buildContext(ctx, filepath.Dir(m.File))
+			if bc == nil {
+				continue
+			}
+			f.Equivalence, f.EquivalenceReason = classifyEquivalence(src, m, types.SizesFor(bc.Compiler, bc.GOARCH))
 			if f.Equivalence == equivalenceProven {
 				dir := filepath.Dir(m.File)
 				if _, seen := checkedDirs[dir]; !seen {
@@ -946,6 +951,22 @@ func (r *runner) existingPassing(ctx context.Context, head runResult) map[string
 	return out
 }
 
+func (r *runner) fileContext(ctx context.Context, unit, ref string) *build.Context {
+	c := r.buildContext(ctx, unit)
+	if c == nil {
+		return nil
+	}
+	ctxt := *c // copy: the cached context is shared, OpenFile is per call
+	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
+		b, ok := r.rc.bl.get(ctx, ref, path)
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(b)), nil
+	}
+	return &ctxt
+}
+
 // baseTestFuncs: the top-level function names of the merge-base _test.go
 // files of a Go package dir that build under this run's build context
 // (GOOS/GOARCH/cgo and build tags, as `go list` reports them for the
@@ -954,17 +975,9 @@ func (r *runner) existingPassing(ctx context.Context, head runResult) map[string
 // leaves the unit's tests ineligible for existing-test credit.
 func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool {
 	out := map[string]bool{}
-	c := r.buildContext(ctx, unit)
-	if c == nil {
+	ctxt := r.fileContext(ctx, unit, r.rc.mb)
+	if ctxt == nil {
 		return out
-	}
-	ctxt := *c // copy: the cached context is shared, OpenFile is per call
-	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
-		b, ok := r.rc.bl.get(ctx, r.rc.mb, path)
-		if !ok {
-			return nil, os.ErrNotExist
-		}
-		return io.NopCloser(bytes.NewReader(b)), nil
 	}
 	for _, f := range r.rc.bl.list(ctx, r.rc.mb, unit) {
 		if !strings.HasSuffix(f, "_test.go") || filepath.Dir(f) != unit {

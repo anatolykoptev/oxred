@@ -522,6 +522,12 @@ const maxProfileLineBytes = 4096 + 64
 // line is executable when some block covers it, and covered only when every
 // distinct block covering it has COUNT > 0 in at least one test binary.
 func parseGoCover(ctx context.Context, data []byte, filter coverFilter) (map[string]map[int]bool, error) {
+	return parseGoBlocks(ctx, data, filter, false)
+}
+
+// A startup control excludes a line if any block ran. A coverage claim
+// requires every block, even when a line spans multiple branches.
+func parseGoBlocks(ctx context.Context, data []byte, filter coverFilter, anyBlock bool) (map[string]map[int]bool, error) {
 	// With -coverpkg, each test binary may report the very same block,
 	// including zero counts for packages exercised by another binary.
 	type block struct {
@@ -624,7 +630,11 @@ func parseGoCover(ctx context.Context, data []byte, filter coverFilter) (map[str
 				break
 			}
 			prev, seen := out[b.file][l]
-			out[b.file][l] = (!seen || prev) && hit
+			if anyBlock {
+				out[b.file][l] = prev || hit
+			} else {
+				out[b.file][l] = (!seen || prev) && hit
+			}
 		}
 	}
 	return out, nil

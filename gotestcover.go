@@ -84,7 +84,7 @@ func (goAdapter) coverPerTest(ctx context.Context, rc *runCtx, keys []string, pr
 		if !isolatedGoResult(pr, ip, u, name, rc.iso.run) {
 			return nil, false, nil
 		}
-		lines, readErr := plan.read(ctx, rc, prof)
+		lines, readErr := plan.read(ctx, rc, prof, name == "")
 		return lines, readErr == nil && len(lines) > 0, nil
 	}
 	pkg := func(root, u string) error {

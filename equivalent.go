@@ -34,7 +34,10 @@ const (
 // classifyEquivalence judges mutant m of the head source src. The status is
 // "equivalent" for a static proof, "candidate" for a shape a reviewer should
 // look at (never a proof) and "" for everything else.
-func classifyEquivalence(src []byte, m lineMutant) (status, reason string) {
+func classifyEquivalence(src []byte, m lineMutant, sizes types.Sizes) (status, reason string) {
+	if sizes == nil {
+		return "", ""
+	}
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "head.go", src, parser.SkipObjectResolution)
 	if err != nil {
@@ -66,7 +69,7 @@ func classifyEquivalence(src []byte, m lineMutant) (status, reason string) {
 
 	info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{},
 		Defs: map[*ast.Ident]types.Object{}, Uses: map[*ast.Ident]types.Object{}}
-	conf := types.Config{Error: func(error) {}} // imports and siblings are absent: errors are expected
+	conf := types.Config{Sizes: sizes, Error: func(error) {}} // imports and siblings are absent: errors are expected
 	pkg, _ := conf.Check(f.Name.Name, fset, []*ast.File{f}, info)
 	c := &equivalenceCheck{file: f, pkg: pkg, info: info}
 
@@ -81,6 +84,15 @@ func classifyEquivalence(src []byte, m lineMutant) (status, reason string) {
 		return equivalenceCandidate, reasonSingleJoin
 	}
 	return "", ""
+}
+
+func boundaryMutant(m lineMutant) bool {
+	for op := range comparisonSwaps {
+		if isBoundarySwap(op, m) {
+			return true
+		}
+	}
+	return false
 }
 
 func isBoundarySwap(op token.Token, m lineMutant) bool {
