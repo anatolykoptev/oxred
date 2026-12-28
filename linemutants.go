@@ -786,7 +786,12 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 	// whole-package rechecks included, outlives start + --timeout
 	// (procTimeout clamps each command's termination deadline to it).
 	start := time.Now()
+	// The second head run includes every target in only. Unrelated tests
+	// in the whole package can take minutes and do not run here.
 	r.rc.mutTimeout = r.lineMutRunTimeout()
+	if r.selectedRun > 0 {
+		r.rc.mutTimeout = scaledMutTimeout(r.selectedRun)
+	}
 	r.rc.passDeadline = start.Add(r.rc.opt.timeout)
 	defer func() { r.rc.mutTimeout, r.rc.passDeadline = 0, time.Time{} }()
 	for _, i := range sampleIdx(len(ms), r.rc.opt.maxMutants) {
@@ -823,6 +828,7 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 			tl.survivors = append(tl.survivors, m)
 		}
 	}
+	r.rc.mutTimeout = r.lineMutRunTimeout()
 	err := r.recheckSurvivors(ctx, t, ts, start, &tl)
 	tl.survived = len(tl.survivors)
 	return tl, err
@@ -1072,15 +1078,20 @@ const (
 // under a mutant.
 const lineMutTimeoutFactor = 4
 
-// lineMutRunTimeout is one mutant run's go test -timeout:
+// lineMutRunTimeout sizes the pass budget check and whole-package rechecks.
+func (r *runner) lineMutRunTimeout() time.Duration {
+	return scaledMutTimeout(r.headRun)
+}
+
+// scaledMutTimeout is one mutant run's go test -timeout:
 // max(goTimeoutMin, lineMutTimeoutFactor x the head run's measured wall
 // time), derived from the head run only, like the baseline-scaled timeouts
 // of Stryker (timeoutFactor) and PIT (timeoutFactor + timeoutConstant).
 // --timeout never caps it: lineMutants skips the pass when the run's
 // termination deadline (procTimeout, this plus runGrace) does not fit in
 // --timeout. docs/limits.md.
-func (r *runner) lineMutRunTimeout() time.Duration {
-	return max(goTimeoutMin, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
+func scaledMutTimeout(head time.Duration) time.Duration {
+	return max(goTimeoutMin, head*lineMutTimeoutFactor)
 }
 
 // lineMutKind is a target's outcome in a line mutant run: its own verdict,

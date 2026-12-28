@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1121,6 +1122,59 @@ func TestLineMutantsUnreadableNote(t *testing.T) {
 	if !strings.Contains(noted, "1 changed Go files skipped: unreadable/unparsable") {
 		t.Errorf("line_mutants note lacks the unreadable count: %q", noted)
 	}
+}
+
+// The whole package includes slow, unrelated tests. Measure both head runs
+// through execute and observe the actual timers at the adapter boundary.
+type timedSelection struct {
+	slowEmptyRunner
+	timers []time.Duration
+}
+
+func (a *timedSelection) run(_ context.Context, rc *runCtx, _, only []string) (runResult, error) {
+	result := oPass
+	if rc.mutTimeout > 0 {
+		a.timers = append(a.timers, rc.goTimeout())
+		if len(a.timers) <= 2 { // first mutant fails twice, second survives
+			result = oFail
+		}
+	} else if len(only) == 0 {
+		time.Sleep(68 * time.Second)
+	} else {
+		time.Sleep(3 * time.Second)
+	}
+	return runResult{Tests: map[string]tres{"fx::TestA": {O: result}}}, nil
+}
+
+func TestLineMutantSelectionTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &timedSelection{}
+		r := &runner{
+			rc:  &runCtx{opt: &options{noP2P: true, maxMutants: 2, timeout: 10 * time.Minute}},
+			rep: &report{}, ads: []adapter{a},
+			targets: []*target{{ad: a, key: "fx::TestA", unit: "fx", tr: &testReport{}}},
+		}
+		tr := &tree{dir: t.TempDir(), touched: map[string]bool{}, bl: &blobs{m: map[string][]byte{":m.go": nil}}}
+		if err := r.execute(t.Context(), tr); err != nil {
+			t.Fatal(err)
+		}
+		ms := []lineMutant{
+			{File: "m.go", Content: []byte("package fx\nconst A = 1")},
+			{File: "m.go", Content: []byte("package fx\nconst A = 2")},
+		}
+		tally, err := r.runLineMutants(t.Context(), tr, r.targets, ms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tally.killed != 1 || tally.survived != 1 {
+			t.Fatalf("killed %d, survived %d, want one of each", tally.killed, tally.survived)
+		}
+		// The survivor triggers a full-package baseline, which keeps the long timer.
+		want := []time.Duration{12 * time.Second, 12 * time.Second, 12 * time.Second, 272 * time.Second}
+		if !slices.Equal(a.timers, want) {
+			t.Errorf("selected mutant and full recheck timers = %v, want %v", a.timers, want)
+		}
+	})
 }
 
 // --timeout is only the outer budget. For every (--timeout, head run) pair

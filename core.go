@@ -351,8 +351,10 @@ type runner struct {
 	shape   shapeOracle       // what the change introduced, for API-shape failures
 	baseCfg map[string][]byte // runner config at the merge-base, for revert variants
 	// headRun: the measured wall time of the head runs, the scale of the line
-	// mutant pass's per-mutant-run timeout (docs/limits.md).
+	// mutant pass's full-package timeout and budget check (docs/limits.md).
 	headRun time.Duration
+	// The second head run sizes filtered mutant runs and confirmations.
+	selectedRun time.Duration
 	// buildCtxCache: module root -> the build context `go list` reports for
 	// this run (see buildContext); a nil context means the query failed and
 	// the tag filter is skipped for that module.
