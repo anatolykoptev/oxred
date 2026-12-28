@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.15](https://github.com/anatolykoptev/oxred/compare/v0.2.14...v0.2.15) (2026-12-28)
+
+
+### Performance
+
+* match Go mutation timeouts to test scope and restore APFS cloning ([#168](https://github.com/anatolykoptev/oxred/issues/168)) ([d21c751](https://github.com/anatolykoptev/oxred/commit/d21c751d857ac579cae59fe69eb99d2d7ff1991a))
+
 ## [0.2.14](https://github.com/anatolykoptev/oxred/compare/v0.2.13...v0.2.14) (2026-12-26)
 
 
