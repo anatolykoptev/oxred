@@ -109,9 +109,12 @@
   inconclusive with a note naming the `--timeout` it needs. A run ended by
   that deadline rather than by go's timer (a build and startup slower than
   the grace, a test binary that cannot be timed out) is `inconclusive`:
-  never a kill and never `not_built`. The head run's wall time is the slower
-  of the two head runs; the constants are `goTimeoutMin` and `runGrace`
-  (core.go) and `lineMutTimeoutFactor` (linemutants.go).
+  never a kill and never `not_built`. Filtered mutant runs and their
+  confirmations use the second head run, which already includes every
+  selected test. The pass budget check and all whole-package rechecks
+  use the slower of the two head runs. This is also the fallback if the
+  filtered timing is unavailable. The constants are `goTimeoutMin` and
+  `runGrace` (core.go) and `lineMutTimeoutFactor` (linemutants.go).
 - The edited-assertion check blanks comments but not string literals, so an
   assertion-shaped string (a code sample in a raw string, a Python docstring
   holding `assert x == y`) changed outside every test still reads as an
