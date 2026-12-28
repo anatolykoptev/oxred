@@ -120,7 +120,11 @@ func removeRunDir(d string) error {
 // are copied as links (pnpm's relative store links keep working).
 func copyLink(ctx context.Context, src, dst string) error {
 	var tries [][]string
+	cp := "cp"
 	if runtime.GOOS == "darwin" {
+		// Homebrew coreutils may precede /bin on PATH. Only the system cp
+		// understands -c, so use it for the APFS clone and its fallback.
+		cp = "/bin/cp"
 		tries = append(tries, []string{"-c", "-R", src, dst})
 	} else {
 		tries = append(tries, []string{"-R", "--reflink=auto", src, dst})
@@ -129,7 +133,7 @@ func copyLink(ctx context.Context, src, dst string) error {
 	var last error
 	for _, a := range tries {
 		_ = os.RemoveAll(dst) // dst is inside our clone; a failed try may leave a partial copy
-		out, err := exec.CommandContext(ctx, "cp", a...).CombinedOutput()
+		out, err := exec.CommandContext(ctx, cp, a...).CombinedOutput()
 		if err == nil {
 			return nil
 		}
