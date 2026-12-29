@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.16](https://github.com/anatolykoptev/oxred/compare/v0.2.15...v0.2.16) (2026-12-29)
+
+
+### Fixed
+
+* restore literal paths and verified links with one tree scan per variant ([#171](https://github.com/anatolykoptev/oxred/issues/171)) ([9d42e0f](https://github.com/anatolykoptev/oxred/commit/9d42e0f0ba68a84f778988d5ab4c65cb031b263f))
+
+
+### Documentation
+
+* add AGENTS.md for Codex, linked to CLAUDE.md ([#161](https://github.com/anatolykoptev/oxred/issues/161)) ([17b653f](https://github.com/anatolykoptev/oxred/commit/17b653ff11f32cd0fd050dee309b3b05eb226732))
+
 ## [0.2.15](https://github.com/anatolykoptev/oxred/compare/v0.2.14...v0.2.15) (2026-12-28)
 
 
