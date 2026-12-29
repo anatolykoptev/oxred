@@ -67,7 +67,14 @@ func (r *runner) runVariant(ctx context.Context, t *tree, v variant, units map[a
 	if err := t.apply(files); err != nil {
 		return res, err
 	}
-	defer func() { _ = t.restore(ctx) }()
+	// Keep cleanup on adapter errors and panics. The normal path below
+	// checks the restore error and must not hash the entire clone twice.
+	restorePending := true
+	defer func() {
+		if restorePending {
+			_ = t.restore(ctx)
+		}
+	}()
 	for _, a := range r.ads {
 		us := uniq(units[a])
 		var on []string
@@ -107,6 +114,7 @@ func (r *runner) runVariant(ctx context.Context, t *tree, v variant, units map[a
 			}
 		}
 	}
+	restorePending = false
 	if err := t.restore(ctx); err != nil {
 		return res, err
 	}

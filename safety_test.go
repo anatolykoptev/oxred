@@ -425,6 +425,45 @@ func TestTreeRestoreLiteralPaths(t *testing.T) {
 	}
 }
 
+// An ignored file makes each full cleanliness check call Git once. Observe
+// real check-ignore calls without adding hooks to the production tree walker.
+func TestVariantChecksTreeOnce(t *testing.T) {
+	ctx := t.Context()
+	tr := &tree{dir: t.TempDir(), touched: map[string]bool{}}
+	if err := tr.initIgnore(ctx, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.ign, ".gitignore"), []byte("*.log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.dir, "test.log"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trace := filepath.Join(t.TempDir(), "git.jsonl")
+	t.Setenv("GIT_TRACE2_EVENT", trace)
+	r := &runner{rep: &report{}}
+	if _, err := r.runVariant(ctx, tr, variant{name: "head"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := 0
+	for line := range strings.Lines(string(data)) {
+		var event struct{ Event, Name string }
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Event == "cmd_name" && event.Name == "check-ignore" {
+			checks++
+		}
+	}
+	if checks != 1 {
+		t.Fatalf("got %d tree checks for one successful variant, want 1", checks)
+	}
+}
+
 func TestRehomeVenv(t *testing.T) {
 	repo, wt := t.TempDir(), t.TempDir()
 	sp := filepath.Join(wt, ".venv", "lib", "python3.13", "site-packages")
