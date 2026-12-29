@@ -552,7 +552,7 @@ func (t *tree) predeclaredNamesIntact(ctx context.Context, dir string) bool {
 		if !strings.HasSuffix(path, ".go") || filepath.Dir(path) != dir {
 			continue
 		}
-		if entry.mode != "100644" && entry.mode != "100755" {
+		if !entry.regular() {
 			return false
 		}
 		src, ok := t.bl.get(ctx, t.head, path)

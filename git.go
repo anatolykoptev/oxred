@@ -239,7 +239,11 @@ func (t *tree) setHeadLink(p string, restore []byte) error {
 	if _, err := t.safePath(dest); err != nil {
 		return err
 	}
-	if dest == "." || strings.HasPrefix(p, dest+"/") || !t.trackedLinkTarget(dest) {
+	linkPath, targetDir := p, dest+"/"
+	if t.folded != nil {
+		linkPath, targetDir = strings.ToLower(linkPath), strings.ToLower(targetDir)
+	}
+	if dest == "." || strings.HasPrefix(linkPath, targetDir) || !t.trackedLinkTarget(dest) {
 		return fmt.Errorf("refusing link %s without an independent tracked target", p)
 	}
 	if restore == nil {
@@ -253,11 +257,11 @@ func (t *tree) setHeadLink(p string, restore []byte) error {
 // a variant restores its files in map order.
 func (t *tree) trackedLinkTarget(dest string) bool {
 	if e, ok := t.index[dest]; ok {
-		return e.mode == "100644" || e.mode == "100755"
+		return e.regular()
 	}
 	prefix := dest + "/"
 	for name, e := range t.index {
-		if strings.HasPrefix(name, prefix) && (e.mode == "100644" || e.mode == "100755") {
+		if strings.HasPrefix(name, prefix) && e.regular() {
 			return true
 		}
 	}

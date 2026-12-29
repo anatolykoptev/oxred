@@ -32,6 +32,10 @@ type idxEntry struct {
 	mode, oid string
 }
 
+func (e idxEntry) regular() bool {
+	return e.mode == "100644" || e.mode == "100755"
+}
+
 // loadIndex lists the head tree from the caller's repo (not the clone).
 func loadIndex(ctx context.Context, repo, head string) (map[string]idxEntry, error) {
 	b, err := gitCmd(ctx, repo, "ls-tree", "-r", "-z", "--full-tree", head)
@@ -91,14 +95,14 @@ func matches(full string, e idxEntry) bool {
 	if err != nil {
 		return false
 	}
-	switch e.mode {
-	case "120000":
+	switch {
+	case e.mode == "120000":
 		if fi.Mode()&os.ModeSymlink == 0 {
 			return false
 		}
 		target, err := os.Readlink(full)
 		return err == nil && blobID([]byte(target), len(e.oid)) == e.oid
-	case "100644", "100755":
+	case e.regular():
 		if !fi.Mode().IsRegular() || (fi.Mode()&0o100 != 0) != (e.mode == "100755") {
 			return false
 		}

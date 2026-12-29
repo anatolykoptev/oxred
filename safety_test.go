@@ -567,6 +567,51 @@ func TestTreeLinkTargets(t *testing.T) {
 	}
 }
 
+// Model a case-insensitive checkout even on a case-sensitive CI host.
+// A link back to its parent must fail, but a similarly named sibling is fine.
+func TestTreeLinkTargetCase(t *testing.T) {
+	const target = "../docs"
+	for _, tc := range []struct {
+		parent string
+		allow  bool
+	}{
+		{"Docs", false},
+		{"DocsOther", true},
+	} {
+		t.Run(tc.parent, func(t *testing.T) {
+			dir := t.TempDir()
+			rel := tc.parent + "/guide"
+			tr := &tree{dir: dir, touched: map[string]bool{}, index: map[string]idxEntry{
+				"docs/page.md": {mode: "100644"},
+				rel:            {mode: "120000", oid: blobID([]byte(target), 40)},
+			}, folded: map[string][]string{"docs/page.md": {"docs/page.md"}, strings.ToLower(rel): {rel}}}
+			if err := os.Mkdir(filepath.Join(dir, tc.parent), 0755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, rel)
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			err := tr.apply(map[string][]byte{rel: nil})
+			if tc.allow {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(link); !os.IsNotExist(err) {
+					t.Fatalf("link not removed: %v", err)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("accepted a link to its case-folded parent")
+				}
+				if got, err := os.Readlink(link); err != nil || got != target {
+					t.Fatalf("link disturbed: %q, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRehomeVenv(t *testing.T) {
 	repo, wt := t.TempDir(), t.TempDir()
 	sp := filepath.Join(wt, ".venv", "lib", "python3.13", "site-packages")
