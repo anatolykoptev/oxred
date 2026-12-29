@@ -378,6 +378,240 @@ func TestSafePathRefusesSymlinks(t *testing.T) {
 	}
 }
 
+// A missing path with glob characters can be accepted by git show as an
+// empty pathspec match. Both the base variant and the restored checkout must
+// distinguish it from a tracked empty file.
+func TestTreeRestoreLiteralPaths(t *testing.T) {
+	const oldPath = "src/app/(group)/sitemaps/[collection]/route.ts"
+	const newPath = "src/app/(group)/sitemaps/[sitemap]/route.ts"
+	const emptyPath = "src/[blank].ts"
+	f := newFixture(t, map[string]string{oldPath: "old", emptyPath: ""},
+		map[string]string{oldPath: "\x00", newPath: "new", emptyPath: "filled"})
+	ctx := t.Context()
+	head := gitT(t, f.dir, "rev-parse", "HEAD")
+	bl := &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}}
+	tr, err := newTree(ctx, f.dir, filepath.Join(t.TempDir(), "wt"), t.TempDir(), head, bl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, err := changedFiles(ctx, f.dir, f.base, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &runner{rc: &runCtx{bl: bl, mb: f.base, head: head}, changes: changes}
+	for range 2 {
+		v := r.baseVariant(ctx)
+		if err := tr.apply(v.files); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(tr.dir, newPath)); !os.IsNotExist(err) {
+			t.Errorf("base contains the new route: %v", err)
+		}
+		if b, err := os.ReadFile(filepath.Join(tr.dir, oldPath)); err != nil || string(b) != "old" {
+			t.Errorf("old route = %q, %v", b, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(tr.dir, emptyPath)); err != nil || len(b) != 0 {
+			t.Errorf("empty file = %q, %v", b, err)
+		}
+		if err := tr.restore(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(tr.dir, oldPath)); !os.IsNotExist(err) {
+			t.Fatalf("head contains the old route: %v", err)
+		}
+		if b, err := os.ReadFile(filepath.Join(tr.dir, newPath)); err != nil || string(b) != "new" {
+			t.Fatalf("new route = %q, %v", b, err)
+		}
+	}
+}
+
+// An ignored file makes each full cleanliness check call Git once. Observe
+// real check-ignore calls without adding hooks to the production tree walker.
+func TestVariantChecksTreeOnce(t *testing.T) {
+	ctx := t.Context()
+	tr := &tree{dir: t.TempDir(), touched: map[string]bool{}}
+	if err := tr.initIgnore(ctx, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.ign, ".gitignore"), []byte("*.log\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.dir, "test.log"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	trace := filepath.Join(t.TempDir(), "git.jsonl")
+	t.Setenv("GIT_TRACE2_EVENT", trace)
+	r := &runner{rep: &report{}}
+	if _, err := r.runVariant(ctx, tr, variant{name: "head"}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(trace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks := 0
+	for line := range strings.Lines(string(data)) {
+		var event struct{ Event, Name string }
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Event == "cmd_name" && event.Name == "check-ignore" {
+			checks++
+		}
+	}
+	if checks != 1 {
+		t.Fatalf("got %d tree checks for one successful variant, want 1", checks)
+	}
+}
+
+// A head-only link vanishes during the base and file revert runs. Both
+// restorations must reproduce the link itself without touching its target.
+func TestTreeAddedLinkRoundTrip(t *testing.T) {
+	const p, target = "dev/tools/guide", "../../manual"
+	f := newFixture(t, map[string]string{"manual/page.md": "original"}, nil)
+	if err := os.MkdirAll(filepath.Join(f.dir, "dev/tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(f.dir, p)); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, f.dir, "add", p)
+	gitT(t, f.dir, "commit", "-q", "-m", "add guide")
+	ctx := t.Context()
+	head := gitT(t, f.dir, "rev-parse", "HEAD")
+	bl := &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}}
+	tr, err := newTree(ctx, f.dir, filepath.Join(t.TempDir(), "wt"), t.TempDir(), head, bl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tr.dir, p)
+	remove := map[string][]byte{p: nil}
+	for range 2 {
+		if err := tr.apply(remove); err != nil {
+			t.Fatalf("remove committed link at base: %v", err)
+		}
+		if _, err := os.Lstat(link); !os.IsNotExist(err) {
+			t.Fatalf("base still has a link: %v", err)
+		}
+		if err := tr.restore(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.Readlink(link); err != nil || got != target {
+			t.Fatalf("link after restore: %q, %v", got, err)
+		}
+	}
+	for _, path := range []string{p, p + "/page.md"} {
+		if err := tr.apply(map[string][]byte{path: []byte("changed")}); err == nil {
+			t.Errorf("accepted a write to %s", path)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(tr.dir, "manual/page.md")); err != nil || string(data) != "original" {
+		t.Fatalf("link target changed: %q, %v", data, err)
+	}
+	if err := tr.apply(remove); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(link, []byte("unexpected"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.restore(ctx); err == nil {
+		t.Fatal("accepted a replacement at the removed link")
+	}
+	if got, err := os.ReadFile(link); err != nil || string(got) != "unexpected" {
+		t.Fatalf("overwrote replacement: %q, %v", got, err)
+	}
+}
+
+func TestTreeLinkTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, committed, actual string
+		allow                   bool
+	}{
+		{"file", "a", "a", true},
+		{"substituted", "a", "b", false},
+		{"outside", "../a", "../a", false},
+		{"absolute", "/a", "/a", false},
+		{"unclean", "missing/../a", "missing/../a", false},
+		{"chain", "forward", "forward", false},
+		{"missing", "missing", "missing", false},
+		{"parent", ".", ".", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tr := &tree{dir: dir, touched: map[string]bool{}, index: map[string]idxEntry{
+				"a": {mode: "100644"}, "b": {mode: "100644"},
+				"forward": {mode: "120000"},
+				"link":    {mode: "120000", oid: blobID([]byte(tc.committed), 40)},
+			}}
+			path := filepath.Join(dir, "link")
+			if err := os.Symlink(tc.actual, path); err != nil {
+				t.Fatal(err)
+			}
+			err := tr.apply(map[string][]byte{"link": nil})
+			if tc.allow {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("link not removed: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("removed an unexpected link")
+			}
+			if got, err := os.Readlink(path); err != nil || got != tc.actual {
+				t.Fatalf("link disturbed: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+// Model a case-insensitive checkout even on a case-sensitive CI host.
+// A link back to its parent must fail, but a similarly named sibling is fine.
+func TestTreeLinkTargetCase(t *testing.T) {
+	const target = "../docs"
+	for _, tc := range []struct {
+		parent string
+		allow  bool
+	}{
+		{"Docs", false},
+		{"DocsOther", true},
+	} {
+		t.Run(tc.parent, func(t *testing.T) {
+			dir := t.TempDir()
+			rel := tc.parent + "/guide"
+			tr := &tree{dir: dir, touched: map[string]bool{}, index: map[string]idxEntry{
+				"docs/page.md": {mode: "100644"},
+				rel:            {mode: "120000", oid: blobID([]byte(target), 40)},
+			}, folded: map[string][]string{"docs/page.md": {"docs/page.md"}, strings.ToLower(rel): {rel}}}
+			if err := os.Mkdir(filepath.Join(dir, tc.parent), 0755); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(dir, rel)
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			err := tr.apply(map[string][]byte{rel: nil})
+			if tc.allow {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(link); !os.IsNotExist(err) {
+					t.Fatalf("link not removed: %v", err)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("accepted a link to its case-folded parent")
+				}
+				if got, err := os.Readlink(link); err != nil || got != target {
+					t.Fatalf("link disturbed: %q, %v", got, err)
+				}
+			}
+		})
+	}
+}
+
 func TestRehomeVenv(t *testing.T) {
 	repo, wt := t.TempDir(), t.TempDir()
 	sp := filepath.Join(wt, ".venv", "lib", "python3.13", "site-packages")
