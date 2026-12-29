@@ -378,6 +378,53 @@ func TestSafePathRefusesSymlinks(t *testing.T) {
 	}
 }
 
+// A missing path with glob characters can be accepted by git show as an
+// empty pathspec match. Both the base variant and the restored checkout must
+// distinguish it from a tracked empty file.
+func TestTreeRestoreLiteralPaths(t *testing.T) {
+	const oldPath = "src/app/(group)/sitemaps/[collection]/route.ts"
+	const newPath = "src/app/(group)/sitemaps/[sitemap]/route.ts"
+	const emptyPath = "src/[blank].ts"
+	f := newFixture(t, map[string]string{oldPath: "old", emptyPath: ""},
+		map[string]string{oldPath: "\x00", newPath: "new", emptyPath: "filled"})
+	ctx := t.Context()
+	head := gitT(t, f.dir, "rev-parse", "HEAD")
+	bl := &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}}
+	tr, err := newTree(ctx, f.dir, filepath.Join(t.TempDir(), "wt"), t.TempDir(), head, bl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes, err := changedFiles(ctx, f.dir, f.base, head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &runner{rc: &runCtx{bl: bl, mb: f.base, head: head}, changes: changes}
+	for range 2 {
+		v := r.baseVariant(ctx)
+		if err := tr.apply(v.files); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(tr.dir, newPath)); !os.IsNotExist(err) {
+			t.Errorf("base contains the new route: %v", err)
+		}
+		if b, err := os.ReadFile(filepath.Join(tr.dir, oldPath)); err != nil || string(b) != "old" {
+			t.Errorf("old route = %q, %v", b, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(tr.dir, emptyPath)); err != nil || len(b) != 0 {
+			t.Errorf("empty file = %q, %v", b, err)
+		}
+		if err := tr.restore(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Join(tr.dir, oldPath)); !os.IsNotExist(err) {
+			t.Fatalf("head contains the old route: %v", err)
+		}
+		if b, err := os.ReadFile(filepath.Join(tr.dir, newPath)); err != nil || string(b) != "new" {
+			t.Fatalf("new route = %q, %v", b, err)
+		}
+	}
+}
+
 func TestRehomeVenv(t *testing.T) {
 	repo, wt := t.TempDir(), t.TempDir()
 	sp := filepath.Join(wt, ".venv", "lib", "python3.13", "site-packages")

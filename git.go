@@ -94,7 +94,7 @@ func parseHunks(diff string) []hunk {
 	return hs
 }
 
-// blobs caches `git show sha:path`.
+// blobs caches `git show sha:path --`.
 type blobs struct {
 	repo string
 	m    map[string][]byte
@@ -106,7 +106,10 @@ func (b *blobs) get(ctx context.Context, sha, path string) ([]byte, bool) {
 	if c, hit := b.m[k]; hit || b.ok[k] {
 		return c, b.ok[k]
 	}
-	out, err := gitCmd(ctx, b.repo, "show", k)
+	// End the revision list explicitly. Otherwise Git can interpret a
+	// missing name like [id]/route.ts as a pathspec and succeed with no
+	// output, which looks like a tracked empty file.
+	out, err := gitCmd(ctx, b.repo, "show", k, "--")
 	exists := err == nil
 	b.m[k], b.ok[k] = out, exists
 	return out, exists
