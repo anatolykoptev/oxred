@@ -9,6 +9,10 @@ Separate from the macOS sandbox profile, oxred enforces:
   would not do: its `.git` file resolves the caller's repository whatever
   `GIT_CEILING_DIRECTORIES` says, and a global `GIT_DIR` breaks tests that
   create their own repositories. Changed paths are never written through a symlink.
+  To revert an added link, oxred checks its exact Git target and permits only
+  a direct relative reference to tracked content inside the tree. It unlinks
+  just that entry and restores it from the head blob without replacing an
+  unexpected file. Parent links and attempts to write through the link still fail.
   The run directory is deleted at exit only if it is a plain directory in `$TMPDIR` with
   oxred's prefix and marker file.
 - **No git in the clone once tests run.** Test code can write the clone's

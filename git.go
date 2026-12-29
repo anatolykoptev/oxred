@@ -209,14 +209,79 @@ func (t *tree) safePath(rel string) (string, error) {
 	return filepath.Join(t.dir, c), nil
 }
 
+// setHeadLink removes a head-only link for a revert (nil) or restores
+// its exact Git blob. Neither operation follows or replaces the leaf.
+// The target may be missing while other files are being restored.
+func (t *tree) setHeadLink(p string, restore []byte) error {
+	if _, err := t.safePath(filepath.Dir(p)); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(t.dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	target := string(restore)
+	if restore == nil {
+		target, err = root.Readlink(p)
+		if err != nil {
+			return err
+		}
+	}
+	e := t.index[p]
+	if e.mode != "120000" || blobID([]byte(target), len(e.oid)) != e.oid {
+		return fmt.Errorf("unexpected link at %s", p)
+	}
+	if filepath.IsAbs(target) || filepath.Clean(target) != target {
+		return fmt.Errorf("refusing link %s with a non-local or unclean target", p)
+	}
+	dest := filepath.Join(filepath.Dir(p), target)
+	if _, err := t.safePath(dest); err != nil {
+		return err
+	}
+	if dest == "." || strings.HasPrefix(p, dest+"/") || !t.trackedLinkTarget(dest) {
+		return fmt.Errorf("refusing link %s without an independent tracked target", p)
+	}
+	if restore == nil {
+		return root.Remove(p)
+	}
+	return root.Symlink(target, p)
+}
+
+// A file has its own index entry. A directory must contain at least one
+// tracked plain file. A missing destination on disk can be temporary while
+// a variant restores its files in map order.
+func (t *tree) trackedLinkTarget(dest string) bool {
+	if e, ok := t.index[dest]; ok {
+		return e.mode == "100644" || e.mode == "100755"
+	}
+	prefix := dest + "/"
+	for name, e := range t.index {
+		if strings.HasPrefix(name, prefix) && (e.mode == "100644" || e.mode == "100755") {
+			return true
+		}
+	}
+	return false
+}
+
 // apply writes files (nil content = delete) into the tree.
 func (t *tree) apply(files map[string][]byte) error {
 	for p, c := range files {
-		t.touched[p] = true
+		if t.index[p].mode == "120000" {
+			if c != nil {
+				return fmt.Errorf("refusing to write %s: tracked symlink", p)
+			}
+			if err := t.setHeadLink(p, nil); err != nil {
+				return err
+			}
+			t.touched[p] = true
+			continue
+		}
 		full, err := t.safePath(p)
 		if err != nil {
 			return err
 		}
+		t.touched[p] = true
 		if c == nil {
 			if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
 				return err
@@ -241,6 +306,15 @@ func (t *tree) apply(files map[string][]byte) error {
 func (t *tree) restore(ctx context.Context) error {
 	for p := range t.touched {
 		c, ok := t.bl.get(ctx, t.head, p)
+		if t.index[p].mode == "120000" {
+			if !ok || len(c) == 0 {
+				return fmt.Errorf("missing head link %s", p)
+			}
+			if err := t.setHeadLink(p, c); err != nil {
+				return err
+			}
+			continue
+		}
 		full, err := t.safePath(p)
 		if err != nil {
 			return err

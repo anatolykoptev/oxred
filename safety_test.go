@@ -464,6 +464,109 @@ func TestVariantChecksTreeOnce(t *testing.T) {
 	}
 }
 
+// A head-only link vanishes during the base and file revert runs. Both
+// restorations must reproduce the link itself without touching its target.
+func TestTreeAddedLinkRoundTrip(t *testing.T) {
+	const p, target = "dev/tools/guide", "../../manual"
+	f := newFixture(t, map[string]string{"manual/page.md": "original"}, nil)
+	if err := os.MkdirAll(filepath.Join(f.dir, "dev/tools"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(f.dir, p)); err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, f.dir, "add", p)
+	gitT(t, f.dir, "commit", "-q", "-m", "add guide")
+	ctx := t.Context()
+	head := gitT(t, f.dir, "rev-parse", "HEAD")
+	bl := &blobs{repo: f.dir, m: map[string][]byte{}, ok: map[string]bool{}}
+	tr, err := newTree(ctx, f.dir, filepath.Join(t.TempDir(), "wt"), t.TempDir(), head, bl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tr.dir, p)
+	remove := map[string][]byte{p: nil}
+	for range 2 {
+		if err := tr.apply(remove); err != nil {
+			t.Fatalf("remove committed link at base: %v", err)
+		}
+		if _, err := os.Lstat(link); !os.IsNotExist(err) {
+			t.Fatalf("base still has a link: %v", err)
+		}
+		if err := tr.restore(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.Readlink(link); err != nil || got != target {
+			t.Fatalf("link after restore: %q, %v", got, err)
+		}
+	}
+	for _, path := range []string{p, p + "/page.md"} {
+		if err := tr.apply(map[string][]byte{path: []byte("changed")}); err == nil {
+			t.Errorf("accepted a write to %s", path)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(tr.dir, "manual/page.md")); err != nil || string(data) != "original" {
+		t.Fatalf("link target changed: %q, %v", data, err)
+	}
+	if err := tr.apply(remove); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(link, []byte("unexpected"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.restore(ctx); err == nil {
+		t.Fatal("accepted a replacement at the removed link")
+	}
+	if got, err := os.ReadFile(link); err != nil || string(got) != "unexpected" {
+		t.Fatalf("overwrote replacement: %q, %v", got, err)
+	}
+}
+
+func TestTreeLinkTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, committed, actual string
+		allow                   bool
+	}{
+		{"file", "a", "a", true},
+		{"substituted", "a", "b", false},
+		{"outside", "../a", "../a", false},
+		{"absolute", "/a", "/a", false},
+		{"unclean", "missing/../a", "missing/../a", false},
+		{"chain", "forward", "forward", false},
+		{"missing", "missing", "missing", false},
+		{"parent", ".", ".", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			tr := &tree{dir: dir, touched: map[string]bool{}, index: map[string]idxEntry{
+				"a": {mode: "100644"}, "b": {mode: "100644"},
+				"forward": {mode: "120000"},
+				"link":    {mode: "120000", oid: blobID([]byte(tc.committed), 40)},
+			}}
+			path := filepath.Join(dir, "link")
+			if err := os.Symlink(tc.actual, path); err != nil {
+				t.Fatal(err)
+			}
+			err := tr.apply(map[string][]byte{"link": nil})
+			if tc.allow {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					t.Fatalf("link not removed: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("removed an unexpected link")
+			}
+			if got, err := os.Readlink(path); err != nil || got != tc.actual {
+				t.Fatalf("link disturbed: %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestRehomeVenv(t *testing.T) {
 	repo, wt := t.TempDir(), t.TempDir()
 	sp := filepath.Join(wt, ".venv", "lib", "python3.13", "site-packages")
