@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -237,6 +239,166 @@ func TestLineMutantsIgnoreLineDirectives(t *testing.T) {
 	}
 	if len(ms) != 0 {
 		t.Errorf("changed {901}: got %d mutants %+v, want none (901 is a logical line the directive invented)", len(ms), ms)
+	}
+}
+
+// boundaryClasses generates the mutants of src and classifies every ordering
+// comparison swap, in source order, as "status/reason" ("/" for unknown).
+func boundaryClasses(t *testing.T, src string) []string {
+	t.Helper()
+	ms, err := goLineMutants("m.go", []byte(src), allLinesChanged(strings.Count(src, "\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, m := range ms {
+		status, reason := classifyEquivalence([]byte(src), m, types.SizesFor("gc", "amd64"))
+		if boundaryMutant(m) {
+			out = append(out, status+"/"+reason)
+		} else {
+			if status != "" || reason != "" {
+				t.Errorf("%s classified %q %q, want unknown", m.Op, status, reason)
+			}
+		}
+	}
+	return out
+}
+
+// Mutation: drop the integer, privacy, identical-type or next-statement check
+// of the proof and a counterexample below fails by assertion.
+func TestClassifyEquivalenceProof(t *testing.T) {
+	const (
+		no      = "/"
+		returns = "equivalent/equal_return_values"
+		noop    = "equivalent/noop_assignment"
+		assigns = "equivalent/equal_assignments"
+	)
+	for _, tc := range []struct {
+		name, src string
+		want      []string
+	}{
+		{"max", "func F(a, b int) int {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{returns}},
+		{"min else", "func F(a, b uint8) uint8 {\n\tif (a <= b) {\n\t\treturn (a)\n\t} else {\n\t\treturn b\n\t}\n}\n", []string{returns}},
+		{"second result", "func F(a, b int, err error) (int, error) {\n\tif a >= b {\n\t\treturn a, err\n\t}\n\treturn b, err\n}\n", []string{returns}},
+		{"constant", "const top = 9\n\nfunc F(a int) int {\n\tif a > top {\n\t\treturn 9\n\t}\n\treturn a\n}\n", []string{returns}},
+		{"abs", "func F(a int) int {\n\tif a < 0 {\n\t\treturn -a\n\t}\n\treturn a\n}\n", []string{returns}},
+		{"running max", "func F(xs []int) int {\n\tm := 0\n\tfor _, x := range xs {\n\t\tif x > m {\n\t\t\tm = x\n\t\t}\n\t}\n\treturn m\n}\n", []string{noop}},
+		{"clamp", "func F(a int) int {\n\tif a < 0 {\n\t\ta = 0\n\t}\n\treturn a\n}\n", []string{noop}},
+		{"both assign", "func F(a, b int) (m int) {\n\tif a < b {\n\t\tm = b\n\t} else {\n\t\tm = a\n\t}\n\treturn\n}\n", []string{assigns}},
+		{"two sites on a line", "func F(a, b int) int {\n\tif a > 5 { b++ }; if a > b { return a }; return b\n}\n", []string{no, returns}},
+		{"line directive", "//line x.go:90\nfunc F(a, b int) int {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{returns}},
+
+		{"different values", "func F(a, b int) int {\n\tif a > b {\n\t\treturn 1\n\t}\n\treturn 0\n}\n", []string{no}},
+		{"wrong constant", "func F(a int) int {\n\tif a > 9 {\n\t\treturn 8\n\t}\n\treturn a\n}\n", []string{no}},
+		{"negated nonzero", "func F(a, b int) int {\n\tif a < b {\n\t\treturn -a\n\t}\n\treturn b\n}\n", []string{no}},
+		{"float", "func F(a, b float64) float64 {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{no}},
+		{"string", "func F(a, b string) string {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{no}},
+		{"named type", "type T int\n\nfunc F(a, b T) T {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{no}},
+		{"type parameter", "func F[T int | float64](a, b T) T {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{no}},
+		{"shadowed int", "type int float64\n\nfunc F(a, b int) int {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{no}},
+		{"unresolved type", "func F(a, b Other) Other {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{no}},
+		{"interface result", "func F(a int8) any {\n\tif a > 5 {\n\t\treturn a\n\t}\n\treturn 5\n}\n", []string{no}},
+		{"shadowed operand", "func F(a, b int) int {\n\tif a := a + 0; a > b {\n\t\treturn b\n\t}\n\treturn a\n}\n", []string{no}},
+		{"call operand", "func g() int { return 1 }\n\nfunc F(b int) int {\n\tif g() > b {\n\t\treturn g()\n\t}\n\treturn b\n}\n", []string{no}},
+		{"statement between", "func F(a, b int) int {\n\tif a > b {\n\t\treturn a\n\t}\n\tb++\n\treturn b\n}\n", []string{no}},
+		{"side effect in branch", "func F(a, b int, p *int) int {\n\tif a > b {\n\t\t*p = 1\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{no}},
+		{"package variable", "var m int\n\nfunc F(a int) {\n\tif a > m {\n\t\tm = a\n\t}\n}\n", []string{no}},
+		{"captured", "func F(a int) func() int {\n\tm := 0\n\tg := func() int { return m }\n\tif a > m {\n\t\tm = a\n\t}\n\treturn g\n}\n", []string{no}},
+		{"address taken", "func F(a int, g func(*int)) {\n\tm := 0\n\tg(&m)\n\tif a > m {\n\t\tm = a\n\t}\n}\n", []string{no}},
+		{"other target", "func F(a, b int) (m int) {\n\tif a > b {\n\t\tm = a\n\t}\n\treturn m\n}\n", []string{no}},
+		{"compound condition", "func F(a, b int, g func() bool) int {\n\tif a > b && g() {\n\t\treturn a\n\t}\n\treturn b\n}\n", []string{no}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := boundaryClasses(t, "package fx\n\n"+tc.src); !slices.Equal(got, tc.want) {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A mutant that does not match the operator at its position is unknown.
+func TestClassifyEquivalenceMatchesTheSite(t *testing.T) {
+	src := []byte("package fx\n\nfunc F(a, b int) int {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n")
+	good := lineMutant{Line: 4, Column: 7, Op: "comparison/gt-to-ge", From: ">", To: ">="}
+	if status, _ := classifyEquivalence(src, good, types.SizesFor("gc", "amd64")); status != "equivalent" {
+		t.Fatalf("matching mutant: status %q, want equivalent", status)
+	}
+	for name, edit := range map[string]func(*lineMutant){
+		"line":   func(m *lineMutant) { m.Line++ },
+		"column": func(m *lineMutant) { m.Column++ },
+		"op":     func(m *lineMutant) { m.Op = "comparison/lt-to-le" },
+		"from":   func(m *lineMutant) { m.From = "<" },
+		"to":     func(m *lineMutant) { m.To = "<" },
+	} {
+		m := good
+		edit(&m)
+		if status, reason := classifyEquivalence(src, m, types.SizesFor("gc", "amd64")); status != "" || reason != "" {
+			t.Errorf("wrong %s: got %q %q, want unknown", name, status, reason)
+		}
+	}
+}
+
+// joinCandidateSrc has two guards: the whole join, then a decimal reading.
+// Its helpers live in a sibling file, as they may in a real package.
+const joinCandidateSrc = `package fx
+
+import "strings"
+
+func readings(text, mark string) []string {
+	chunks, gaps := cut(text)
+	count := len(chunks)
+	var found []string
+	if count > 1 && same(gaps) && triples(chunks[1:]) {
+		found = append(found, tidy(mark+strings.Join(chunks, "")))
+	}
+	if count > 1 && short(chunks) {
+		found = append(found, tidy(mark+strings.Join(chunks[:count-1], "")+"."+chunks[count-1]))
+	}
+	if found == nil {
+		if count == 1 {
+			found = []string{tidy(text)}
+		} else {
+			found = []string{text}
+		}
+	}
+	return found
+}
+`
+
+// Each variant breaks one part of the shape singleJoin looks for: none may be
+// tagged.
+func TestClassifyEquivalenceJoinCandidate(t *testing.T) {
+	const candidate = "candidate/single_element_join_fallback"
+	if got := boundaryClasses(t, joinCandidateSrc); !slices.Equal(got, []string{candidate, "/"}) {
+		t.Fatalf("got %q, want the first guard only as a candidate", got)
+	}
+	for _, tc := range []struct{ name, old, repl string }{
+		{"separator", `strings.Join(chunks, "")`, `strings.Join(chunks, ",")`},
+		{"unrelated join", `strings.Join(chunks, "")`, `strings.Join(gaps, "")`},
+		{"not the strings package", `import "strings"`, `import strings "example.invalid/strings"`},
+		{"other helper in fallback", `[]string{tidy(text)}`, `[]string{clean(text)}`},
+		{"no helper in fallback", `[]string{tidy(text)}`, `[]string{text}`},
+		{"other text in fallback", `[]string{tidy(text)}`, `[]string{tidy(mark)}`},
+		{"fallback for two", `count == 1`, `count == 2`},
+		{"not nil at the guard", `var found []string`, `found := []string{text}`},
+		{"filled before the guard", "var found []string\n", "var found []string\n\tfound = append(found, text)\n"},
+		{"count of another slice", `count := len(chunks)`, `count := len(gaps)`},
+		{"count changed", "var found []string\n", "var found []string\n\tcount++\n"},
+		{"chunks changed", "var found []string\n", "var found []string\n\tchunks[0] = mark\n"},
+		{"no tail check", `triples(chunks[1:])`, `triples(chunks)`},
+		{"single element read between", `count > 1 && short(chunks)`, `short(chunks)`},
+		{"no fallback", `if found == nil {`, `if found != nil {`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if strings.Count(joinCandidateSrc, tc.old) != 1 {
+				t.Fatalf("%q must occur once in the fixture", tc.old)
+			}
+			for i, got := range boundaryClasses(t, strings.Replace(joinCandidateSrc, tc.old, tc.repl, 1)) {
+				if got != "/" {
+					t.Errorf("guard %d: got %q, want unknown", i, got)
+				}
+			}
+		})
 	}
 }
 
@@ -962,6 +1124,59 @@ func TestLineMutantsUnreadableNote(t *testing.T) {
 	}
 }
 
+// The whole package includes slow, unrelated tests. Measure both head runs
+// through execute and observe the actual timers at the adapter boundary.
+type timedSelection struct {
+	slowEmptyRunner
+	timers []time.Duration
+}
+
+func (a *timedSelection) run(_ context.Context, rc *runCtx, _, only []string) (runResult, error) {
+	result := oPass
+	if rc.mutTimeout > 0 {
+		a.timers = append(a.timers, rc.goTimeout())
+		if len(a.timers) <= 2 { // first mutant fails twice, second survives
+			result = oFail
+		}
+	} else if len(only) == 0 {
+		time.Sleep(68 * time.Second)
+	} else {
+		time.Sleep(3 * time.Second)
+	}
+	return runResult{Tests: map[string]tres{"fx::TestA": {O: result}}}, nil
+}
+
+func TestLineMutantSelectionTimer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := &timedSelection{}
+		r := &runner{
+			rc:  &runCtx{opt: &options{noP2P: true, maxMutants: 2, timeout: 10 * time.Minute}},
+			rep: &report{}, ads: []adapter{a},
+			targets: []*target{{ad: a, key: "fx::TestA", unit: "fx", tr: &testReport{}}},
+		}
+		tr := &tree{dir: t.TempDir(), touched: map[string]bool{}, bl: &blobs{m: map[string][]byte{":m.go": nil}}}
+		if err := r.execute(t.Context(), tr); err != nil {
+			t.Fatal(err)
+		}
+		ms := []lineMutant{
+			{File: "m.go", Content: []byte("package fx\nconst A = 1")},
+			{File: "m.go", Content: []byte("package fx\nconst A = 2")},
+		}
+		tally, err := r.runLineMutants(t.Context(), tr, r.targets, ms)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tally.killed != 1 || tally.survived != 1 {
+			t.Fatalf("killed %d, survived %d, want one of each", tally.killed, tally.survived)
+		}
+		// The survivor triggers a full-package baseline, which keeps the long timer.
+		want := []time.Duration{12 * time.Second, 12 * time.Second, 12 * time.Second, 272 * time.Second}
+		if !slices.Equal(a.timers, want) {
+			t.Errorf("selected mutant and full recheck timers = %v, want %v", a.timers, want)
+		}
+	})
+}
+
 // --timeout is only the outer budget. For every (--timeout, head run) pair
 // the pass either skips as inconclusive, naming the budget one mutant run
 // needs, or runs with a go timer of max(goTimeoutMin, 4 x head) whose
@@ -1351,5 +1566,16 @@ func TestBaseTestFuncsLeavesTestsUncreditedWhenGoListFails(t *testing.T) {
 	r.rc.iso.bins["go"] = filepath.Join(f.dir, "missing-go")
 	if got := r.baseTestFuncs(context.Background(), "pkg"); len(got) != 0 {
 		t.Errorf("baseTestFuncs = %v after go list failed, want no eligible tests", got)
+	}
+}
+
+func TestClassifyEquivalenceWordSize(t *testing.T) {
+	src := []byte("package fx\nconst width = 32 << (^uint(0) >> 63)\nfunc F(x uint) uint {\n if x > width { return 64 }\n return x\n}\n")
+	m := lineMutant{Line: 4, Column: 7, Op: "comparison/gt-to-ge", From: ">", To: ">="}
+	for _, arch := range []string{"386", "amd64", "unknown"} {
+		got, _ := classifyEquivalence(src, m, types.SizesFor("gc", arch))
+		if (got == equivalenceProven) != (arch == "amd64") {
+			t.Errorf("arch %s: got %q", arch, got)
+		}
 	}
 }

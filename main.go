@@ -926,6 +926,9 @@ func writeHuman(out io.Writer, r *report) {
 		if f.Test != "" {
 			loc += " " + f.Test
 		}
+		if f.Equivalence != "" {
+			loc += fmt.Sprintf(" [%s, %s]", f.Equivalence, f.EquivalenceReason)
+		}
 		fmt.Fprintf(w, "  finding %s %s: %s\n", f.Detector, loc, f.Text)
 	}
 	// One line per failed policy rule, naming the files and the exempt marker.

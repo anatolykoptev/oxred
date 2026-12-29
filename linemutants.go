@@ -30,6 +30,7 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"go/types"
 	"io"
 	"os"
 	"path/filepath"
@@ -575,11 +576,33 @@ func (r *runner) lineMutants(ctx context.Context, t *tree) error {
 	r.lineMutantsNote(lineMutantsResult(tally, r.rc.opt.maxMutants, unreadable))
 	r.lineMutantDynamicNote()
 	open := map[string]bool{} // file:line of a mutant that still survives
+	checkedDirs := map[string]bool{}
 	for _, m := range tally.survivors {
 		open[fmt.Sprintf("%s:%d", m.File, m.Line)] = true
 		r.add("surviving_mutant", m.File, m.Line, "", fmt.Sprintf("%s: %s to %s", m.Op, m.From, m.To),
 			"no diff-derived test fails when this line is changed this way")
-		r.rep.Findings[len(r.rep.Findings)-1].Review = true
+		f := &r.rep.Findings[len(r.rep.Findings)-1]
+		f.Review = true
+		// Read the original blob. The working tree may still hold a variant.
+		if !boundaryMutant(m) {
+			continue
+		}
+		if src, ok := r.rc.bl.get(ctx, r.rc.head, m.File); ok {
+			bc := r.buildContext(ctx, filepath.Dir(m.File))
+			if bc == nil {
+				continue
+			}
+			f.Equivalence, f.EquivalenceReason = classifyEquivalence(src, m, types.SizesFor(bc.Compiler, bc.GOARCH))
+			if f.Equivalence == equivalenceProven {
+				dir := filepath.Dir(m.File)
+				if _, seen := checkedDirs[dir]; !seen {
+					checkedDirs[dir] = t.predeclaredNamesIntact(ctx, dir)
+				}
+				if !checkedDirs[dir] {
+					f.Equivalence, f.EquivalenceReason = "", ""
+				}
+			}
+		}
 	}
 	r.duplicateNotes(tally.byExisting, open)
 	return nil
@@ -763,7 +786,12 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 	// whole-package rechecks included, outlives start + --timeout
 	// (procTimeout clamps each command's termination deadline to it).
 	start := time.Now()
+	// The second head run includes every target in only. Unrelated tests
+	// in the whole package can take minutes and do not run here.
 	r.rc.mutTimeout = r.lineMutRunTimeout()
+	if r.selectedRun > 0 {
+		r.rc.mutTimeout = scaledMutTimeout(r.selectedRun)
+	}
 	r.rc.passDeadline = start.Add(r.rc.opt.timeout)
 	defer func() { r.rc.mutTimeout, r.rc.passDeadline = 0, time.Time{} }()
 	for _, i := range sampleIdx(len(ms), r.rc.opt.maxMutants) {
@@ -800,6 +828,7 @@ func (r *runner) runLineMutants(ctx context.Context, t *tree, ts []*target, ms [
 			tl.survivors = append(tl.survivors, m)
 		}
 	}
+	r.rc.mutTimeout = r.lineMutRunTimeout()
 	err := r.recheckSurvivors(ctx, t, ts, start, &tl)
 	tl.survived = len(tl.survivors)
 	return tl, err
@@ -928,6 +957,22 @@ func (r *runner) existingPassing(ctx context.Context, head runResult) map[string
 	return out
 }
 
+func (r *runner) fileContext(ctx context.Context, unit, ref string) *build.Context {
+	c := r.buildContext(ctx, unit)
+	if c == nil {
+		return nil
+	}
+	ctxt := *c // copy: the cached context is shared, OpenFile is per call
+	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
+		b, ok := r.rc.bl.get(ctx, ref, path)
+		if !ok {
+			return nil, os.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(b)), nil
+	}
+	return &ctxt
+}
+
 // baseTestFuncs: the top-level function names of the merge-base _test.go
 // files of a Go package dir that build under this run's build context
 // (GOOS/GOARCH/cgo and build tags, as `go list` reports them for the
@@ -936,17 +981,9 @@ func (r *runner) existingPassing(ctx context.Context, head runResult) map[string
 // leaves the unit's tests ineligible for existing-test credit.
 func (r *runner) baseTestFuncs(ctx context.Context, unit string) map[string]bool {
 	out := map[string]bool{}
-	c := r.buildContext(ctx, unit)
-	if c == nil {
+	ctxt := r.fileContext(ctx, unit, r.rc.mb)
+	if ctxt == nil {
 		return out
-	}
-	ctxt := *c // copy: the cached context is shared, OpenFile is per call
-	ctxt.OpenFile = func(path string) (io.ReadCloser, error) {
-		b, ok := r.rc.bl.get(ctx, r.rc.mb, path)
-		if !ok {
-			return nil, os.ErrNotExist
-		}
-		return io.NopCloser(bytes.NewReader(b)), nil
 	}
 	for _, f := range r.rc.bl.list(ctx, r.rc.mb, unit) {
 		if !strings.HasSuffix(f, "_test.go") || filepath.Dir(f) != unit {
@@ -1041,15 +1078,20 @@ const (
 // under a mutant.
 const lineMutTimeoutFactor = 4
 
-// lineMutRunTimeout is one mutant run's go test -timeout:
+// lineMutRunTimeout sizes the pass budget check and whole-package rechecks.
+func (r *runner) lineMutRunTimeout() time.Duration {
+	return scaledMutTimeout(r.headRun)
+}
+
+// scaledMutTimeout is one mutant run's go test -timeout:
 // max(goTimeoutMin, lineMutTimeoutFactor x the head run's measured wall
 // time), derived from the head run only, like the baseline-scaled timeouts
 // of Stryker (timeoutFactor) and PIT (timeoutFactor + timeoutConstant).
 // --timeout never caps it: lineMutants skips the pass when the run's
 // termination deadline (procTimeout, this plus runGrace) does not fit in
 // --timeout. docs/limits.md.
-func (r *runner) lineMutRunTimeout() time.Duration {
-	return max(goTimeoutMin, time.Duration(float64(r.headRun)*lineMutTimeoutFactor))
+func scaledMutTimeout(head time.Duration) time.Duration {
+	return max(goTimeoutMin, head*lineMutTimeoutFactor)
 }
 
 // lineMutKind is a target's outcome in a line mutant run: its own verdict,

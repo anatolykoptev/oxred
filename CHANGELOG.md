@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.15](https://github.com/anatolykoptev/oxred/compare/v0.2.14...v0.2.15) (2026-12-28)
+
+
+### Performance
+
+* match Go mutation timeouts to test scope and restore APFS cloning ([#168](https://github.com/anatolykoptev/oxred/issues/168)) ([d21c751](https://github.com/anatolykoptev/oxred/commit/d21c751d857ac579cae59fe69eb99d2d7ff1991a))
+
+## [0.2.14](https://github.com/anatolykoptev/oxred/compare/v0.2.13...v0.2.14) (2026-12-26)
+
+
+### Added
+
+* report Go child coverage, per-test execution and equivalent mutation candidates ([#166](https://github.com/anatolykoptev/oxred/issues/166)) ([5d47f5d](https://github.com/anatolykoptev/oxred/commit/5d47f5dac9a100affd2894e410203a0a22cf8b3e))
+
 ## [0.2.13](https://github.com/anatolykoptev/oxred/compare/v0.2.12...v0.2.13) (2026-12-15)
 
 

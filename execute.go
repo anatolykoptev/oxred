@@ -666,10 +666,11 @@ func (r *runner) execute(ctx context.Context, t *tree) error {
 	}
 	hB := time.Now()
 	headB, err := r.runVariant(ctx, t, hov, units, onlyB)
-	r.headRun = max(r.headRun, time.Since(hB))
 	if err != nil {
 		return err
 	}
+	r.selectedRun = time.Since(hB)
+	r.headRun = max(r.headRun, r.selectedRun)
 	for _, k := range regress {
 		u, n := splitKey(k)
 		if headB.get(k, u).O == oFail {

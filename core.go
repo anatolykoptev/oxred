@@ -63,7 +63,8 @@ type runCtx struct {
 	// default. The process-group kill of those runs gets runGrace on top.
 	mutTimeout time.Duration
 	// passDeadline: the absolute end of the line mutant pass (start +
-	// --timeout); zero outside it. No test command of the pass outlives it.
+	// --timeout) or of the per-test coverage pass (coverPerTest); zero outside
+	// them. No test command of the pass outlives it.
 	passDeadline time.Time
 	// tsFallback is the root of the pinned TypeScript install passed to
 	// tsparse.cjs when the clone's own typescript has no JS compiler API;
@@ -166,6 +167,9 @@ type testReport struct {
 	Base            []variantOutcome `json:"base,omitempty"`
 	ReadsProdSource bool             `json:"reads_prod_source,omitempty"`
 	Exempt          bool             `json:"exempt,omitempty"`
+	// Executed: the changed lines this test alone executes (coverPerTest).
+	// Absent when not measured, empty when measured without a hit.
+	Executed []uncoveredFile `json:"executed,omitzero"`
 	// env: an INCONCLUSIVE verdict that is an environment gap (a missing link
 	// or module), not a revert that does not build. Typed evidence for the
 	// run's reason class; never serialised.
@@ -187,6 +191,10 @@ type finding struct {
 	// Review: a line-level detector that cannot judge assertion strength;
 	// it asks a human to review the delta and never changes the verdict.
 	Review bool `json:"review_only,omitempty"`
+	// Equivalence annotates a surviving Go mutant. A candidate still needs
+	// review. These optional annotations never alter the raw counts or gates.
+	Equivalence       string `json:"equivalence,omitempty"`
+	EquivalenceReason string `json:"equivalence_reason,omitempty"`
 	// Gates: the detector is in --fail-on and turned a RED into FLAGGED.
 	Gates bool `json:"gates,omitempty"`
 }
@@ -235,9 +243,19 @@ type coverageReport struct {
 	Covered   int    `json:"covered"`
 	Total     int    `json:"total"`
 	Reason    string `json:"reason,omitempty"`
+	// PerTest: present only when OXRED_TEST_COVERAGE=1 asked for it.
+	PerTest *perTestReport `json:"per_test,omitempty"`
 }
 
-// uncoveredFile is one file with its uncovered changed lines, ascending.
+// perTestReport counts the per-test coverage pass: Eligible passing Go tests,
+// Measured the ones with a valid profile of their own, zero hits included.
+type perTestReport struct {
+	Eligible int `json:"eligible"`
+	Measured int `json:"measured"`
+}
+
+// uncoveredFile is one file with some of its changed lines, ascending: the
+// uncovered ones, or those one test executed (testReport.Executed).
 type uncoveredFile struct {
 	File  string `json:"file"`
 	Lines []int  `json:"lines"`
@@ -333,8 +351,10 @@ type runner struct {
 	shape   shapeOracle       // what the change introduced, for API-shape failures
 	baseCfg map[string][]byte // runner config at the merge-base, for revert variants
 	// headRun: the measured wall time of the head runs, the scale of the line
-	// mutant pass's per-mutant-run timeout (docs/limits.md).
+	// mutant pass's full-package timeout and budget check (docs/limits.md).
 	headRun time.Duration
+	// The second head run sizes filtered mutant runs and confirmations.
+	selectedRun time.Duration
 	// buildCtxCache: module root -> the build context `go list` reports for
 	// this run (see buildContext); a nil context means the query failed and
 	// the tag filter is skipped for that module.

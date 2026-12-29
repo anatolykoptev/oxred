@@ -77,7 +77,19 @@ recheck, gives this test no credit. Neither does a package timeout without
 an individual failure. If every mutant survives or the pass is disabled
 with `--no-line-mutants`, the original verdict stands. Environment gaps,
 `NOT_RED`, `BUILD_ONLY` and all other verdicts are unchanged. Survivor
-findings still gate only through `--fail-on surviving_mutant`.
+findings still gate only through `--fail-on surviving_mutant`. The optional
+`findings[].equivalence` field distinguishes a statically established
+`equivalent` mutation from a `candidate` for review. The adjacent
+`equivalence_reason` gives a short identifier for the rule. Omitted fields
+mean no conclusion. `line_mutants.survived` includes both categories.
+
+With `OXRED_TEST_COVERAGE=1`, `coverage.per_test.eligible` counts the passing
+Go tests in scope and `measured` counts valid isolated profiles. When the
+pass runs, a measured test has an `executed` array of records such as
+`{"file":"calc.go","lines":[7,9]}`. An empty array means no attributable
+changed lines. An absent field means the test was not measured. Identify
+a test by its adapter, unit and name. The [coverage procedure](how-it-decides.md#individual-go-test-executions)
+describes the bounds and exclusions.
 
 ## JSON shape
 

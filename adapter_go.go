@@ -305,19 +305,19 @@ func (g goAdapter) run(ctx context.Context, rc *runCtx, units []string, only []s
 	return res, nil
 }
 
-// cover runs the head-passing tests of the units with coverage on, at head.
-// -coverpkg names the import paths of the packages of the changed Go
-// production files, so the profile covers them even when the tests live in
-// another package. The profile is a regular file under rc.iso.tmp (writable
-// inside the sandbox, outside the clone): -coverprofile=/dev/fd/3 fails
-// with "permission denied". Its keys are matched only against the exact
-// trusted import-path/file.go keys built here.
-func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, prod map[string][]int) (coverResult, error) {
-	wanted := map[string][]string{} // unit -> names
-	for _, k := range only {
-		u, n := splitKey(k)
-		wanted[u] = append(wanted[u], n)
-	}
+// goCoverPlan is what a coverage run needs besides the tests to run. All of
+// it comes from the diff and the clone's go.mod files, never from a report.
+type goCoverPlan struct {
+	roots   []string            // module roots, sorted
+	units   map[string][]string // module root -> its test packages, sorted
+	modPath map[string]string
+	pkgs    map[string][]string // module root -> import paths of its changed packages
+	filter  coverFilter
+}
+
+// newGoCoverPlan plans the coverage of prod by the tests of units. A
+// non-empty reason says why it cannot be measured.
+func newGoCoverPlan(rc *runCtx, units []string, prod map[string][]int) (plan goCoverPlan, reason string) {
 	byMod := map[string][]string{}
 	modPath := map[string]string{}
 	for _, u := range units {
@@ -326,7 +326,7 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 		}
 		root, mp, err := goModule(rc.wt, u)
 		if err != nil {
-			return coverResult{Reason: "coverage unavailable: no Go module for a test package"}, nil
+			return plan, "coverage unavailable: no Go module for a test package"
 		}
 		byMod[root] = append(byMod[root], u)
 		modPath[root] = mp
@@ -339,41 +339,89 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 		pkg := filepath.Dir(p)
 		root, mp, err := goModule(rc.wt, pkg)
 		if err != nil {
-			return coverResult{Reason: "coverage unavailable: no Go module for a changed production file"}, nil
+			return plan, "coverage unavailable: no Go module for a changed production file"
 		}
 		full := filepath.Join(rc.wt, pkg)
 		ip := importPath(root, mp, full)
 		ipToRel[ip] = repoDir(rc.wt, root, full)
 		profileKey := ip + "/" + filepath.Base(p)
 		if prev, exists := expected[profileKey]; exists && prev != p {
-			return coverResult{Reason: "coverage unavailable: ambiguous Go package keys"}, nil
+			return plan, "coverage unavailable: ambiguous Go package keys"
 		}
 		expected[profileKey] = p
 	}
-	filter := coverFilter{keys: expected, lines: prod}
-	var cmds []string
-	cov := map[string]map[int]bool{}
-	var roots []string
-	for root := range byMod {
-		roots = append(roots, root)
-	}
-	sort.Strings(roots)
-	for i, root := range roots {
-		us := byMod[root]
+	plan = goCoverPlan{units: byMod, modPath: modPath, pkgs: map[string][]string{}, filter: coverFilter{keys: expected, lines: prod}}
+	for root, us := range byMod {
+		plan.roots = append(plan.roots, root)
 		sort.Strings(us)
-		var ips []string
 		for ip := range ipToRel {
 			if ip == modPath[root] || strings.HasPrefix(ip, modPath[root]+"/") {
-				ips = append(ips, ip)
+				plan.pkgs[root] = append(plan.pkgs[root], ip)
 			}
 		}
-		if len(ips) == 0 {
+		sort.Strings(plan.pkgs[root])
+	}
+	sort.Strings(plan.roots)
+	return plan, ""
+}
+
+// run executes the tests matching pattern in units us of the module at root
+// with coverage on, and returns the command it ran. -coverpkg names the
+// import paths of the packages of the changed Go production files, so the
+// profile covers them even when the tests live in another package. The
+// profile is a regular file under rc.iso.tmp (writable inside the sandbox,
+// outside the clone): -coverprofile=/dev/fd/3 fails with "permission denied".
+func (p goCoverPlan) run(ctx context.Context, rc *runCtx, root string, us []string, pattern, prof, overlay string, extra ...string) (procResult, string, error) {
+	args := []string{"test"}
+	if overlay != "" {
+		args = append(args, "-overlay="+overlay)
+	}
+	args = append(args, extra...)
+	args = append(args, "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String(),
+		"-coverpkg="+strings.Join(p.pkgs[root], ","))
+	args = append(args, goBuildFlags(rc)...)
+	args = append(args, "-run", pattern, "-coverprofile="+prof)
+	for _, u := range us {
+		pkgArg := "."
+		if rel, _ := filepath.Rel(root, filepath.Join(rc.wt, u)); rel != "." {
+			pkgArg = "./" + filepath.ToSlash(rel)
+		}
+		args = append(args, pkgArg)
+	}
+	pr, err := rc.execTest(ctx, root, false, "go", args...)
+	return pr, "go " + strings.Join(args, " "), err
+}
+
+// read parses the profile of a run. Its keys are matched only against the
+// exact trusted import-path/file.go keys of the plan.
+func (p goCoverPlan) read(ctx context.Context, rc *runCtx, prof string, startup bool) (map[string]map[int]bool, error) {
+	return readAndParseReport(ctx, prof, rc.iso.tmp, func(pctx context.Context, data []byte) (map[string]map[int]bool, error) {
+		return parseGoBlocks(pctx, data, p.filter, startup)
+	})
+}
+
+// cover runs the head-passing tests of the units with coverage on, at head.
+// An overlay adds the counters of test binaries the tests re-execute
+// (gochildcover.go). Run each module just once, including when an
+// instrumented test fails.
+func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, prod map[string][]int) (coverResult, error) {
+	wanted := map[string][]string{} // unit -> names
+	for _, k := range only {
+		u, n := splitKey(k)
+		wanted[u] = append(wanted[u], n)
+	}
+	plan, reason := newGoCoverPlan(rc, units, prod)
+	if reason != "" {
+		return coverResult{Reason: reason}, nil
+	}
+	var partial string
+	var cmds []string
+	cov := map[string]map[int]bool{}
+	for i, root := range plan.roots {
+		us := plan.units[root]
+		if len(plan.pkgs[root]) == 0 {
 			continue // no changed production package in this module
 		}
-		sort.Strings(ips)
-		args := []string{"test", "-covermode=set", "-count=1", "-vet=off", "-timeout", rc.goTimeout().String(),
-			"-coverpkg=" + strings.Join(ips, ",")}
-		args = append(args, goBuildFlags(rc)...)
 		names := map[string]bool{}
 		for _, u := range us {
 			for _, n := range wanted[u] {
@@ -388,27 +436,23 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 			ns = append(ns, n)
 		}
 		sort.Strings(ns)
-		args = append(args, "-run", "^("+strings.Join(ns, "|")+")$")
 		prof := filepath.Join(rc.iso.tmp, fmt.Sprintf("oxred-cover-go-%d.out", i))
-		args = append(args, "-coverprofile="+prof)
-		for _, u := range us {
-			pkgArg := "."
-			if rel, _ := filepath.Rel(root, filepath.Join(rc.wt, u)); rel != "." {
-				pkgArg = "./" + filepath.ToSlash(rel)
-			}
-			args = append(args, pkgArg)
+		dir, overlay, complete := goChildCoverOverlay(ctx, rc, us, wanted)
+		if !complete {
+			partial = "subprocess instrumentation unavailable for some Go test packages"
 		}
-		cmds = append(cmds, "go "+strings.Join(args, " "))
-		pr, err := rc.execTest(ctx, root, false, "go", args...)
+		pr, cmd, err := plan.run(ctx, rc, root, us, "^("+strings.Join(ns, "|")+")$", prof, overlay)
+		cmds = append(cmds, cmd)
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+		}
 		if err != nil {
 			return coverResult{Cmd: strings.Join(cmds, " ; ")}, err
 		}
 		if pr.Exit != 0 {
 			return coverResult{Reason: fmt.Sprintf("go test failed under coverage (exit %d)", pr.Exit), Cmd: strings.Join(cmds, " ; ")}, nil
 		}
-		m, perr := readAndParseReport(ctx, prof, rc.iso.tmp, func(pctx context.Context, data []byte) (map[string]map[int]bool, error) {
-			return parseGoCover(pctx, data, filter)
-		})
+		m, perr := plan.read(ctx, rc, prof, false)
 		if perr != nil {
 			if ctx.Err() != nil {
 				return coverResult{Cmd: strings.Join(cmds, " ; ")}, ctx.Err()
@@ -420,7 +464,7 @@ func (g goAdapter) cover(ctx context.Context, rc *runCtx, units, only []string, 
 	if len(cmds) == 0 {
 		return coverResult{Reason: "no test unit of the targets shares a module with the changed production files"}, nil
 	}
-	return coverResult{Lines: cov, Cmd: strings.Join(cmds, " ; ")}, nil
+	return coverResult{Lines: cov, Reason: partial, Cmd: strings.Join(cmds, " ; ")}, nil
 }
 
 func firstLines(s string, n int) string {
