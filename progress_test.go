@@ -7,10 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"syscall"
@@ -114,6 +115,13 @@ func TestProgressBoundedFixedMetadata(t *testing.T) {
 		s.emit("command", "begin", nil)
 	}
 	p.close()
+	// Production deliberately bounds shutdown. This regular-file test can
+	// wait for actual flush without assuming 2K writes finish in 100ms.
+	select {
+	case <-p.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fixture writer did not finish")
+	}
 	rows := readProgress(t, path)
 	if n := len(rows); n == 0 || n > maxProgressEvents || rows[n-1].Stage != "limit" {
 		t.Fatalf("missing terminal limit (%d)", n)
@@ -189,8 +197,80 @@ printf %s "$TEST_MARK"; printf %s "$1" >&2; : > "$3"; exec sleep 30`, "fixture",
 	}
 }
 
-// Compare the CLI's complete normalized report, not only its exit code.
-// The same fixture is checked twice; total elapsed time is not a verdict.
+// The two real coverage commands differ even for identical runs. Only
+// normalize the mktemp nonces of exact flags under the actual run root,
+// and preserve their identity relationships. Full argv, order, whitespace,
+// other paths, profile indices, statuses and all other fields must match.
+func comparableProgressReport(t *testing.T, r report) []byte {
+	t.Helper()
+	prefix := filepath.Join(canonPath(os.TempDir()), runPrefix)
+	overlay := regexp.MustCompile("^(-overlay=" + regexp.QuoteMeta(prefix) + `)([0-9]+)(/tmp/oxredgochild)([0-9]+)(/overlay\.json)$`)
+	profile := regexp.MustCompile("^(-coverprofile=" + regexp.QuoteMeta(prefix) + `)([0-9]+)(/tmp/oxred-cover-go-[0-9]+\.out)$`)
+	runs, children := map[string]string{}, map[string]string{}
+	rank := func(m map[string]string, key string) string {
+		if m[key] == "" {
+			m[key] = fmt.Sprintf("<nonce-%d>", len(m)+1)
+		}
+		return m[key]
+	}
+	r.Commands = append([]string(nil), r.Commands...)
+	for i, c := range r.Commands {
+		if !strings.HasPrefix(c, "[coverage] go test ") {
+			continue
+		}
+		words := strings.Split(c, " ")
+		for j, w := range words {
+			if m := overlay.FindStringSubmatch(w); m != nil {
+				words[j] = m[1] + rank(runs, m[2]) + m[3] + rank(children, m[2]+"/"+m[4]) + m[5]
+			} else if m := profile.FindStringSubmatch(w); m != nil {
+				words[j] = m[1] + rank(runs, m[2]) + m[3]
+			}
+		}
+		r.Commands[i] = strings.Join(words, " ")
+	}
+	r.DurationS = 0
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestProgressComparisonRejectsRealChanges(t *testing.T) {
+	root := filepath.Join(canonPath(os.TempDir()), runPrefix)
+	makeReport := func(run, child string) report {
+		base := root + run + "/tmp/"
+		return report{Verdict: "RED", ExitCode: 0, Commands: []string{"[head] go test .", "[coverage] go test -overlay=" + base + "oxredgochild" + child + "/overlay.json -covermode=set -coverprofile=" + base + "oxred-cover-go-0.out ."}}
+	}
+	baseline := comparableProgressReport(t, makeReport("101", "202"))
+	compare := func(mutate func(*report)) bool {
+		candidate := makeReport("303", "404")
+		mutate(&candidate)
+		return bytes.Equal(baseline, comparableProgressReport(t, candidate))
+	}
+	if !compare(func(*report) {}) {
+		t.Fatal("two fixture-only nonces should normalize")
+	}
+	for label, change := range map[string]func(*report){
+		"argument": func(r *report) {
+			r.Commands[1] = strings.Replace(r.Commands[1], "-covermode=set", "-covermode=count", 1)
+		},
+		"path": func(r *report) {
+			r.Commands[1] = strings.Replace(r.Commands[1], "oxred-cover-go-0.out", "oxred-cover-go-1.out", 1)
+		},
+		"non-matching-run": func(r *report) {
+			r.Commands[1] = strings.Replace(r.Commands[1], "-coverprofile="+root+"303", "-coverprofile="+root+"999", 1)
+		},
+		"order":   func(r *report) { r.Commands[0], r.Commands[1] = r.Commands[1], r.Commands[0] },
+		"count":   func(r *report) { r.Commands = r.Commands[:1] },
+		"exit":    func(r *report) { r.ExitCode = 1 },
+		"verdict": func(r *report) { r.Verdict = "NOT_RED" },
+	} {
+		if compare(change) {
+			t.Errorf("normalization concealed %s", label)
+		}
+	}
+}
 func TestProgressPreservesRunOutcomes(t *testing.T) {
 	for _, c := range []struct{ want, body string }{
 		{"RED", "if Value()!=2{t.Fatal(123)}"},
@@ -205,11 +285,10 @@ func TestProgressPreservesRunOutcomes(t *testing.T) {
 			if plain.Verdict != c.want || with.Verdict != c.want {
 				t.Fatalf("verdicts %s/%s want %s", plain.Verdict, with.Verdict, c.want)
 			}
-			plain.DurationS, with.DurationS = 0, 0
-			a, _ := json.Marshal(plain)
-			b, _ := json.Marshal(with)
+			a := comparableProgressReport(t, *plain)
+			b := comparableProgressReport(t, *with)
 			if !bytes.Equal(a, b) {
-				t.Fatalf("report mismatch after removing elapsed time:\n%s\n%s", a, b)
+				t.Fatalf("report mismatch after normalizing duration and fixture-only nonces:\n%s\n%s", a, b)
 			}
 			rows := readProgress(t, path)
 			if rows[0].Stage != "lock" || rows[0].Edge != "begin" || rows[len(rows)-1].Exit == nil || *rows[len(rows)-1].Exit != with.ExitCode {
@@ -286,13 +365,14 @@ func TestProgressBlockedWriterNeverHoldsCommandOrShutdown(t *testing.T) {
 	}
 	finished := make(chan error, 1)
 	go func() {
-		// Fill the entire event budget while the diagnostic writer is stuck.
-		for i := 0; i < maxProgressEvents+10; i++ {
-			scope.emit("command", "begin", nil)
-		}
+		// Exercise a command while the stuck writer still has event budget.
 		res, err := runProc(ctx, "", []string{"PATH=/usr/bin:/bin"}, time.Second, "true")
 		if err == nil && res.Exit != 0 {
 			err = errors.New("wrong process exit")
+		}
+		// Exhaust the budget too without releasing the worker.
+		for i := 0; i < maxProgressEvents+10; i++ {
+			scope.emit("command", "begin", nil)
 		}
 		p.close()
 		finished <- err
