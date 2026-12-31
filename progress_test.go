@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -213,7 +214,7 @@ func comparableProgressReport(t *testing.T, r report) []byte {
 		}
 		return m[key]
 	}
-	r.Commands = append([]string(nil), r.Commands...)
+	r.Commands = slices.Clone(r.Commands)
 	for i, c := range r.Commands {
 		if !strings.HasPrefix(c, "[coverage] go test ") {
 			continue
