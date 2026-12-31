@@ -73,7 +73,7 @@ type runMeta struct {
 type runFlagVals struct {
 	prod, links, exempt, vargs, lports multi
 	publish                            multi
-	failOn, historyFile                string
+	failOn, historyFile, progressFile  string
 	noHistory                          bool
 }
 
@@ -100,6 +100,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "timeout per test command (TERM to the process group, KILL 30s later)")
 	fs.IntVar(&o.maxMutants, "max-mutants", 16, "cap on single-unit reverts in the last fallback and on the line mutants of the changed Go lines (each pass capped separately)")
 	fs.StringVar(&v.failOn, "fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
+	fs.StringVar(&v.progressFile, "progress-jsonl", "", "write bounded diagnostic stage events to a new absolute file in an owner-private directory (no arguments or test output)")
 	fs.StringVar(&o.jsonOut, "json", "", "write the JSON summary to this file instead of stdout")
 	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base PASS_TO_PASS run: turns off the REGRESSION gate and the runner-side unidentified-test check (the report explains which gates are off)")
 	fs.BoolVar(&o.noCoverage, "no-coverage", false, "skip the coverage run of the changed lines")
@@ -114,7 +115,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	return fs
 }
 
-func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
+func runMain(args []string, stdout, stderr io.Writer, meta runMeta) (finalCode int) {
 	o := &options{args: append([]string(nil), args...), trigger: meta.trigger, prevHead: meta.prevHead, recordRepo: meta.repo, recordPR: meta.pr}
 	if wd, err := os.Getwd(); err == nil {
 		o.cwd = wd
@@ -175,7 +176,17 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr, fv.publish...) {
 		return exitCodes["USAGE"]
 	}
+	progress, err := openProgress(fv.progressFile, o.jsonOut, fv.historyFile, fv.publish)
+	if err != nil {
+		fmt.Fprintln(stderr, "oxred:", err)
+		return exitCodes["USAGE"]
+	}
+	defer progress.close(stderr)
+	scope := progressScope{p: progress, stage: "lock"}
+	defer func() { scope.stage = "finish"; scope.emit("run", "end", &finalCode) }()
+	scope.emit("stage", "begin", nil)
 	unlock, slot, err := lockHost(stderr, o.repo)
+	scope.emit("stage", "end", nil)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred: lock:", err)
 		if !fv.noHistory {
@@ -190,6 +201,9 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if progress != nil {
+		ctx = context.WithValue(ctx, progressKey{}, scope)
+	}
 	rep, err := run(ctx, o)
 	if err != nil {
 		var ue usageError

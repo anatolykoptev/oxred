@@ -69,7 +69,17 @@ func runProc(ctx context.Context, dir string, env []string, timeout time.Duratio
 
 // runProcReport is runProc with, when report is set, a pipe on fd 3 whose
 // content lands in procResult.Report.
-func runProcReport(ctx context.Context, dir string, env []string, timeout time.Duration, report bool, name string, args ...string) (procResult, error) {
+func runProcReport(ctx context.Context, dir string, env []string, timeout time.Duration, report bool, name string, args ...string) (result procResult, runErr error) {
+	if scope := scopeOf(ctx); scope.p != nil {
+		scope.emit("command", "begin", nil)
+		defer func() {
+			if runErr != nil {
+				scope.emit("command", "end", nil)
+				return
+			}
+			scope.emit("command", "end", &result.Exit)
+		}()
+	}
 	full := append([]string{"-n", "10", name}, args...)
 	cmd := exec.Command("nice", full...)
 	cmd.Dir = dir

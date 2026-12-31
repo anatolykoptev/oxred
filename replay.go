@@ -34,8 +34,8 @@ var runFlagClass = map[string]argClass{
 	"json": argReplaced, "history": argReplaced, "no-history": argReplaced,
 	// --publish is the caller's post-run copy target, not part of the run:
 	// recheck drops it and keeps the history check to its own paths.
-	"publish": argReplaced,
-	"prod":    argVerbatim, "link": argLink, "holdout": argPath, "exempt": argVerbatim,
+	"publish": argReplaced, "progress-jsonl": argReplaced,
+	"prod": argVerbatim, "link": argLink, "holdout": argPath, "exempt": argVerbatim,
 	// --python stays verbatim: oxred resolves a relative interpreter inside the
 	// clone (where it rewrites editable installs), so rebasing it onto the
 	// caller's cwd would run the tests against the caller's virtualenv.
