@@ -53,6 +53,12 @@ type variant struct {
 // runVariant applies v, runs (only == nil: whole units), restores the tree.
 // Tests that vanish mid-run (a Go panic kills the binary) are rerun one by one.
 func (r *runner) runVariant(ctx context.Context, t *tree, v variant, units map[adapter][]string, only map[adapter][]string) (runResult, error) {
+	if scope := scopeOf(ctx); scope.p != nil {
+		scope.variant = variantClass(v.name)
+		ctx = context.WithValue(ctx, progressKey{}, scope)
+		scope.emit("variant", "begin", nil)
+		defer scope.emit("variant", "end", nil)
+	}
 	res := runResult{Tests: map[string]tres{}, UnitErr: map[string]string{}}
 	files := v.files
 	if v.revert && len(r.baseCfg) > 0 {

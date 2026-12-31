@@ -49,6 +49,26 @@ oxred --repo PATH --base BASE --head HEAD
 `--base` and `--head` may be any commits. oxred always compares `merge-base(BASE, HEAD)` with `HEAD`, so passing the base branch tip is fine.
 The JSON summary goes to stdout (or to `--json`), and a short human report goes to stderr.
 
+For a long check, add `--progress-jsonl /absolute/private-dir/new.jsonl`.
+Create an owner-private directory (mode 0700) on a trusted local filesystem first; use its resolved physical
+path. The new mode-0600 file starts **before** the host lock. Each JSON line
+has a sequence number, elapsed milliseconds, stage, unit and begin/end edge,
+optionally a fixed variant class and a numeric exit. There are no paths,
+arguments, test names, output, or environment values. A remaining begin
+without an end means the interval was still open at the last observation;
+a limit marker ends the stream at its cap (2,048 records / 256 KiB). A
+completed run writes its actual exit if the stream is still available. Loss
+or truncation of this optional stream is not a verdict. The final report and
+exit code retain their normal meaning.
+
+Use separate files for progress, report, history, locks and publication.
+Path validation and exclusive file creation use normal filesystem calls. Once opened, a bounded asynchronous writer keeps progress I/O off the process/lock path. At exit the CLI waits at most 100 ms for the writer, so a stalled filesystem may leave fewer records.
+Existing files, links, and non-private directories are not accepted. The ordinary history still records the original CLI arguments. Recheck
+does not replay the progress option. The descriptor is not inherited by test
+processes. With the native macOS sandbox enabled, the run cannot write into
+the progress directory. Without a sandbox, same-user code can alter files;
+never use this stream as a security or test attestation.
+
 `oxred recheck` re-runs the PRs that were flagged after a fix push and records what became of the rest; `oxred stats` then reports how each flagged PR ended and on which attempt each came clean, and breaks the runs that gave no verdict on the change down by reason (see the [CLI reference](docs/cli.md#oxred-recheck) and [run history](docs/history.md)).
 
 Only [`RED`](docs/verdicts.md#verdicts-and-exit-codes) exits with code 0.

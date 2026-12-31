@@ -472,7 +472,22 @@ func run(ctx context.Context, o *options) (*report, error) {
 		rep.Gates = noP2PGates
 	}
 	defer func() { rep.DurationS = time.Since(start).Round(time.Second).Seconds() }()
-	rep.stage = stageResolve
+	// Keep progress and the report's reason-stage on the same transitions.
+	scope := scopeOf(ctx)
+	parent := ctx
+	advance := func(stage reasonText) {
+		if rep.stage != "" {
+			scope.emit("stage", "end", nil)
+		}
+		rep.stage = stage
+		if scope.p != nil {
+			scope.stage = stageClass(stage)
+			ctx = context.WithValue(parent, progressKey{}, scope)
+			scope.emit("stage", "begin", nil)
+		}
+	}
+	defer func() { scope.emit("stage", "end", nil) }()
+	advance(stageResolve)
 	baseRef, headRef, err := resolveRefs(ctx, o)
 	if err != nil {
 		return rep, err
@@ -491,7 +506,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		return rep, err
 	}
 	rep.Head, rep.MergeBase, rep.BaseRef = head, mb, base
-	rep.stage = stageDiff
+	advance(stageDiff)
 	bl := &blobs{repo: o.repo, m: map[string][]byte{}, ok: map[string]bool{}}
 	r := &runner{rc: &runCtx{opt: o, repo: o.repo, head: head, base: base, mb: mb, bl: bl}, rep: rep, status: map[string]byte{}}
 	if r.changes, err = changedFiles(ctx, o.repo, mb, head); err != nil {
@@ -501,14 +516,14 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if err := r.classifyFiles(ctx); err != nil {
 		return rep, err
 	}
-	rep.stage = stagePolicy
+	advance(stagePolicy)
 	// The policy stage reads .oxred/policy.toml at the base commit and checks
 	// the change against it. It needs no tree, so it runs before the clone;
 	// a config that does not parse fails the run here, before any test runs.
 	if err := r.policyStage(ctx); err != nil {
 		return rep, err
 	}
-	rep.stage = stageHoldout
+	advance(stageHoldout)
 	if err := r.loadHoldout(); err != nil {
 		return rep, err
 	}
@@ -529,7 +544,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		}
 		return r.finish("NO_TESTS", "the diff changes no test file of a supported runner"), nil
 	}
-	rep.stage = stageClone
+	advance(stageClone)
 	run, err := newRunDir()
 	if err != nil {
 		return rep, err
@@ -553,7 +568,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if real, err := filepath.EvalSymlinks(t.dir); err == nil {
 		r.rc.wtReal = real
 	}
-	rep.stage = stageLink
+	advance(stageLink)
 	for _, l := range o.links {
 		name, src, _ := strings.Cut(l, "=")
 		if src == "" {
@@ -573,7 +588,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 			}
 		}
 	}
-	rep.stage = stageSetup
+	advance(stageSetup)
 	r.rc.rust = containsAdapter(r.ads, "rust")
 	if err := r.rc.prepareWrapper(ctx); err != nil {
 		return rep, err
@@ -603,7 +618,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 	if r.rc.rust {
 		rep.Setup = append(rep.Setup, cargoFetch(ctx, r.rc.iso, t.dir)...)
 	}
-	rep.stage = stageIdentify
+	advance(stageIdentify)
 	if err := r.identify(ctx); err != nil {
 		var gap *envGapError
 		if errors.As(err, &gap) {
@@ -631,7 +646,7 @@ func run(ctx context.Context, o *options) (*report, error) {
 		r.rep.Tried = append(r.rep.Tried, tried{Variant: "unidentified_tests", Result: "no test was run: the diff changes assertions oxred cannot attribute to a named test"})
 		return r.finishAs(classToolUnsupported, "UNSUPPORTED", reasonf("the change adds tests oxred cannot address (%d unidentified): %s%s; no test was run", len(static), strings.Join(why, "; "), more), ""), nil
 	}
-	rep.stage = stageExecute
+	advance(stageExecute)
 	if err := r.execute(ctx, t); err != nil {
 		var gap *envGapError
 		if errors.As(err, &gap) {
@@ -641,13 +656,13 @@ func run(ctx context.Context, o *options) (*report, error) {
 	}
 	// findings must exist before overall(): a --fail-on uncovered_change gates
 	// the verdict like every other detector
-	rep.stage = stageCoverage
+	advance(stageCoverage)
 	if err := r.coverage(ctx, t); err != nil {
 		return rep, err
 	}
 	// A confirmed line mutant kill can resolve a revert-build gap before
 	// overall() aggregates the test verdicts and applies --fail-on.
-	rep.stage = stageMutants
+	advance(stageMutants)
 	if err := r.lineMutants(ctx, t); err != nil {
 		return rep, err
 	}

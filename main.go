@@ -73,7 +73,7 @@ type runMeta struct {
 type runFlagVals struct {
 	prod, links, exempt, vargs, lports multi
 	publish                            multi
-	failOn, historyFile                string
+	failOn, historyFile, progressFile  string
 	noHistory                          bool
 }
 
@@ -100,6 +100,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	fs.DurationVar(&o.timeout, "timeout", 10*time.Minute, "timeout per test command (TERM to the process group, KILL 30s later)")
 	fs.IntVar(&o.maxMutants, "max-mutants", 16, "cap on single-unit reverts in the last fallback and on the line mutants of the changed Go lines (each pass capped separately)")
 	fs.StringVar(&v.failOn, "fail-on", "runner_config_changed", "findings that turn a RED into FLAGGED (exit 18): comma list of detectors, or none")
+	fs.StringVar(&v.progressFile, "progress-jsonl", "", "write bounded diagnostic stage events to a new absolute file in an owner-private directory (no arguments or test output)")
 	fs.StringVar(&o.jsonOut, "json", "", "write the JSON summary to this file instead of stdout")
 	fs.BoolVar(&o.noP2P, "no-p2p", false, "skip the merge-base PASS_TO_PASS run: turns off the REGRESSION gate and the runner-side unidentified-test check (the report explains which gates are off)")
 	fs.BoolVar(&o.noCoverage, "no-coverage", false, "skip the coverage run of the changed lines")
@@ -175,21 +176,34 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	if refuseAliasedPaths(o.jsonOut, fv.historyFile, fv.noHistory, stderr, fv.publish...) {
 		return exitCodes["USAGE"]
 	}
+	progress, err := openProgress(fv.progressFile, o.jsonOut, fv.historyFile, fv.publish)
+	if err != nil {
+		fmt.Fprintln(stderr, "oxred:", err)
+		return exitCodes["USAGE"]
+	}
+	defer progress.close()
+	scope := progressScope{p: progress, stage: "lock"}
+	finish := func(n int) int { progressScope{p: progress, stage: "finish"}.emit("run", "end", &n); return n }
+	scope.emit("stage", "begin", nil)
 	unlock, slot, err := lockHost(stderr, o.repo)
+	scope.emit("stage", "end", nil)
 	if err != nil {
 		fmt.Fprintln(stderr, "oxred: lock:", err)
 		if !fv.noHistory {
 			rep := &report{Tool: "oxred", Verdict: "ERROR", ExitCode: exitCodes["ERROR"], ReasonClass: classEnvSetup, brief: briefLock}
 			recordRun(stderr, fv.historyFile, o, rep)
 		}
-		return exitCodes["ERROR"]
+		return finish(exitCodes["ERROR"])
 	}
 	defer unlock()
 	if refuseHeldSlot(slot, fv.historyFile, fv.noHistory, stderr) {
-		return exitCodes["USAGE"]
+		return finish(exitCodes["USAGE"])
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if progress != nil {
+		ctx = context.WithValue(ctx, progressKey{}, scope)
+	}
 	rep, err := run(ctx, o)
 	if err != nil {
 		var ue usageError
@@ -223,7 +237,7 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	if !fv.noHistory && rep.Verdict != "USAGE" {
 		recordRun(stderr, fv.historyFile, o, rep)
 	}
-	return code
+	return finish(code)
 }
 
 // refuseAliasedPaths prints one USAGE message and returns true when --json, a
