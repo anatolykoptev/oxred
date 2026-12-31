@@ -20,12 +20,12 @@ import (
 // the descriptor, opened before the lock and before the unique run directory
 // exists. Never pass the descriptor, path, or encoder to the runner.
 type progressSink struct {
-	mu     sync.Mutex
-	f      *os.File
+	mu     sync.Mutex // Guards only the bounded, in-memory queue; never held across I/O.
+	q      chan progressEvent
+	done   chan struct{}
 	start  time.Time
 	count  int
-	size   int
-	failed bool
+	closed bool
 }
 
 const maxProgressEvents = 2048
@@ -79,6 +79,9 @@ func variantClass(name string) string {
 	}
 }
 
+// There cannot be more than maxProgressEvents sends in the sink's lifetime,
+// so a channel of that capacity can accept every event even if the worker
+// stalls on its very first write. No process timer or host lock waits for it.
 func (s progressScope) emit(unit, edge string, code *int) {
 	p := s.p
 	if p == nil {
@@ -86,37 +89,74 @@ func (s progressScope) emit(unit, edge string, code *int) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.failed || p.count >= maxProgressEvents {
+	if p.closed || p.count >= maxProgressEvents {
 		return
 	}
-	ev := progressEvent{p.count + 1, time.Since(p.start).Milliseconds(), s.stage, s.variant, unit, edge, code}
-	b, err := json.Marshal(ev)
-	if err != nil {
-		p.failed = true
-		return
+	p.count++
+	ev := progressEvent{p.count, time.Since(p.start).Milliseconds(), s.stage, s.variant, unit, edge, nil}
+	if code != nil {
+		n := *code
+		ev.Exit = &n
 	}
-	// Reserve the final record so a cutoff cannot be mistaken for a hang.
-	if p.count == maxProgressEvents-1 || p.size+len(b)+1 > maxProgressBytes-128 {
-		ev.Stage, ev.Variant, ev.Unit, ev.Edge, ev.Exit = "limit", "", "stream", "end", nil
-		b, _ = json.Marshal(ev)
-		p.count = maxProgressEvents
-	} else {
-		p.count++
+	if p.count == maxProgressEvents {
+		ev.limit()
 	}
-	b = append(b, '\n')
-	n, err := p.f.Write(b)
-	p.size += n
-	if n != len(b) || err != nil {
-		p.failed = true
-	}
+	p.q <- ev
 }
 
-func (p *progressSink) close(stderr io.Writer) {
+func (e *progressEvent) limit() {
+	e.Stage, e.Variant, e.Unit, e.Edge, e.Exit = "limit", "", "stream", "end", nil
+}
+
+func startProgress(w io.WriteCloser) *progressSink {
+	p := &progressSink{q: make(chan progressEvent, maxProgressEvents), done: make(chan struct{}), start: time.Now()}
+	go func() {
+		defer close(p.done)
+		defer w.Close()
+		size := 0
+		for ev := range p.q {
+			b, err := json.Marshal(ev)
+			if err != nil {
+				return
+			}
+			if size+len(b)+1 > maxProgressBytes-128 {
+				ev.limit()
+				b, _ = json.Marshal(ev)
+			}
+			b = append(b, '\n')
+			n, err := w.Write(b)
+			if err != nil || n != len(b) {
+				return
+			}
+			size += n
+			if ev.Stage == "limit" {
+				return
+			}
+		}
+	}()
+	return p
+}
+
+const progressDrain = 100 * time.Millisecond
+
+// The optional stream may be lost if a local filesystem stops responding.
+// Do not wait forever, and do not close a descriptor under an outstanding
+// write. Its worker owns Close and an exiting CLI releases it at process exit.
+func (p *progressSink) close() {
 	if p == nil {
 		return
 	}
-	if err := p.f.Close(); err != nil || p.failed {
-		fmt.Fprintln(stderr, "oxred: progress file incomplete; the run verdict is unaffected")
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		close(p.q)
+	}
+	p.mu.Unlock()
+	timer := time.NewTimer(progressDrain)
+	defer timer.Stop()
+	select {
+	case <-p.done:
+	case <-timer.C:
 	}
 }
 
@@ -194,5 +234,5 @@ func openProgress(path, jsonOut, history string, publish []string) (*progressSin
 		}
 		return nil, bad
 	}
-	return &progressSink{f: f, start: time.Now()}, nil
+	return startProgress(f), nil
 }

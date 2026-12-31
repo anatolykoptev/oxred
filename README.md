@@ -50,7 +50,7 @@ oxred --repo PATH --base BASE --head HEAD
 The JSON summary goes to stdout (or to `--json`), and a short human report goes to stderr.
 
 For a long check, add `--progress-jsonl /absolute/private-dir/new.jsonl`.
-Create an owner-private directory (mode 0700) first; use its resolved physical
+Create an owner-private directory (mode 0700) on a trusted local filesystem first; use its resolved physical
 path. The new mode-0600 file starts **before** the host lock. Each JSON line
 has a sequence number, elapsed milliseconds, stage, unit and begin/end edge,
 optionally a fixed variant class and a numeric exit. There are no paths,
@@ -62,7 +62,8 @@ or truncation of this optional stream is not a verdict. The final report and
 exit code retain their normal meaning.
 
 Use separate files for progress, report, history, locks and publication.
-Existing files, links, and non-private directories are not accepted. Recheck
+Path validation and exclusive file creation use normal filesystem calls. Once opened, a bounded asynchronous writer keeps progress I/O off the process/lock path. At exit the CLI waits at most 100 ms for the writer, so a stalled filesystem may leave fewer records.
+Existing files, links, and non-private directories are not accepted. The ordinary history still records the original CLI arguments. Recheck
 does not replay the progress option. The descriptor is not inherited by test
 processes. With the native macOS sandbox enabled, the run cannot write into
 the progress directory. Without a sandbox, same-user code can alter files;

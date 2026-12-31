@@ -115,7 +115,7 @@ func newRunFlagSet(o *options, v *runFlagVals, out io.Writer) *flag.FlagSet {
 	return fs
 }
 
-func runMain(args []string, stdout, stderr io.Writer, meta runMeta) (finalCode int) {
+func runMain(args []string, stdout, stderr io.Writer, meta runMeta) int {
 	o := &options{args: append([]string(nil), args...), trigger: meta.trigger, prevHead: meta.prevHead, recordRepo: meta.repo, recordPR: meta.pr}
 	if wd, err := os.Getwd(); err == nil {
 		o.cwd = wd
@@ -181,9 +181,9 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) (finalCode i
 		fmt.Fprintln(stderr, "oxred:", err)
 		return exitCodes["USAGE"]
 	}
-	defer progress.close(stderr)
+	defer progress.close()
 	scope := progressScope{p: progress, stage: "lock"}
-	defer func() { scope.stage = "finish"; scope.emit("run", "end", &finalCode) }()
+	finish := func(n int) int { progressScope{p: progress, stage: "finish"}.emit("run", "end", &n); return n }
 	scope.emit("stage", "begin", nil)
 	unlock, slot, err := lockHost(stderr, o.repo)
 	scope.emit("stage", "end", nil)
@@ -193,11 +193,11 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) (finalCode i
 			rep := &report{Tool: "oxred", Verdict: "ERROR", ExitCode: exitCodes["ERROR"], ReasonClass: classEnvSetup, brief: briefLock}
 			recordRun(stderr, fv.historyFile, o, rep)
 		}
-		return exitCodes["ERROR"]
+		return finish(exitCodes["ERROR"])
 	}
 	defer unlock()
 	if refuseHeldSlot(slot, fv.historyFile, fv.noHistory, stderr) {
-		return exitCodes["USAGE"]
+		return finish(exitCodes["USAGE"])
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -237,7 +237,7 @@ func runMain(args []string, stdout, stderr io.Writer, meta runMeta) (finalCode i
 	if !fv.noHistory && rep.Verdict != "USAGE" {
 		recordRun(stderr, fv.historyFile, o, rep)
 	}
-	return code
+	return finish(code)
 }
 
 // refuseAliasedPaths prints one USAGE message and returns true when --json, a

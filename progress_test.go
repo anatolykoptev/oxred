@@ -7,8 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
+
 	"os"
 	"path/filepath"
 	"reflect"
@@ -19,9 +18,17 @@ import (
 	"time"
 )
 
+func privateProgressDir(t *testing.T) string {
+	t.Helper()
+	d := canonPath(t.TempDir())
+	if err := os.Chmod(d, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
 func newTestProgress(t *testing.T) (*progressSink, string) {
 	t.Helper()
-	path := filepath.Join(canonPath(t.TempDir()), "events")
+	path := filepath.Join(privateProgressDir(t), "events")
 	p, err := openProgress(path, "", "", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +61,7 @@ func readProgress(t *testing.T, path string) []progressEvent {
 }
 
 func TestProgressRefusesReservedAndNonRegularPaths(t *testing.T) {
-	dir := canonPath(t.TempDir())
+	dir := privateProgressDir(t)
 	name := func(s string) string { return filepath.Join(dir, s) }
 	t.Setenv("OXRED_LOCK", name("lock"))
 	t.Setenv("OXRED_HISTORY", name("history"))
@@ -81,7 +88,7 @@ func TestProgressRefusesReservedAndNonRegularPaths(t *testing.T) {
 	}
 	for _, path := range []string{"relative", dir, name("existing"), name("dangling"), name("nested/new"), name("fifo"), name("shared/new"), name("json"), name("history"), name("post"), name("lock"), name("lock.0"), name("lock.queue/ticket")} {
 		if p, err := openProgress(path, name("json"), "", []string{name("post")}); err == nil {
-			p.close(io.Discard)
+			p.close()
 			t.Errorf("accepted %s", path)
 		}
 	}
@@ -89,7 +96,7 @@ func TestProgressRefusesReservedAndNonRegularPaths(t *testing.T) {
 		t.Fatal("existing file changed")
 	}
 	p, path := newTestProgress(t)
-	p.close(io.Discard)
+	p.close()
 	if st, err := os.Stat(path); err != nil || st.Mode().Perm() != 0600 {
 		t.Fatalf("wrong permissions: %v %v", st, err)
 	}
@@ -106,7 +113,7 @@ func TestProgressBoundedFixedMetadata(t *testing.T) {
 	for i := 0; i < maxProgressEvents+10; i++ {
 		s.emit("command", "begin", nil)
 	}
-	p.close(io.Discard)
+	p.close()
 	rows := readProgress(t, path)
 	if n := len(rows); n == 0 || n > maxProgressEvents || rows[n-1].Stage != "limit" {
 		t.Fatalf("missing terminal limit (%d)", n)
@@ -133,8 +140,8 @@ func TestProgressSubprocessCancellationAndDescriptor(t *testing.T) {
 		go func() {
 			// Only inspect the one test-owned descriptor; source text, arguments
 			// and the toy environment below must not enter the progress file.
-			res, err = runProc(ctx, "", []string{"PATH=/usr/bin:/bin", "TEST_MARK=PRIVATE_SENTINEL"}, time.Minute, "sh", "-c", `if test "/dev/fd/$3" -ef "$2"; then exit 81; fi
-printf %s "$TEST_MARK"; printf %s "$1" >&2; : > "$4"; exec sleep 30`, "fixture", "PRIVATE_SENTINEL", path, fmt.Sprint(p.f.Fd()), ready)
+			res, err = runProc(ctx, "", []string{"PATH=/usr/bin:/bin", "TEST_MARK=PRIVATE_SENTINEL"}, time.Minute, "sh", "-c", `for fd in /dev/fd/*; do if test "$fd" -ef "$2"; then exit 81; fi; done
+printf %s "$TEST_MARK"; printf %s "$1" >&2; : > "$3"; exec sleep 30`, "fixture", "PRIVATE_SENTINEL", path, ready)
 			close(done)
 		}()
 		deadline := time.Now().Add(5 * time.Second)
@@ -150,6 +157,12 @@ printf %s "$TEST_MARK"; printf %s "$1" >&2; : > "$4"; exec sleep 30`, "fixture",
 			t.Fatal("child did not signal ready")
 		}
 		if enabled {
+			for time.Now().Before(deadline) {
+				if fi, e := os.Stat(path); e == nil && fi.Size() > 0 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
 			rows := readProgress(t, path)
 			if len(rows) != 1 || rows[0].Unit != "command" || rows[0].Edge != "begin" {
 				t.Fatal("live start missing")
@@ -157,7 +170,7 @@ printf %s "$TEST_MARK"; printf %s "$1" >&2; : > "$4"; exec sleep 30`, "fixture",
 		}
 		cancel()
 		<-done
-		p.close(io.Discard)
+		p.close()
 		if !errors.Is(err, context.Canceled) || !res.TimedOut || string(res.Stdout) != "PRIVATE_SENTINEL" || string(res.Stderr) != "PRIVATE_SENTINEL" {
 			t.Fatalf("unexpected result: %+v %v", res, err)
 		}
@@ -187,7 +200,7 @@ func TestProgressPreservesRunOutcomes(t *testing.T) {
 		t.Run(c.want, func(t *testing.T) {
 			f := newFixture(t, map[string]string{"go.mod": goMod, "m.go": "package fx\nfunc Value()int{return 1}\n"}, map[string]string{"m.go": "package fx\nfunc Value()int{return 2}\n", "m_test.go": "package fx\nimport \"testing\"\nfunc TestValue(t *testing.T){" + c.body + "}\n"})
 			plain := f.run()
-			path := filepath.Join(canonPath(t.TempDir()), "stream")
+			path := filepath.Join(privateProgressDir(t), "stream")
 			with := f.run("--progress-jsonl", path)
 			if plain.Verdict != c.want || with.Verdict != c.want {
 				t.Fatalf("verdicts %s/%s want %s", plain.Verdict, with.Verdict, c.want)
@@ -220,7 +233,7 @@ func TestProgressOutsideSandboxWriteRoot(t *testing.T) {
 		t.Skip("native macOS sandbox")
 	}
 	p, path := newTestProgress(t)
-	defer p.close(io.Discard)
+	defer p.close()
 	run := canonPath(t.TempDir())
 	if err := os.Mkdir(filepath.Join(run, "out"), 0700); err != nil {
 		t.Fatal(err)
@@ -241,4 +254,99 @@ func TestProgressOutsideSandboxWriteRoot(t *testing.T) {
 	if st, err := os.Stat(path); err != nil || st.Size() != 0 {
 		t.Fatal("sandboxed write reached progress file")
 	}
+}
+
+type blockedProgressWriter struct {
+	started chan struct{}
+	unblock chan struct{}
+}
+
+func (b *blockedProgressWriter) Write(p []byte) (int, error) {
+	select {
+	case <-b.started:
+	default:
+		close(b.started)
+	}
+	<-b.unblock
+	return len(p), nil
+}
+func (b *blockedProgressWriter) Close() error { return nil }
+
+func TestProgressBlockedWriterNeverHoldsCommandOrShutdown(t *testing.T) {
+	w := &blockedProgressWriter{make(chan struct{}), make(chan struct{})}
+	defer close(w.unblock)
+	p := startProgress(w)
+	scope := progressScope{p: p, stage: "execute"}
+	ctx := context.WithValue(t.Context(), progressKey{}, scope)
+	scope.emit("stage", "begin", nil)
+	select {
+	case <-w.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker never started")
+	}
+	finished := make(chan error, 1)
+	go func() {
+		// Fill the entire event budget while the diagnostic writer is stuck.
+		for i := 0; i < maxProgressEvents+10; i++ {
+			scope.emit("command", "begin", nil)
+		}
+		res, err := runProc(ctx, "", []string{"PATH=/usr/bin:/bin"}, time.Second, "true")
+		if err == nil && res.Exit != 0 {
+			err = errors.New("wrong process exit")
+		}
+		p.close()
+		finished <- err
+	}()
+	select {
+	case err := <-finished:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked progress writer held the run")
+	}
+}
+
+type panicProgressOutput struct{}
+
+func (panicProgressOutput) Write([]byte) (int, error) { panic("synthetic abort") }
+
+type panicDoneContext struct{ context.Context }
+
+func (panicDoneContext) Done() <-chan struct{} { panic("synthetic abort") }
+
+func TestProgressPanicDoesNotReportSuccessfulReturn(t *testing.T) {
+	expectPanic := func(fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r != "synthetic abort" {
+				t.Fatalf("expected unchanged synthetic panic, got %v", r)
+			}
+		}()
+		fn()
+	}
+	t.Run("run", func(t *testing.T) {
+		f := newFixture(t, map[string]string{"README": "one"}, map[string]string{"README": "two"})
+		file := filepath.Join(privateProgressDir(t), "events")
+		expectPanic(func() {
+			realMain([]string{"--repo", f.dir, "--base", f.base, "--head", "HEAD", "--progress-jsonl", file, "--no-history"}, panicProgressOutput{}, &bytes.Buffer{})
+		})
+		rows := readProgress(t, file)
+		for _, r := range rows {
+			if r.Unit == "run" && r.Edge == "end" {
+				t.Fatal("panic reported a completed run")
+			}
+		}
+	})
+	t.Run("command", func(t *testing.T) {
+		p, file := newTestProgress(t)
+		scope := progressScope{p: p, stage: "execute"}
+		ctx := context.WithValue(panicDoneContext{t.Context()}, progressKey{}, scope)
+		expectPanic(func() { _, _ = runProc(ctx, "", []string{"PATH=/usr/bin:/bin"}, time.Second, "true") })
+		p.close()
+		rows := readProgress(t, file)
+		if len(rows) != 1 || rows[0].Edge != "begin" || rows[0].Exit != nil {
+			t.Fatal("panic reported a completed command")
+		}
+	})
 }
